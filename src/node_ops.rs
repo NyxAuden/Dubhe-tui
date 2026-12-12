@@ -1,0 +1,445 @@
+//! 统一多节点操作抽象层：透明屏蔽 `Local` 直连与 `Agent` 远端桥接差异，
+//! 并支持每个远端节点独立的自定义 CA / 自签证书 PEM 严格 TLS 钉扎校验。
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use reqwest::{Certificate, Client};
+use serde_json::Value;
+
+use crate::dubhe_client::{DubheAdminClient, apply_local_config};
+use crate::models::{
+    AgentApplyRequest, AgentApplyResponse, AgentLogsResponse, DubheConnection,
+    DubheConnectionsResponse, DubheStats, DubheStatus, DubheUserStat, Node, NodeMode,
+    RealityProbeReport, RealityProbeRequest,
+};
+use crate::reality_probe::probe_reality_targets;
+
+#[derive(Clone)]
+pub struct NodeClient {
+    http: Client,
+    ca_clients: Arc<Mutex<HashMap<String, Client>>>,
+}
+
+impl Default for NodeClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeClient {
+    pub fn new() -> Self {
+        let http = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .build()
+            .expect("HTTP 客户端构建失败");
+        Self {
+            http,
+            ca_clients: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 按节点可选 `agent_ca_cert` 构造或复用带自定义 CA 根信任的 `reqwest::Client`（严格校验证书，绝不跳过验证）。
+    fn client_for_node(&self, node: &Node) -> Result<Client> {
+        let Some(ca_spec) = node
+            .agent_ca_cert
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(self.http.clone());
+        };
+
+        if let Some(cached) = self
+            .ca_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(ca_spec)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+
+        let pem_bytes = if ca_spec.contains("-----BEGIN CERTIFICATE-----") {
+            ca_spec.as_bytes().to_vec()
+        } else {
+            std::fs::read(ca_spec).with_context(|| {
+                format!("读取节点 {} 自定义 CA 证书文件失败: {ca_spec}", node.name)
+            })?
+        };
+        let cert = Certificate::from_pem(&pem_bytes)
+            .with_context(|| format!("解析节点 {} 自定义 CA PEM 证书失败", node.name))?;
+        let built = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .add_root_certificate(cert)
+            .build()
+            .context("构建自定义 CA HTTPS 客户端失败")?;
+
+        let mut cache = self.ca_clients.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        cache.insert(ca_spec.to_owned(), built.clone());
+        Ok(built)
+    }
+
+    fn agent_creds<'a>(&self, node: &'a Node) -> Result<(&'a str, &'a str)> {
+        let url = node
+            .agent_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/'))
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("节点 {} 缺少 agent_url", node.name))?;
+        let token = node
+            .agent_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("节点 {} 缺少 agent_token", node.name))?;
+        Ok((url, token))
+    }
+
+    pub async fn healthz(&self, node: &Node) -> Result<()> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .healthz()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/health"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .context("连接远端 Agent 失败")?;
+                if !resp.status().is_success() {
+                    bail!("远端 Agent /agent/health 返回 {}", resp.status());
+                }
+                let val: Value = resp.json().await.unwrap_or_default();
+                if val["dubhe_healthy"].as_bool() == Some(false) {
+                    bail!("远端 Agent 在线，但 dubhe 内核未就绪");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn status(&self, node: &Node) -> Result<DubheStatus> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .status()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/status"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端 /agent/status 返回 {}", resp.status());
+                }
+                resp.json().await.context("解析远端 status 失败")
+            }
+        }
+    }
+
+    pub async fn stats(&self, node: &Node) -> Result<DubheStats> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .stats()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/stats"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端 /agent/stats 返回 {}", resp.status());
+                }
+                resp.json().await.context("解析远端 stats 失败")
+            }
+        }
+    }
+
+    pub async fn user_stats(&self, node: &Node) -> Result<Vec<DubheUserStat>> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .user_stats()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/stats/users"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端 /agent/stats/users 返回 {}", resp.status());
+                }
+                resp.json().await.context("解析远端 user_stats 失败")
+            }
+        }
+    }
+
+    pub async fn set_user_limits(
+        &self,
+        node: &Node,
+        inbound: &str,
+        user: &str,
+        quota_bytes: Option<u64>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<()> {
+        match node.mode {
+            NodeMode::Local => {
+                let _ = DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .set_user_limits(inbound, user, quota_bytes, expires_at_ms)
+                    .await?;
+                Ok(())
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let mut params = vec![
+                    format!("inbound={}", utf8_percent_encode(inbound, NON_ALPHANUMERIC)),
+                    format!("user={}", utf8_percent_encode(user, NON_ALPHANUMERIC)),
+                ];
+                if let Some(q) = quota_bytes {
+                    params.push(format!("quota_bytes={q}"));
+                }
+                if let Some(e) = expires_at_ms {
+                    params.push(format!("expires_at_ms={e}"));
+                }
+                let resp = http
+                    .post(format!(
+                        "{url}/agent/stats/users/limits?{}",
+                        params.join("&")
+                    ))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端 limits 返回 {}", resp.status());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn connections(&self, node: &Node) -> Result<Vec<DubheConnection>> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .connections()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/connections"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端 /agent/connections 返回 {}", resp.status());
+                }
+                let body: DubheConnectionsResponse = resp.json().await?;
+                Ok(body.connections)
+            }
+        }
+    }
+
+    pub async fn close_connection(&self, node: &Node, conn_id: u64) -> Result<bool> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .close_connection(conn_id)
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .delete(format!("{url}/agent/connections/{conn_id}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                Ok(resp.status().is_success())
+            }
+        }
+    }
+
+    pub async fn close_all_connections(&self, node: &Node) -> Result<()> {
+        match node.mode {
+            NodeMode::Local => {
+                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                    .close_all_connections()
+                    .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .delete(format!("{url}/agent/connections"))
+                    .bearer_auth(token)
+                    .send()
+                    .await?;
+                if !resp.status().is_success() {
+                    bail!("远端断开全部连接返回 {}", resp.status());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn apply_config(
+        &self,
+        node: &Node,
+        deployment_id: &str,
+        config: &Value,
+    ) -> Result<AgentApplyResponse> {
+        match node.mode {
+            NodeMode::Local => {
+                apply_local_config(
+                    &node.dubhe_bin,
+                    Path::new(&node.dubhe_config_path),
+                    &node.dubhe_api_addr,
+                    &node.dubhe_api_token,
+                    node.dubhe_pid_file.as_deref().map(Path::new),
+                    None,
+                    deployment_id,
+                    config,
+                )
+                .await
+            }
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .post(format!("{url}/agent/apply"))
+                    .bearer_auth(token)
+                    .json(&AgentApplyRequest {
+                        deployment_id: deployment_id.to_owned(),
+                        config: config.clone(),
+                    })
+                    .send()
+                    .await
+                    .context("推送配置到远端 Agent 失败")?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    bail!("远端 Agent /agent/apply 失败 ({status}): {text}");
+                }
+                resp.json().await.context("解析远端 apply 响应失败")
+            }
+        }
+    }
+
+    /// 拉取节点最近日志（Agent 模式调用 `/agent/logs`，Local 模式尝试读取 systemd `journalctl`）。
+    pub async fn logs(&self, node: &Node, tail: usize) -> Result<Vec<String>> {
+        let tail = tail.clamp(1, 1000);
+        match node.mode {
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .get(format!("{url}/agent/logs?tail={tail}"))
+                    .bearer_auth(token)
+                    .send()
+                    .await
+                    .context("拉取远端 Agent 日志失败")?;
+                if !resp.status().is_success() {
+                    bail!("远端 /agent/logs 返回 {}", resp.status());
+                }
+                let body: AgentLogsResponse = resp.json().await.context("解析远端日志失败")?;
+                Ok(body.lines)
+            }
+            NodeMode::Local => {
+                if let Ok(output) = tokio::process::Command::new("journalctl")
+                    .args(["-u", "dubhe", "-n", &tail.to_string(), "--no-pager"])
+                    .output()
+                    .await
+                    && output.status.success()
+                {
+                    let lines: Vec<String> = String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    if !lines.is_empty() {
+                        return Ok(lines);
+                    }
+                }
+                Ok(vec![
+                    format!("[local] 节点 {} 为本机直连模式", node.name),
+                    format!("[local] dubhe 配置路径: {}", node.dubhe_config_path),
+                    format!("[local] dubhe Admin API: {}", node.dubhe_api_addr),
+                    format!(
+                        "[local] 当前状态: online={} rev={} last_apply={}",
+                        node.online,
+                        node.active_revision,
+                        node.last_apply_result.as_deref().unwrap_or("-")
+                    ),
+                    "[local] 提示：若需在 TUI 中查看实时 stdout/stderr，请使用 systemd (journalctl -u dubhe) 或 `dubhe-tui agent --manage`。".to_owned(),
+                ])
+            }
+        }
+    }
+
+    /// 在目标节点本机执行 REALITY / ShadowTLS 伪装目标探测（Local 模式直接测，Agent 模式委派远端测）。
+    pub async fn probe_reality(
+        &self,
+        node: &Node,
+        req: &RealityProbeRequest,
+    ) -> Result<RealityProbeReport> {
+        let mut effective = req.clone();
+        if effective
+            .reference_host
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+        {
+            effective.reference_host = Some(node.public_host.clone());
+        }
+        match node.mode {
+            NodeMode::Local => Ok(probe_reality_targets(&effective).await),
+            NodeMode::Agent => {
+                let (url, token) = self.agent_creds(node)?;
+                let http = self.client_for_node(node)?;
+                let resp = http
+                    .post(format!("{url}/agent/probe-reality"))
+                    .timeout(Duration::from_secs(30))
+                    .bearer_auth(token)
+                    .json(&effective)
+                    .send()
+                    .await
+                    .context("远端 Agent REALITY 探测请求失败")?;
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    let text = resp.text().await.unwrap_or_default();
+                    bail!("远端 Agent /agent/probe-reality 返回 ({status}): {text}");
+                }
+                resp.json().await.context("解析远端探测报告失败")
+            }
+        }
+    }
+}

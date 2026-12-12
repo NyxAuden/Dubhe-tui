@@ -1,0 +1,2826 @@
+//! 多格式用户订阅渲染引擎：
+//! 支持 Base64 URI、Clash/Mihomo YAML、sing-box JSON、Xray JSON、Anywhere AJSON 与 WireGuard `.conf`，
+//! 并自动生成标准 `Subscription-Userinfo` 流量/到期响应头与 User-Agent 自动识别。
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::{Map, Value, json};
+
+use crate::compiler::{effective_transport_kind, wireguard_client_ip};
+use crate::models::{AppSettings, Inbound, InboundProtocol, Node, User, UserSubscriptionPreview};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubFormat {
+    Base64Uri,
+    RawUri,
+    Clash,
+    SingBox,
+    Xray,
+    Anywhere,
+    Wireguard,
+}
+
+impl SubFormat {
+    /// 根据显式 `?format=` 参数或客户端 `User-Agent` 自动选择输出格式。
+    pub fn resolve(explicit: Option<&str>, user_agent: Option<&str>) -> Self {
+        if let Some(fmt) = explicit.map(|s| s.trim().to_ascii_lowercase()) {
+            match fmt.as_str() {
+                "clash" | "mihomo" | "yaml" => return Self::Clash,
+                "singbox" | "sing-box" | "sb" => return Self::SingBox,
+                "xray" | "v2ray" => return Self::Xray,
+                "anywhere" | "ajson" => return Self::Anywhere,
+                "wg" | "wireguard" => return Self::Wireguard,
+                "raw" | "text" | "uri" => return Self::RawUri,
+                "base64" | "b64" => return Self::Base64Uri,
+                _ => {}
+            }
+        }
+        let ua = user_agent.unwrap_or("").to_ascii_lowercase();
+        if ua.contains("anywhere") {
+            Self::Anywhere
+        } else if ua.contains("clash")
+            || ua.contains("mihomo")
+            || ua.contains("stash")
+            || ua.contains("flclash")
+        {
+            Self::Clash
+        } else if ua.contains("sing-box")
+            || ua.contains("sfa")
+            || ua.contains("sfi")
+            || ua.contains("sfm")
+            || ua.contains("hiddify")
+        {
+            Self::SingBox
+        } else if ua.contains("xray") {
+            Self::Xray
+        } else if ua.contains("wireguard") {
+            Self::Wireguard
+        } else {
+            Self::Base64Uri
+        }
+    }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Clash => "application/yaml; charset=utf-8",
+            Self::SingBox | Self::Xray | Self::Anywhere => "application/json; charset=utf-8",
+            Self::Base64Uri | Self::RawUri | Self::Wireguard => "text/plain; charset=utf-8",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Base64Uri => "base64",
+            Self::RawUri => "raw",
+            Self::Clash => "clash",
+            Self::SingBox => "singbox",
+            Self::Xray => "xray",
+            Self::Anywhere => "anywhere",
+            Self::Wireguard => "wg",
+        }
+    }
+}
+
+/// 订阅渲染可选参数。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RenderOptions {
+    /// 兼容 sing-box <= 1.10 旧版将 WireGuard 放在 `outbounds[]` 内的格式（`?compat=legacy`）。
+    pub legacy_wg: bool,
+}
+
+/// 生成符合 Clash Verge Rev / Mihomo / Hiddify 规范的 `Profile-Title: base64:...` 响应头，
+/// 避免非 ASCII 中文名称在客户端出现乱码。
+pub fn format_profile_title_header(title: &str) -> String {
+    format!("base64:{}", STANDARD.encode(title.as_bytes()))
+}
+
+/// 生成标准 `Subscription-Userinfo` 响应头，兼容 Clash Verge / Mihomo / Shadowrocket / v2rayN / sing-box。
+pub fn format_userinfo_header(user: &User) -> String {
+    let expire_secs = user
+        .expires_at_ms
+        .filter(|v| *v > 0)
+        .map(|ms| ms / 1000)
+        .unwrap_or(0);
+    format!(
+        "upload={}; download={}; total={}; expire={}",
+        user.used_uplink.max(0),
+        user.used_downlink.max(0),
+        user.quota_bytes.max(0),
+        expire_secs
+    )
+}
+
+/// 收集某个用户有权限访问的所有已启用 `(Node, Inbound)` 组合。
+pub fn user_endpoints<'a>(
+    user: &User,
+    nodes: &'a [Node],
+    inbounds: &'a [Inbound],
+) -> Vec<(&'a Node, &'a Inbound)> {
+    user_endpoints_filtered(user, nodes, inbounds, false)
+}
+
+/// 按是否剔除离线节点策略筛选用户可用 `(Node, Inbound)` 端点。
+pub fn user_endpoints_filtered<'a>(
+    user: &User,
+    nodes: &'a [Node],
+    inbounds: &'a [Inbound],
+    exclude_offline: bool,
+) -> Vec<(&'a Node, &'a Inbound)> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if !node.enabled || !user.can_access_group(&node.group_name) {
+            continue;
+        }
+        if exclude_offline && !node.online {
+            continue;
+        }
+        for inbound in inbounds {
+            if inbound.node_id == node.id && inbound.enabled {
+                out.push((node, inbound));
+            }
+        }
+    }
+    out
+}
+
+/// 生成完整的用户订阅预览对象（含全部 URL、URI 列表与各格式正文）。
+pub fn build_user_preview(
+    settings: &AppSettings,
+    user: &User,
+    nodes: &[Node],
+    inbounds: &[Inbound],
+    all_users: &[User],
+) -> UserSubscriptionPreview {
+    let base = settings.sub_base_url.trim_end_matches('/');
+    let url_auto = format!("{base}/sub/{}", user.sub_token);
+    let url_clash = format!("{url_auto}?format=clash");
+    let url_singbox = format!("{url_auto}?format=singbox");
+    let url_xray = format!("{url_auto}?format=xray");
+    let url_anywhere = format!("{url_auto}?format=anywhere");
+    let url_uri = format!("{url_auto}?format=base64");
+    let url_wg = format!("{url_auto}?format=wg");
+
+    let endpoints = user_endpoints_filtered(user, nodes, inbounds, settings.sub_exclude_offline);
+    let uris = render_uris(user, &endpoints);
+    let clash_yaml = render_clash_yaml(
+        &settings.profile_title,
+        &settings.sub_route_mode,
+        user,
+        &endpoints,
+        all_users,
+    );
+    let singbox_json = render_singbox_json(
+        &settings.profile_title,
+        &settings.sub_route_mode,
+        false,
+        user,
+        &endpoints,
+        all_users,
+    );
+    let xray_json = render_xray_json(user, &endpoints);
+    let anywhere_json = render_anywhere_json(&settings.profile_title, user, &endpoints);
+    let wg_conf = render_wireguard_conf(user, &endpoints, all_users);
+
+    UserSubscriptionPreview {
+        username: user.username.clone(),
+        sub_token: user.sub_token.clone(),
+        url_auto,
+        url_clash,
+        url_singbox,
+        url_xray,
+        url_anywhere,
+        url_uri,
+        url_wg,
+        userinfo_header: format_userinfo_header(user),
+        node_count: endpoints.len(),
+        uris,
+        clash_yaml,
+        singbox_json,
+        xray_json,
+        anywhere_json,
+        wg_conf,
+    }
+}
+
+/// 按指定格式与选项渲染 HTTP 订阅响应正文。
+pub fn render_subscription_body(
+    format: SubFormat,
+    opts: RenderOptions,
+    settings: &AppSettings,
+    user: &User,
+    nodes: &[Node],
+    inbounds: &[Inbound],
+    all_users: &[User],
+) -> String {
+    let endpoints = user_endpoints_filtered(user, nodes, inbounds, settings.sub_exclude_offline);
+    match format {
+        SubFormat::Base64Uri => {
+            let joined = render_uris(user, &endpoints).join("\n");
+            STANDARD.encode(joined.as_bytes())
+        }
+        SubFormat::RawUri => render_uris(user, &endpoints).join("\n") + "\n",
+        SubFormat::Clash => render_clash_yaml(
+            &settings.profile_title,
+            &settings.sub_route_mode,
+            user,
+            &endpoints,
+            all_users,
+        ),
+        SubFormat::SingBox => render_singbox_json(
+            &settings.profile_title,
+            &settings.sub_route_mode,
+            opts.legacy_wg,
+            user,
+            &endpoints,
+            all_users,
+        ),
+        SubFormat::Xray => render_xray_json(user, &endpoints),
+        SubFormat::Anywhere => render_anywhere_json(&settings.profile_title, user, &endpoints),
+        SubFormat::Wireguard => render_wireguard_conf(user, &endpoints, all_users),
+    }
+}
+
+fn enc(val: &str) -> String {
+    utf8_percent_encode(val, NON_ALPHANUMERIC).to_string()
+}
+
+fn host_port_bracket(host: &str) -> String {
+    let h = host.trim();
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]")
+    } else {
+        h.to_owned()
+    }
+}
+
+fn proxy_display_name(node: &Node, inbound: &Inbound) -> String {
+    if node.name.contains(' ') {
+        format!("{} {}", node.name, inbound.tag)
+    } else if !inbound.tag.is_empty() && inbound.tag.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}{}", node.name, inbound.tag)
+    } else {
+        format!("{}-{}", node.name, inbound.tag)
+    }
+}
+
+fn non_empty(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn grpc_service_name(path: &str) -> String {
+    let trimmed = path.trim().trim_start_matches('/');
+    let svc = trimmed.strip_suffix("/Tun").unwrap_or(trimmed);
+    if svc.is_empty() {
+        "grpc".to_owned()
+    } else {
+        svc.to_owned()
+    }
+}
+
+fn ss_client_password(user: &User, inbound: &Inbound) -> (String, String) {
+    let method = non_empty(inbound.params.ss_method.as_deref())
+        .unwrap_or("2022-blake3-aes-128-gcm")
+        .to_owned();
+    let server_pw = inbound
+        .params
+        .ss_server_password
+        .as_deref()
+        .unwrap_or("")
+        .to_owned();
+    let password = if method.starts_with("2022-") {
+        let user_pw = if method.contains("256") || method.contains("chacha20") {
+            &user.ss2022_psk_32
+        } else {
+            &user.ss2022_psk_16
+        };
+        format!("{server_pw}:{user_pw}")
+    } else {
+        server_pw
+    };
+    (method, password)
+}
+
+fn has_optional_tls(inbound: &Inbound) -> bool {
+    non_empty(inbound.params.tls_cert_path.as_deref()).is_some()
+        && non_empty(inbound.params.tls_key_path.as_deref()).is_some()
+}
+
+fn find_detour_inbound<'a>(
+    node_id: i64,
+    detour_tag: Option<&str>,
+    endpoints: &[(&'a Node, &'a Inbound)],
+) -> Option<&'a Inbound> {
+    let tag = non_empty(detour_tag)?;
+    endpoints
+        .iter()
+        .find(|(n, ib)| n.id == node_id && ib.tag == tag)
+        .map(|(_, ib)| *ib)
+}
+
+fn uri_transport_query(inbound: &Inbound, default_host: &str) -> String {
+    let p = &inbound.params;
+    match effective_transport_kind(inbound).as_deref() {
+        None => "&type=tcp".to_owned(),
+        Some("ws") => {
+            let path = non_empty(p.ws_path.as_deref()).unwrap_or("/ws");
+            let host = non_empty(p.ws_host.as_deref()).unwrap_or(default_host);
+            format!("&type=ws&path={}&host={}", enc(path), enc(host))
+        }
+        Some("grpc") => {
+            let svc = grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun"));
+            format!("&type=grpc&serviceName={}", enc(&svc))
+        }
+        Some("xhttp") => {
+            let path = non_empty(p.xhttp_path.as_deref()).unwrap_or("/xhttp");
+            let mode = non_empty(p.xhttp_mode.as_deref()).unwrap_or("auto");
+            let mut q = format!("&type=xhttp&path={}&mode={}", enc(path), enc(mode));
+            if let Some(host) = non_empty(p.xhttp_host.as_deref()) {
+                q.push_str(&format!("&host={}", enc(host)));
+            }
+            if p.xhttp_h3 {
+                q.push_str("&alpn=h3");
+            }
+            q
+        }
+        Some("httpupgrade") => {
+            let path = non_empty(p.httpupgrade_path.as_deref()).unwrap_or("/upgrade");
+            let host = non_empty(p.httpupgrade_host.as_deref()).unwrap_or(default_host);
+            format!("&type=httpupgrade&path={}&host={}", enc(path), enc(host))
+        }
+        Some("kcp") => {
+            let header = non_empty(p.kcp_header.as_deref()).unwrap_or("none");
+            let mut q = format!("&type=kcp&headerType={}", enc(header));
+            if let Some(seed) = non_empty(p.kcp_seed.as_deref()) {
+                q.push_str(&format!("&seed={}", enc(seed)));
+            }
+            q
+        }
+        Some("http") => {
+            let path = non_empty(p.http_path.as_deref()).unwrap_or("/");
+            let host = p
+                .http_hosts
+                .first()
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(default_host);
+            format!("&type=http&path={}&host={}", enc(path), enc(host))
+        }
+        Some("quic") => "&type=quic".to_owned(),
+        Some(_) => "&type=tcp".to_owned(),
+    }
+}
+
+pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (node, inbound) in endpoints {
+        let host = host_port_bracket(&node.public_host);
+        let port = inbound.client_port();
+        let name = enc(&proxy_display_name(node, inbound));
+        let p = &inbound.params;
+        let transport_kind = effective_transport_kind(inbound);
+
+        let uri = match inbound.protocol {
+            InboundProtocol::VlessReality => {
+                let sni = non_empty(p.reality_server_name.as_deref())
+                    .or_else(|| non_empty(p.reality_target.as_deref()))
+                    .unwrap_or("aws.amazon.com");
+                let pbk = p.reality_public_key.as_deref().unwrap_or("");
+                let sid = p.reality_short_id.as_deref().unwrap_or("");
+                let encryption = non_empty(p.vless_encryption.as_deref()).unwrap_or("none");
+                let mut q = format!("encryption={}", enc(encryption));
+                if transport_kind.is_none() {
+                    let flow = non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision");
+                    q.push_str(&format!("&flow={}", enc(flow)));
+                }
+                q.push_str(&format!(
+                    "&security=reality&sni={}&fp=chrome&pbk={}&sid={}",
+                    enc(sni),
+                    enc(pbk),
+                    enc(sid)
+                ));
+                if let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref()) {
+                    q.push_str(&format!("&pqv={}", enc(pqv)));
+                }
+                q.push_str(&uri_transport_query(inbound, sni));
+                format!("vless://{}@{host}:{port}?{q}#{name}", user.uuid)
+            }
+            InboundProtocol::VlessTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                let encryption = non_empty(p.vless_encryption.as_deref()).unwrap_or("none");
+                let mut q = format!("encryption={}", enc(encryption));
+                if transport_kind.is_none() {
+                    let flow = non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision");
+                    q.push_str(&format!("&flow={}", enc(flow)));
+                }
+                q.push_str(&format!("&security=tls&sni={}", enc(sni)));
+                q.push_str(&uri_transport_query(inbound, sni));
+                q.push_str(&format!("&allowInsecure={}", u8::from(p.allow_insecure)));
+                format!("vless://{}@{host}:{port}?{q}#{name}", user.uuid)
+            }
+            InboundProtocol::TrojanTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                let mut q = format!(
+                    "security=tls&sni={}&allowInsecure={}",
+                    enc(sni),
+                    u8::from(p.allow_insecure)
+                );
+                if transport_kind.is_some() {
+                    q.push_str(&uri_transport_query(inbound, sni));
+                }
+                format!("trojan://{}@{host}:{port}?{q}#{name}", enc(&user.password))
+            }
+            InboundProtocol::Hysteria2 => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                let mut q = format!("sni={}&insecure={}", enc(sni), u8::from(p.allow_insecure));
+                if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
+                    let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                    q.push_str(&format!(
+                        "&obfs={}&obfs-password={}",
+                        enc(obfs_kind),
+                        enc(obfs)
+                    ));
+                }
+                format!(
+                    "hysteria2://{}@{host}:{port}?{q}#{name}",
+                    enc(&user.password)
+                )
+            }
+            InboundProtocol::Tuic => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                let cc = non_empty(p.congestion_control.as_deref()).unwrap_or("bbr");
+                let alpn = if p.tuic_alpn.is_empty() {
+                    "h3".to_owned()
+                } else {
+                    p.tuic_alpn.join(",")
+                };
+                let mut q = format!(
+                    "congestion_control={}&alpn={}&sni={}&udp_relay_mode=native&allow_insecure={}",
+                    enc(cc),
+                    enc(&alpn),
+                    enc(sni),
+                    u8::from(p.allow_insecure)
+                );
+                if p.zero_rtt_handshake == Some(true) {
+                    q.push_str("&reduce_rtt=1");
+                }
+                format!(
+                    "tuic://{}:{}@{host}:{port}?{q}#{name}",
+                    user.uuid,
+                    enc(&user.password),
+                )
+            }
+            InboundProtocol::Shadowsocks => {
+                let (method, password) = ss_client_password(user, inbound);
+                let userinfo = STANDARD.encode(format!("{method}:{password}").as_bytes());
+                format!("ss://{userinfo}@{host}:{port}#{name}")
+            }
+            InboundProtocol::AnyTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                format!(
+                    "anytls://{}@{host}:{port}?sni={}&insecure={}#{name}",
+                    enc(&user.password),
+                    enc(sni),
+                    u8::from(p.allow_insecure)
+                )
+            }
+            InboundProtocol::VmessWs => {
+                let kind = transport_kind.as_deref().unwrap_or("ws");
+                let (net, host_hdr, path, hdr_type) = match kind {
+                    "grpc" => (
+                        "grpc",
+                        String::new(),
+                        grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun")),
+                        "gun",
+                    ),
+                    "httpupgrade" => (
+                        "httpupgrade",
+                        non_empty(p.httpupgrade_host.as_deref())
+                            .unwrap_or(&node.public_host)
+                            .to_owned(),
+                        non_empty(p.httpupgrade_path.as_deref())
+                            .unwrap_or("/upgrade")
+                            .to_owned(),
+                        "none",
+                    ),
+                    "kcp" => (
+                        "kcp",
+                        String::new(),
+                        non_empty(p.kcp_seed.as_deref()).unwrap_or("").to_owned(),
+                        non_empty(p.kcp_header.as_deref()).unwrap_or("none"),
+                    ),
+                    "http" => (
+                        "h2",
+                        p.http_hosts
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| node.public_host.clone()),
+                        non_empty(p.http_path.as_deref()).unwrap_or("/").to_owned(),
+                        "none",
+                    ),
+                    "quic" => ("quic", String::new(), String::new(), "none"),
+                    _ => (
+                        "ws",
+                        non_empty(p.ws_host.as_deref())
+                            .unwrap_or(&node.public_host)
+                            .to_owned(),
+                        non_empty(p.ws_path.as_deref()).unwrap_or("/ws").to_owned(),
+                        "none",
+                    ),
+                };
+                let tls = if has_optional_tls(inbound) { "tls" } else { "" };
+                let payload = json!({
+                    "v": "2",
+                    "ps": proxy_display_name(node, inbound),
+                    "add": node.public_host,
+                    "port": port.to_string(),
+                    "id": user.uuid,
+                    "aid": "0",
+                    "scy": "auto",
+                    "net": net,
+                    "type": hdr_type,
+                    "host": host_hdr,
+                    "path": path,
+                    "tls": tls,
+                    "sni": non_empty(p.sni.as_deref()).unwrap_or(if host_hdr.is_empty() { &node.public_host } else { &host_hdr })
+                });
+                format!(
+                    "vmess://{}",
+                    STANDARD.encode(payload.to_string().as_bytes())
+                )
+            }
+            InboundProtocol::Socks5 | InboundProtocol::Mixed => {
+                let cred =
+                    STANDARD.encode(format!("{}:{}", user.username, user.password).as_bytes());
+                format!("socks5://{cred}@{host}:{port}#{name}")
+            }
+            InboundProtocol::Http => {
+                format!(
+                    "http://{}:{}@{host}:{port}#{name}",
+                    enc(&user.username),
+                    enc(&user.password)
+                )
+            }
+            InboundProtocol::Nw3 => {
+                let key = non_empty(p.nw3_key.as_deref()).unwrap_or("");
+                let morph = u8::from(p.nw3_morph.unwrap_or(true));
+                let mut q = format!("morph={morph}");
+                if let Some(grade) = non_empty(p.nw3_grade.as_deref()) {
+                    q.push_str(&format!("&grade={}", enc(grade)));
+                }
+                if let Some(cipher) = non_empty(p.nw3_cipher.as_deref()) {
+                    q.push_str(&format!("&cipher={}", enc(cipher)));
+                }
+                format!("nowhere://{}@{host}:{port}?{q}#{name}", enc(key))
+            }
+            InboundProtocol::Naive => {
+                let scheme = if p.naive_h3 {
+                    "naive+quic"
+                } else {
+                    "naive+https"
+                };
+                format!(
+                    "{scheme}://{}:{}@{host}:{port}?padding={}#{name}",
+                    enc(&user.username),
+                    enc(&user.password),
+                    p.naive_h1_padding
+                )
+            }
+            InboundProtocol::Wireguard
+            | InboundProtocol::Snell
+            | InboundProtocol::ShadowTls
+            | InboundProtocol::DokodemoDoor => {
+                // 无通用单行 URI 标准或为服务端透明/转发入站，改用专用客户端订阅格式。
+                continue;
+            }
+        };
+        out.push(uri);
+    }
+    out
+}
+
+fn yaml_quote(s: &str) -> String {
+    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// 为 Clash/Mihomo 追加正交传输层配置；若客户端不支持该传输层则返回 `false` 跳过该节点。
+fn append_clash_transport(block: &mut String, inbound: &Inbound, default_host: &str) -> bool {
+    let p = &inbound.params;
+    match effective_transport_kind(inbound).as_deref() {
+        None => {
+            block.push_str("    network: tcp\n");
+            true
+        }
+        Some("ws") => {
+            let ws_path = non_empty(p.ws_path.as_deref()).unwrap_or("/ws");
+            block.push_str("    network: ws\n");
+            block.push_str("    ws-opts:\n");
+            block.push_str(&format!("      path: {}\n", yaml_quote(ws_path)));
+            if let Some(ws_host) = non_empty(p.ws_host.as_deref()) {
+                block.push_str("      headers:\n");
+                block.push_str(&format!("        Host: {}\n", yaml_quote(ws_host)));
+            }
+            true
+        }
+        Some("grpc") => {
+            let svc = grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun"));
+            block.push_str("    network: grpc\n");
+            block.push_str("    grpc-opts:\n");
+            block.push_str(&format!("      grpc-service-name: {}\n", yaml_quote(&svc)));
+            true
+        }
+        Some("httpupgrade") => {
+            let path = non_empty(p.httpupgrade_path.as_deref()).unwrap_or("/upgrade");
+            let host = non_empty(p.httpupgrade_host.as_deref()).unwrap_or(default_host);
+            block.push_str("    network: ws\n");
+            block.push_str("    ws-opts:\n");
+            block.push_str(&format!("      path: {}\n", yaml_quote(path)));
+            block.push_str("      v2ray-http-upgrade: true\n");
+            block.push_str("      headers:\n");
+            block.push_str(&format!("        Host: {}\n", yaml_quote(host)));
+            true
+        }
+        Some("xhttp") if !p.xhttp_h3 => {
+            let path = non_empty(p.xhttp_path.as_deref()).unwrap_or("/xhttp");
+            let mode = non_empty(p.xhttp_mode.as_deref()).unwrap_or("auto");
+            block.push_str("    network: xhttp\n");
+            block.push_str("    xhttp-opts:\n");
+            block.push_str(&format!("      path: {}\n", yaml_quote(path)));
+            block.push_str(&format!("      mode: {}\n", yaml_quote(mode)));
+            if let Some(host) = non_empty(p.xhttp_host.as_deref()) {
+                block.push_str(&format!("      host: {}\n", yaml_quote(host)));
+            }
+            true
+        }
+        Some("kcp")
+            if non_empty(p.kcp_header.as_deref())
+                .is_none_or(|h| h.eq_ignore_ascii_case("none"))
+                && non_empty(p.kcp_seed.as_deref()).is_none() =>
+        {
+            block.push_str("    network: mkcp\n");
+            true
+        }
+        Some("http") => {
+            let path = non_empty(p.http_path.as_deref()).unwrap_or("/");
+            block.push_str("    network: http\n");
+            block.push_str("    http-opts:\n");
+            block.push_str("      path:\n");
+            block.push_str(&format!("        - {}\n", yaml_quote(path)));
+            if !p.http_hosts.is_empty() {
+                block.push_str("      headers:\n");
+                block.push_str("        Host:\n");
+                for h in &p.http_hosts {
+                    block.push_str(&format!("          - {}\n", yaml_quote(h)));
+                }
+            }
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+pub fn render_clash_yaml(
+    title: &str,
+    route_mode: &str,
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
+    let is_global = route_mode.eq_ignore_ascii_case("global");
+    let select_group = format!("{title}-选择");
+    let auto_group = format!("{title}-自动");
+    let mut y = String::new();
+    y.push_str("mixed-port: 7890\n");
+    y.push_str("allow-lan: false\n");
+    y.push_str(&format!(
+        "mode: {}\n",
+        if is_global { "global" } else { "rule" }
+    ));
+    y.push_str("log-level: info\n");
+    y.push_str("ipv6: true\n");
+    y.push_str("unified-delay: true\n");
+    y.push_str("tcp-concurrent: true\n");
+    y.push_str("keep-alive-interval: 60\n");
+    y.push_str("find-process-mode: strict\n\n");
+    y.push_str("profile:\n");
+    y.push_str("  store-selected: true\n");
+    y.push_str("  store-fake-ip: true\n\n");
+    // 吸收 AIsouler/MyClash 防 DNS 泄露与零污染架构（兼容 Mihomo / Clash Verge Rev / FlClash）
+    y.push_str("dns:\n");
+    y.push_str("  enable: true\n");
+    y.push_str("  ipv6: true\n");
+    y.push_str("  use-hosts: true\n");
+    y.push_str("  use-system-hosts: true\n");
+    y.push_str("  cache-algorithm: arc\n");
+    y.push_str("  enhanced-mode: fake-ip\n");
+    y.push_str("  fake-ip-range: 198.18.0.1/16\n");
+    if !is_global {
+        y.push_str("  fake-ip-filter:\n");
+        y.push_str("    - \"rule-set:private\"\n");
+        y.push_str("    - \"rule-set:fakeip-filter\"\n");
+        y.push_str("    - \"rule-set:games-cn\"\n");
+        y.push_str("    - \"rule-set:apple-cn\"\n");
+        y.push_str("    - \"rule-set:microsoft-cn\"\n");
+        y.push_str("    - \"rule-set:cn\"\n");
+    } else {
+        y.push_str("  fake-ip-filter:\n");
+        y.push_str("    - \"*.lan\"\n");
+        y.push_str("    - \"*.local\"\n");
+        y.push_str("    - \"+.stun.*.*\"\n");
+        y.push_str("    - \"time.*.com\"\n");
+    }
+    y.push_str("  default-nameserver:\n");
+    y.push_str("    - 223.5.5.5\n");
+    y.push_str("    - 119.29.29.29\n");
+    y.push_str("  proxy-server-nameserver:\n");
+    y.push_str("    - \"223.5.5.5#DIRECT\"\n");
+    y.push_str("    - \"119.29.29.29#DIRECT\"\n");
+    y.push_str("    - \"https://doh.pub/dns-query#DIRECT\"\n");
+    y.push_str("  direct-nameserver:\n");
+    y.push_str("    - \"223.5.5.5#DIRECT\"\n");
+    y.push_str("    - \"119.29.29.29#DIRECT\"\n");
+    y.push_str("  direct-nameserver-follow-policy: true\n");
+    y.push_str("  nameserver:\n");
+    y.push_str(&format!(
+        "    - {}\n",
+        yaml_quote(&format!("1.1.1.1#{select_group}"))
+    ));
+    y.push_str(&format!(
+        "    - {}\n",
+        yaml_quote(&format!("https://dns.google/dns-query#{select_group}"))
+    ));
+    if !is_global {
+        y.push_str("  nameserver-policy:\n");
+        y.push_str("    \"rule-set:private\": system\n");
+        for rs in ["games-cn", "apple-cn", "microsoft-cn", "cn"] {
+            y.push_str(&format!("    \"rule-set:{rs}\":\n"));
+            y.push_str("      - \"223.5.5.5#DIRECT\"\n");
+            y.push_str("      - \"119.29.29.29#DIRECT\"\n");
+        }
+    }
+    y.push_str("\nhosts:\n");
+    y.push_str("  \"doh.pub\": [1.12.12.12, 120.53.53.53]\n");
+    y.push_str("  \"dns.google\": [8.8.8.8, 8.8.4.4]\n");
+    y.push_str("  \"services.googleapis.cn\": services.googleapis.com\n");
+    y.push_str("  \"+.mcdn.bilivideo.com\": [0.0.0.0]\n");
+    y.push_str("  \"+.mcdn.bilivideo.cn\": [0.0.0.0]\n\n");
+    y.push_str("sniffer:\n");
+    y.push_str("  enable: true\n");
+    y.push_str("  force-dns-mapping: true\n");
+    y.push_str("  parse-pure-ip: true\n");
+    y.push_str("  sniff:\n");
+    y.push_str("    HTTP:\n");
+    y.push_str("      ports: [80, 8080-8880]\n");
+    y.push_str("      override-destination: true\n");
+    y.push_str("    TLS:\n");
+    y.push_str("      ports: [443, 8443]\n");
+    y.push_str("    QUIC:\n");
+    y.push_str("      ports: [443, 8443]\n");
+    y.push_str("  skip-domain:\n");
+    y.push_str("    - \"Mijia Cloud\"\n");
+    y.push_str("    - \"+.push.apple.com\"\n\n");
+    y.push_str("proxies:\n");
+
+    let mut names = Vec::new();
+    for (node, inbound) in endpoints {
+        let name = proxy_display_name(node, inbound);
+        let p = &inbound.params;
+        let port = inbound.client_port();
+        let host = &node.public_host;
+        let transport_kind = effective_transport_kind(inbound);
+
+        let mut block = String::new();
+        let included = match inbound.protocol {
+            InboundProtocol::VlessReality => {
+                let sni = non_empty(p.reality_server_name.as_deref())
+                    .or_else(|| non_empty(p.reality_target.as_deref()))
+                    .unwrap_or("aws.amazon.com");
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: vless\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"))
+                {
+                    block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
+                }
+                block.push_str("    udp: true\n");
+                block.push_str("    tls: true\n");
+                let ok = append_clash_transport(&mut block, inbound, sni);
+                if ok {
+                    if transport_kind.is_none() {
+                        block.push_str(&format!(
+                            "    flow: {}\n",
+                            yaml_quote(
+                                non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision")
+                            )
+                        ));
+                    }
+                    block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
+                    block.push_str("    client-fingerprint: chrome\n");
+                    block.push_str("    reality-opts:\n");
+                    block.push_str(&format!(
+                        "      public-key: {}\n",
+                        yaml_quote(p.reality_public_key.as_deref().unwrap_or(""))
+                    ));
+                    block.push_str(&format!(
+                        "      short-id: {}\n",
+                        yaml_quote(p.reality_short_id.as_deref().unwrap_or(""))
+                    ));
+                }
+                ok
+            }
+            InboundProtocol::VlessTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: vless\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"))
+                {
+                    block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
+                }
+                block.push_str("    udp: true\n");
+                block.push_str("    tls: true\n");
+                block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
+                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                if transport_kind.is_none() {
+                    block.push_str(&format!(
+                        "    flow: {}\n",
+                        yaml_quote(
+                            non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision")
+                        )
+                    ));
+                    true
+                } else {
+                    append_clash_transport(&mut block, inbound, sni)
+                }
+            }
+            InboundProtocol::TrojanTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: trojan\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                block.push_str("    udp: true\n");
+                block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                if transport_kind.is_some() {
+                    append_clash_transport(&mut block, inbound, sni)
+                } else {
+                    true
+                }
+            }
+            InboundProtocol::Hysteria2 => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: hysteria2\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
+                    let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                    block.push_str(&format!("    obfs: {}\n", yaml_quote(obfs_kind)));
+                    block.push_str(&format!("    obfs-password: {}\n", yaml_quote(obfs)));
+                    if obfs_kind.eq_ignore_ascii_case("gecko") {
+                        if let Some(min) = p.gecko_min_packet_size {
+                            block.push_str(&format!("    obfs-min-packet-size: {min}\n"));
+                        }
+                        if let Some(max) = p.gecko_max_packet_size {
+                            block.push_str(&format!("    obfs-max-packet-size: {max}\n"));
+                        }
+                    }
+                }
+                if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                    block.push_str(&format!("    up: \"{up} Mbps\"\n"));
+                }
+                if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                    block.push_str(&format!("    down: \"{down} Mbps\"\n"));
+                }
+                true
+            }
+            InboundProtocol::Tuic => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let cc = non_empty(p.congestion_control.as_deref()).unwrap_or("bbr");
+                let alpn_list = if p.tuic_alpn.is_empty() {
+                    vec!["h3".to_owned()]
+                } else {
+                    p.tuic_alpn.clone()
+                };
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: tuic\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                block.push_str(&format!("    alpn: [{}]\n", alpn_list.join(", ")));
+                block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                block.push_str(&format!("    congestion-controller: {}\n", yaml_quote(cc)));
+                block.push_str("    udp-relay-mode: native\n");
+                if p.zero_rtt_handshake == Some(true) {
+                    block.push_str("    reduce-rtt: true\n");
+                }
+                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                true
+            }
+            InboundProtocol::Shadowsocks => {
+                let (method, password) = ss_client_password(user, inbound);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: ss\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    cipher: {}\n", yaml_quote(&method)));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&password)));
+                block.push_str("    udp: true\n");
+                true
+            }
+            InboundProtocol::Wireguard => {
+                let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+                let ip = wireguard_client_ip(subnet, user.id, all_users)
+                    .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+                let ip_only = ip.split('/').next().unwrap_or("10.88.0.2");
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: wireguard\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    ip: {}\n", yaml_quote(ip_only)));
+                block.push_str(&format!(
+                    "    private-key: {}\n",
+                    yaml_quote(&user.wg_private_key)
+                ));
+                block.push_str(&format!(
+                    "    public-key: {}\n",
+                    yaml_quote(p.wg_public_key.as_deref().unwrap_or(""))
+                ));
+                block.push_str(&format!("    mtu: {}\n", p.wg_mtu.unwrap_or(1420)));
+                block.push_str("    allowed-ips: ['0.0.0.0/0']\n");
+                block.push_str("    remote-dns-resolve: true\n");
+                block.push_str("    udp: true\n");
+                true
+            }
+            InboundProtocol::AnyTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: anytls\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                block.push_str("    udp: true\n");
+                true
+            }
+            InboundProtocol::VmessWs => {
+                let has_tls = has_optional_tls(inbound);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: vmess\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                block.push_str("    alterId: 0\n");
+                block.push_str("    cipher: auto\n");
+                if p.packetaddr {
+                    block.push_str("    packet-encoding: \"packetaddr\"\n");
+                } else if p.xudp == Some(true) {
+                    block.push_str("    packet-encoding: \"xudp\"\n");
+                }
+                block.push_str("    udp: true\n");
+                block.push_str(&format!("    tls: {has_tls}\n"));
+                if has_tls {
+                    if let Some(sni) = non_empty(p.sni.as_deref()) {
+                        block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
+                    }
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                }
+                append_clash_transport(&mut block, inbound, host)
+            }
+            InboundProtocol::Socks5 | InboundProtocol::Mixed => {
+                let has_tls = has_optional_tls(inbound);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: socks5\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    username: {}\n", yaml_quote(&user.username)));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                if has_tls {
+                    block.push_str("    tls: true\n");
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                }
+                block.push_str("    udp: true\n");
+                true
+            }
+            InboundProtocol::Http => {
+                let has_tls = has_optional_tls(inbound);
+                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                block.push_str("    type: http\n");
+                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                block.push_str(&format!("    port: {port}\n"));
+                block.push_str(&format!("    username: {}\n", yaml_quote(&user.username)));
+                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                if has_tls {
+                    block.push_str("    tls: true\n");
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                }
+                true
+            }
+            InboundProtocol::Snell => {
+                // Mihomo v1.19 实测仅支持 Snell 最高 v5；v6 会导致整个配置加载被拒，改由 sing-box 订阅承接。
+                let ver = p.snell_version.unwrap_or(5);
+                if ver > 5 {
+                    false
+                } else {
+                    let psk = non_empty(p.snell_psk.as_deref()).unwrap_or("");
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: snell\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    psk: {}\n", yaml_quote(psk)));
+                    block.push_str(&format!("    version: {ver}\n"));
+                    if let Some(obfs) = non_empty(p.snell_obfs_mode.as_deref()) {
+                        block.push_str("    obfs-opts:\n");
+                        block.push_str(&format!("      mode: {}\n", yaml_quote(obfs)));
+                        if let Some(sni) = non_empty(p.sni.as_deref()) {
+                            block.push_str(&format!("      host: {}\n", yaml_quote(sni)));
+                        }
+                    }
+                    block.push_str("    udp: true\n");
+                    true
+                }
+            }
+            InboundProtocol::ShadowTls => {
+                // Mihomo 通过 `type: ss` + `plugin: shadow-tls` 承载 ShadowTLS v3 → Shadowsocks 链路。
+                if let Some(detour) =
+                    find_detour_inbound(node.id, p.shadowtls_detour.as_deref(), endpoints)
+                        .filter(|ib| ib.protocol == InboundProtocol::Shadowsocks)
+                {
+                    let (method, ss_pass) = ss_client_password(user, detour);
+                    let hs = non_empty(p.shadowtls_handshake_server.as_deref())
+                        .unwrap_or("aws.amazon.com");
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: ss\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    cipher: {}\n", yaml_quote(&method)));
+                    block.push_str(&format!("    password: {}\n", yaml_quote(&ss_pass)));
+                    block.push_str("    plugin: shadow-tls\n");
+                    block.push_str("    plugin-opts:\n");
+                    block.push_str(&format!("      host: {}\n", yaml_quote(hs)));
+                    block.push_str(&format!("      password: {}\n", yaml_quote(&user.password)));
+                    block.push_str("      version: 3\n");
+                    block.push_str("      client-fingerprint: chrome\n");
+                    block.push_str("    udp: true\n");
+                    true
+                } else {
+                    false
+                }
+            }
+            InboundProtocol::Nw3 | InboundProtocol::Naive | InboundProtocol::DokodemoDoor => false,
+        };
+
+        if included {
+            names.push(name);
+            y.push_str(&block);
+        }
+    }
+
+    let ai_group = "AI";
+    let google_group = "Google";
+    let github_group = "GitHub";
+    let telegram_group = "Telegram";
+    let steam_group = "Steam";
+    let ad_group = "广告拦截";
+    let direct_group = "全球直连";
+    let final_group = "漏网之鱼";
+
+    let append_select_group = |out: &mut String, gname: &str, include_direct: bool| {
+        out.push_str(&format!("  - name: {}\n", yaml_quote(gname)));
+        out.push_str("    type: select\n");
+        out.push_str("    proxies:\n");
+        out.push_str(&format!("      - {}\n", yaml_quote(&select_group)));
+        if !names.is_empty() {
+            out.push_str(&format!("      - {}\n", yaml_quote(&auto_group)));
+        }
+        for n in &names {
+            out.push_str(&format!("      - {}\n", yaml_quote(n)));
+        }
+        if include_direct {
+            out.push_str("      - DIRECT\n");
+        }
+    };
+
+    y.push_str("\nproxy-groups:\n");
+    y.push_str(&format!("  - name: {}\n", yaml_quote(&select_group)));
+    y.push_str("    type: select\n");
+    y.push_str("    proxies:\n");
+    if !names.is_empty() {
+        y.push_str(&format!("      - {}\n", yaml_quote(&auto_group)));
+    }
+    for n in &names {
+        y.push_str(&format!("      - {}\n", yaml_quote(n)));
+    }
+    y.push_str("      - DIRECT\n");
+
+    if !names.is_empty() {
+        y.push_str(&format!("  - name: {}\n", yaml_quote(&auto_group)));
+        y.push_str("    type: url-test\n");
+        y.push_str("    url: \"https://www.apple.com/library/test/success.html\"\n");
+        y.push_str("    interval: 300\n");
+        y.push_str("    tolerance: 50\n");
+        y.push_str("    lazy: true\n");
+        y.push_str("    proxies:\n");
+        for n in &names {
+            y.push_str(&format!("      - {}\n", yaml_quote(n)));
+        }
+    }
+
+    if !is_global {
+        append_select_group(&mut y, ai_group, false);
+        append_select_group(&mut y, google_group, false);
+        append_select_group(&mut y, github_group, true);
+        append_select_group(&mut y, telegram_group, false);
+        append_select_group(&mut y, steam_group, true);
+
+        y.push_str(&format!("  - name: {}\n", yaml_quote(ad_group)));
+        y.push_str("    type: select\n");
+        y.push_str("    proxies:\n");
+        y.push_str("      - REJECT\n");
+        y.push_str("      - DIRECT\n");
+
+        y.push_str(&format!("  - name: {}\n", yaml_quote(direct_group)));
+        y.push_str("    type: select\n");
+        y.push_str("    proxies:\n");
+        y.push_str("      - DIRECT\n");
+        y.push_str(&format!("      - {}\n", yaml_quote(&select_group)));
+
+        y.push_str(&format!("  - name: {}\n", yaml_quote(final_group)));
+        y.push_str("    type: select\n");
+        y.push_str("    proxies:\n");
+        y.push_str(&format!("      - {}\n", yaml_quote(&select_group)));
+        y.push_str("      - DIRECT\n");
+
+        // 活跃上游二进制 MRS 规则集（MetaCubeX/meta-rules-dat + MyClash fakeip-filter，jsDelivr 加速）
+        let mrs_providers: &[(&str, &str, &str)] = &[
+            (
+                "ads",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ads-all.mrs",
+            ),
+            (
+                "private",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/private.mrs",
+            ),
+            (
+                "fakeip-filter",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/appshubcc/bett-rules@meta/geo/geosite/fakeip-filter.mrs",
+            ),
+            (
+                "cn",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/cn.mrs",
+            ),
+            (
+                "apple-cn",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/apple@cn.mrs",
+            ),
+            (
+                "microsoft-cn",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/microsoft@cn.mrs",
+            ),
+            (
+                "games-cn",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-games@cn.mrs",
+            ),
+            (
+                "ai",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/category-ai-!cn.mrs",
+            ),
+            (
+                "google",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/google.mrs",
+            ),
+            (
+                "github",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/github.mrs",
+            ),
+            (
+                "telegram",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/telegram.mrs",
+            ),
+            (
+                "steam",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/steam.mrs",
+            ),
+            (
+                "geolocation-!cn",
+                "domain",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geosite/geolocation-!cn.mrs",
+            ),
+            (
+                "cn-ip",
+                "ipcidr",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/cn.mrs",
+            ),
+            (
+                "google-ip",
+                "ipcidr",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/google.mrs",
+            ),
+            (
+                "telegram-ip",
+                "ipcidr",
+                "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo/geoip/telegram.mrs",
+            ),
+        ];
+
+        y.push_str("\nrule-providers:\n");
+        for (pname, behavior, url) in mrs_providers {
+            y.push_str(&format!("  {pname}:\n"));
+            y.push_str("    type: http\n");
+            y.push_str(&format!("    behavior: {behavior}\n"));
+            y.push_str("    format: mrs\n");
+            y.push_str(&format!("    url: \"{url}\"\n"));
+            y.push_str(&format!("    path: ./ruleset/{pname}.mrs\n"));
+            y.push_str("    interval: 86400\n");
+        }
+    }
+
+    y.push_str("\nrules:\n");
+    if !is_global {
+        // 1. 广告拦截
+        y.push_str(&format!("  - RULE-SET,ads,{ad_group}\n"));
+        // 2. 私有网络直连（无 DNS 解析）
+        y.push_str("  - RULE-SET,private,DIRECT\n");
+        y.push_str("  - IP-CIDR,127.0.0.0/8,DIRECT,no-resolve\n");
+        y.push_str("  - IP-CIDR,10.0.0.0/8,DIRECT,no-resolve\n");
+        y.push_str("  - IP-CIDR,172.16.0.0/12,DIRECT,no-resolve\n");
+        y.push_str("  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve\n");
+        y.push_str("  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve\n");
+        y.push_str("  - DOMAIN-SUFFIX,local,DIRECT\n");
+        // 3. 国内直连优先（含 Apple/Microsoft/游戏 CN 下载域名，防偷跑流量）
+        y.push_str(&format!("  - RULE-SET,games-cn,{direct_group}\n"));
+        y.push_str(&format!("  - RULE-SET,apple-cn,{direct_group}\n"));
+        y.push_str(&format!("  - RULE-SET,microsoft-cn,{direct_group}\n"));
+        y.push_str(&format!("  - RULE-SET,cn,{direct_group}\n"));
+        // 4. 海外高频服务分流（域名优先）
+        y.push_str(&format!("  - RULE-SET,ai,{ai_group}\n"));
+        y.push_str(&format!("  - DOMAIN,cdn.usefathom.com,{ai_group}\n"));
+        y.push_str(&format!("  - DOMAIN-SUFFIX,intercom.io,{ai_group}\n"));
+        y.push_str(&format!("  - RULE-SET,google,{google_group}\n"));
+        y.push_str(&format!("  - RULE-SET,github,{github_group}\n"));
+        y.push_str(&format!("  - RULE-SET,telegram,{telegram_group}\n"));
+        y.push_str(&format!("  - RULE-SET,steam,{steam_group}\n"));
+        y.push_str(&format!("  - RULE-SET,geolocation-!cn,{select_group}\n"));
+        // 5. IP 兜底规则
+        y.push_str(&format!("  - RULE-SET,cn-ip,{direct_group}\n"));
+        y.push_str(&format!("  - RULE-SET,google-ip,{google_group}\n"));
+        y.push_str(&format!("  - RULE-SET,telegram-ip,{telegram_group}\n"));
+        y.push_str(&format!("  - MATCH,{final_group}\n"));
+    } else {
+        y.push_str(&format!("  - MATCH,{select_group}\n"));
+    }
+    y
+}
+
+fn singbox_transport_value(inbound: &Inbound, default_host: &str) -> Result<Option<Value>, ()> {
+    let p = &inbound.params;
+    match effective_transport_kind(inbound).as_deref() {
+        None => Ok(None),
+        Some("ws") => {
+            let mut ws = json!({
+                "type": "ws",
+                "path": non_empty(p.ws_path.as_deref()).unwrap_or("/ws")
+            });
+            if let Some(h) = non_empty(p.ws_host.as_deref()) {
+                ws["headers"] = json!({ "Host": h });
+            }
+            Ok(Some(ws))
+        }
+        Some("grpc") => {
+            let svc = grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun"));
+            Ok(Some(json!({
+                "type": "grpc",
+                "service_name": svc
+            })))
+        }
+        Some("httpupgrade") => {
+            let host = non_empty(p.httpupgrade_host.as_deref()).unwrap_or(default_host);
+            Ok(Some(json!({
+                "type": "httpupgrade",
+                "path": non_empty(p.httpupgrade_path.as_deref()).unwrap_or("/upgrade"),
+                "host": host
+            })))
+        }
+        Some("http") => {
+            let mut obj = json!({
+                "type": "http",
+                "path": non_empty(p.http_path.as_deref()).unwrap_or("/")
+            });
+            if !p.http_hosts.is_empty() {
+                obj["host"] = json!(&p.http_hosts);
+            }
+            Ok(Some(obj))
+        }
+        Some("quic") => Ok(Some(json!({ "type": "quic" }))),
+        Some(_) => Err(()),
+    }
+}
+
+pub fn render_singbox_json(
+    title: &str,
+    route_mode: &str,
+    legacy_wg: bool,
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
+    let is_global = route_mode.eq_ignore_ascii_case("global");
+    let mut proxy_tags = Vec::new();
+    let mut node_outbounds = Vec::new();
+    let mut wg_endpoints = Vec::new();
+
+    for (node, inbound) in endpoints {
+        let tag = proxy_display_name(node, inbound);
+        let host = &node.public_host;
+        let port = inbound.client_port();
+        let p = &inbound.params;
+
+        if inbound.protocol == InboundProtocol::Wireguard && !legacy_wg {
+            // sing-box 1.11 / 1.12+ 规范：WireGuard 作为顶层 endpoints[] 声明，由 selector/urltest 通过 tag 引用。
+            let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+            let ip = wireguard_client_ip(subnet, user.id, all_users)
+                .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+            wg_endpoints.push(json!({
+                "type": "wireguard",
+                "tag": tag,
+                "address": [ip],
+                "private_key": user.wg_private_key,
+                "mtu": p.wg_mtu.unwrap_or(1420),
+                "peers": [{
+                    "address": host,
+                    "port": port,
+                    "public_key": p.wg_public_key.as_deref().unwrap_or(""),
+                    "allowed_ips": ["0.0.0.0/0", "::/0"],
+                    "persistent_keepalive_interval": 25
+                }]
+            }));
+            proxy_tags.push(tag);
+            continue;
+        }
+
+        let ob = match inbound.protocol {
+            InboundProtocol::VlessReality => {
+                let sni = non_empty(p.reality_server_name.as_deref())
+                    .or_else(|| non_empty(p.reality_target.as_deref()))
+                    .unwrap_or("aws.amazon.com");
+                let Ok(transport) = singbox_transport_value(inbound, sni) else {
+                    continue;
+                };
+                let mut obj = json!({
+                    "type": "vless",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "uuid": user.uuid,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": sni,
+                        "utls": { "enabled": true, "fingerprint": "chrome" },
+                        "reality": {
+                            "enabled": true,
+                            "public_key": p.reality_public_key.as_deref().unwrap_or(""),
+                            "short_id": p.reality_short_id.as_deref().unwrap_or("")
+                        }
+                    }
+                });
+                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"))
+                {
+                    obj["encryption"] = json!(enc_str);
+                }
+                if let Some(tr) = transport {
+                    obj["transport"] = tr;
+                } else {
+                    obj["flow"] =
+                        json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
+                }
+                obj
+            }
+            InboundProtocol::VlessTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let Ok(transport) = singbox_transport_value(inbound, sni) else {
+                    continue;
+                };
+                let mut obj = json!({
+                    "type": "vless",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "uuid": user.uuid,
+                    "tls": { "enabled": true, "server_name": sni, "insecure": p.allow_insecure }
+                });
+                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"))
+                {
+                    obj["encryption"] = json!(enc_str);
+                }
+                if let Some(tr) = transport {
+                    obj["transport"] = tr;
+                } else {
+                    obj["flow"] =
+                        json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
+                }
+                obj
+            }
+            InboundProtocol::TrojanTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let Ok(transport) = singbox_transport_value(inbound, sni) else {
+                    continue;
+                };
+                let mut obj = json!({
+                    "type": "trojan",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "password": user.password,
+                    "tls": { "enabled": true, "server_name": sni, "insecure": p.allow_insecure }
+                });
+                if let Some(tr) = transport {
+                    obj["transport"] = tr;
+                }
+                obj
+            }
+            InboundProtocol::Hysteria2 => {
+                let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                if non_empty(p.obfs_password.as_deref()).is_some()
+                    && obfs_kind.eq_ignore_ascii_case("gecko")
+                {
+                    continue;
+                }
+                let mut obj = json!({
+                    "type": "hysteria2",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "password": user.password,
+                    "tls": { "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure }
+                });
+                if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
+                    obj["obfs"] = json!({ "type": "salamander", "password": obfs });
+                }
+                if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                    obj["up_mbps"] = json!(up);
+                }
+                if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                    obj["down_mbps"] = json!(down);
+                }
+                obj
+            }
+            InboundProtocol::Tuic => {
+                let alpn = if p.tuic_alpn.is_empty() {
+                    vec!["h3".to_owned()]
+                } else {
+                    p.tuic_alpn.clone()
+                };
+                let mut obj = json!({
+                    "type": "tuic",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "uuid": user.uuid,
+                    "password": user.password,
+                    "congestion_control": non_empty(p.congestion_control.as_deref()).unwrap_or("bbr"),
+                    "udp_relay_mode": "native",
+                    "tls": {
+                        "enabled": true,
+                        "alpn": alpn,
+                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                        "insecure": p.allow_insecure
+                    }
+                });
+                if p.zero_rtt_handshake == Some(true) {
+                    obj["zero_rtt_handshake"] = json!(true);
+                }
+                obj
+            }
+            InboundProtocol::Shadowsocks => {
+                let (method, password) = ss_client_password(user, inbound);
+                json!({
+                    "type": "shadowsocks",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "method": method,
+                    "password": password
+                })
+            }
+            InboundProtocol::Wireguard => {
+                let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+                let ip = wireguard_client_ip(subnet, user.id, all_users)
+                    .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+                json!({
+                    "type": "wireguard",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "local_address": [ip],
+                    "private_key": user.wg_private_key,
+                    "peer_public_key": p.wg_public_key.as_deref().unwrap_or(""),
+                    "mtu": p.wg_mtu.unwrap_or(1420)
+                })
+            }
+            InboundProtocol::AnyTls => json!({
+                "type": "anytls",
+                "tag": tag,
+                "server": host,
+                "server_port": port,
+                "password": user.password,
+                "tls": { "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure }
+            }),
+            InboundProtocol::VmessWs => {
+                let Ok(transport) = singbox_transport_value(inbound, host) else {
+                    continue;
+                };
+                let mut obj = json!({
+                    "type": "vmess",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "uuid": user.uuid,
+                    "security": "auto"
+                });
+                if p.packetaddr {
+                    obj["packet_encoding"] = json!("packetaddr");
+                } else if p.xudp == Some(true) {
+                    obj["packet_encoding"] = json!("xudp");
+                }
+                if let Some(tr) = transport {
+                    obj["transport"] = tr;
+                }
+                if has_optional_tls(inbound) {
+                    obj["tls"] = json!({
+                        "enabled": true,
+                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                        "insecure": p.allow_insecure
+                    });
+                }
+                obj
+            }
+            InboundProtocol::Socks5 | InboundProtocol::Mixed => {
+                let mut obj = json!({
+                    "type": "socks",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "username": user.username,
+                    "password": user.password
+                });
+                if has_optional_tls(inbound) {
+                    obj["tls"] = json!({
+                        "enabled": true,
+                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                        "insecure": p.allow_insecure
+                    });
+                }
+                obj
+            }
+            InboundProtocol::Http => {
+                let mut obj = json!({
+                    "type": "http",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "username": user.username,
+                    "password": user.password
+                });
+                if has_optional_tls(inbound) {
+                    obj["tls"] = json!({
+                        "enabled": true,
+                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                        "insecure": p.allow_insecure
+                    });
+                }
+                obj
+            }
+            InboundProtocol::Naive => {
+                let mut obj = json!({
+                    "type": "naive",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "username": user.username,
+                    "password": user.password,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                        "insecure": p.allow_insecure
+                    }
+                });
+                if p.naive_h3 {
+                    obj["quic"] = json!(true);
+                }
+                obj
+            }
+            InboundProtocol::ShadowTls => {
+                let hs =
+                    non_empty(p.shadowtls_handshake_server.as_deref()).unwrap_or("aws.amazon.com");
+                let stls_tag = format!("{tag}-stls");
+                let stls_ob = json!({
+                    "type": "shadowtls",
+                    "tag": stls_tag,
+                    "server": host,
+                    "server_port": port,
+                    "version": 3,
+                    "password": user.password,
+                    "tls": {
+                        "enabled": true,
+                        "server_name": hs,
+                        "utls": { "enabled": true, "fingerprint": "chrome" }
+                    }
+                });
+                if let Some(detour) =
+                    find_detour_inbound(node.id, p.shadowtls_detour.as_deref(), endpoints)
+                {
+                    let inner = match detour.protocol {
+                        InboundProtocol::Shadowsocks => {
+                            let (method, password) = ss_client_password(user, detour);
+                            Some(json!({
+                                "type": "shadowsocks",
+                                "tag": tag,
+                                "method": method,
+                                "password": password,
+                                "detour": stls_tag
+                            }))
+                        }
+                        InboundProtocol::Socks5 | InboundProtocol::Mixed => Some(json!({
+                            "type": "socks",
+                            "tag": tag,
+                            "username": user.username,
+                            "password": user.password,
+                            "detour": stls_tag
+                        })),
+                        InboundProtocol::VmessWs => Some(json!({
+                            "type": "vmess",
+                            "tag": tag,
+                            "uuid": user.uuid,
+                            "security": "auto",
+                            "detour": stls_tag
+                        })),
+                        _ => None,
+                    };
+                    if let Some(inner_ob) = inner {
+                        node_outbounds.push(stls_ob);
+                        proxy_tags.push(tag);
+                        node_outbounds.push(inner_ob);
+                    }
+                }
+                continue;
+            }
+            InboundProtocol::Snell => {
+                let ver = p.snell_version.unwrap_or(5);
+                let wire = if (4..=5).contains(&ver) { 4 } else { 6 };
+                let obfs = non_empty(p.snell_obfs_mode.as_deref());
+                if wire == 4 && obfs.is_some_and(|m| m.eq_ignore_ascii_case("tls")) {
+                    continue;
+                }
+                let mut obj = json!({
+                    "type": "snell",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "version": wire,
+                    "psk": non_empty(p.snell_psk.as_deref()).unwrap_or("")
+                });
+                if wire == 4 {
+                    if let Some(m) = obfs {
+                        obj["obfs_mode"] = json!(m);
+                    }
+                } else {
+                    obj["userkey"] = json!(user.password);
+                    if let Some(mode) = non_empty(p.snell_mode.as_deref()) {
+                        obj["mode"] = json!(mode);
+                    }
+                }
+                obj
+            }
+            InboundProtocol::Nw3 | InboundProtocol::DokodemoDoor => {
+                continue;
+            }
+        };
+        proxy_tags.push(tag);
+        node_outbounds.push(ob);
+    }
+
+    let mut selector_members = Vec::new();
+    if !proxy_tags.is_empty() {
+        selector_members.push(format!("{title}-auto"));
+    }
+    selector_members.extend(proxy_tags.clone());
+    selector_members.push("direct".to_owned());
+
+    let mut outbounds = vec![json!({
+        "type": "selector",
+        "tag": title,
+        "outbounds": selector_members
+    })];
+    if !proxy_tags.is_empty() {
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": format!("{title}-auto"),
+            "outbounds": proxy_tags,
+            "url": "https://www.gstatic.com/generate_204",
+            "interval": "5m"
+        }));
+    }
+    outbounds.extend(node_outbounds);
+    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+
+    let route = if is_global {
+        json!({ "final": title })
+    } else {
+        json!({
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rule_set": [
+                {
+                    "tag": "geosite-ads",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-private",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-private.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-apple-cn",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-apple@cn.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-microsoft-cn",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-microsoft@cn.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-cn",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-ai",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ai-!cn.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-google",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-github",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-github.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-telegram",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-telegram.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geosite-geolocation-!cn",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
+                    "download_detour": title
+                },
+                {
+                    "tag": "geoip-cn",
+                    "type": "remote",
+                    "format": "binary",
+                    "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+                    "download_detour": title
+                }
+            ],
+            "rules": [
+                { "ip_is_private": true, "outbound": "direct" },
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" },
+                { "rule_set": ["geosite-ads"], "action": "reject" },
+                { "rule_set": ["geosite-private", "geosite-apple-cn", "geosite-microsoft-cn", "geosite-cn"], "outbound": "direct" },
+                { "rule_set": ["geosite-ai", "geosite-google", "geosite-github", "geosite-telegram", "geosite-geolocation-!cn"], "outbound": title },
+                { "rule_set": ["geoip-cn"], "outbound": "direct" }
+            ],
+            "final": title
+        })
+    };
+
+    let mut root = Map::new();
+    if !is_global {
+        root.insert(
+            "dns".to_owned(),
+            json!({
+                "servers": [
+                    { "tag": "dns-remote", "address": "https://1.1.1.1/dns-query", "detour": title },
+                    { "tag": "dns-local", "address": "223.5.5.5", "detour": "direct" }
+                ],
+                "rules": [
+                    { "rule_set": ["geosite-private", "geosite-apple-cn", "geosite-microsoft-cn", "geosite-cn"], "server": "dns-local" }
+                ],
+                "final": "dns-remote",
+                "independent_cache": true
+            }),
+        );
+    }
+    if !wg_endpoints.is_empty() {
+        root.insert("endpoints".to_owned(), json!(wg_endpoints));
+    }
+    root.insert("outbounds".to_owned(), json!(outbounds));
+    root.insert("route".to_owned(), route);
+
+    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_owned()) + "\n"
+}
+
+fn build_xray_stream_settings(
+    inbound: &Inbound,
+    default_host: &str,
+    security_kind: Option<&str>,
+    security_obj: Option<(&str, Value)>,
+) -> Value {
+    let p = &inbound.params;
+    let mut ss = Map::new();
+
+    match effective_transport_kind(inbound).as_deref() {
+        None => {
+            ss.insert("network".into(), json!("tcp"));
+        }
+        Some("ws") => {
+            let mut ws = json!({
+                "path": non_empty(p.ws_path.as_deref()).unwrap_or("/ws")
+            });
+            if let Some(h) = non_empty(p.ws_host.as_deref()) {
+                ws["host"] = json!(h);
+            }
+            ss.insert("network".into(), json!("ws"));
+            ss.insert("wsSettings".into(), ws);
+        }
+        Some("grpc") => {
+            let svc = grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun"));
+            ss.insert("network".into(), json!("grpc"));
+            ss.insert("grpcSettings".into(), json!({ "serviceName": svc }));
+        }
+        Some("xhttp") => {
+            let mut xh = json!({
+                "path": non_empty(p.xhttp_path.as_deref()).unwrap_or("/xhttp"),
+                "mode": non_empty(p.xhttp_mode.as_deref()).unwrap_or("auto")
+            });
+            if let Some(h) = non_empty(p.xhttp_host.as_deref()) {
+                xh["host"] = json!(h);
+            }
+            ss.insert("network".into(), json!("xhttp"));
+            ss.insert("xhttpSettings".into(), xh);
+        }
+        Some("httpupgrade") => {
+            let mut up = json!({
+                "path": non_empty(p.httpupgrade_path.as_deref()).unwrap_or("/upgrade")
+            });
+            if let Some(h) = non_empty(p.httpupgrade_host.as_deref()) {
+                up["host"] = json!(h);
+            }
+            ss.insert("network".into(), json!("httpupgrade"));
+            ss.insert("httpupgradeSettings".into(), up);
+        }
+        Some("kcp") => {
+            let mut kcp = json!({
+                "header": { "type": non_empty(p.kcp_header.as_deref()).unwrap_or("none") }
+            });
+            if let Some(mtu) = p.kcp_mtu {
+                kcp["mtu"] = json!(mtu);
+            }
+            if let Some(tti) = p.kcp_tti {
+                kcp["tti"] = json!(tti);
+            }
+            if let Some(seed) = non_empty(p.kcp_seed.as_deref()) {
+                kcp["seed"] = json!(seed);
+            }
+            ss.insert("network".into(), json!("kcp"));
+            ss.insert("kcpSettings".into(), kcp);
+        }
+        Some("http") => {
+            let hosts = if p.http_hosts.is_empty() {
+                vec![default_host.to_owned()]
+            } else {
+                p.http_hosts.clone()
+            };
+            ss.insert("network".into(), json!("h2"));
+            ss.insert(
+                "httpSettings".into(),
+                json!({
+                    "path": non_empty(p.http_path.as_deref()).unwrap_or("/"),
+                    "host": hosts
+                }),
+            );
+        }
+        Some("quic") => {
+            ss.insert("network".into(), json!("quic"));
+            ss.insert("quicSettings".into(), json!({}));
+        }
+        Some(_) => {
+            ss.insert("network".into(), json!("tcp"));
+        }
+    }
+
+    if let Some(kind) = security_kind {
+        ss.insert("security".into(), json!(kind));
+    }
+    if let Some((key, mut obj)) = security_obj {
+        if effective_transport_kind(inbound).as_deref() == Some("xhttp")
+            && p.xhttp_h3
+            && key == "tlsSettings"
+        {
+            obj["alpn"] = json!(["h3"]);
+        }
+        ss.insert(key.into(), obj);
+    }
+
+    Value::Object(ss)
+}
+
+pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String {
+    let mut outbounds = Vec::new();
+    for (node, inbound) in endpoints {
+        let tag = proxy_display_name(node, inbound);
+        let host = &node.public_host;
+        let port = inbound.client_port();
+        let p = &inbound.params;
+        let transport_kind = effective_transport_kind(inbound);
+
+        let ob = match inbound.protocol {
+            InboundProtocol::VlessReality => {
+                let sni = non_empty(p.reality_server_name.as_deref())
+                    .or_else(|| non_empty(p.reality_target.as_deref()))
+                    .unwrap_or("aws.amazon.com");
+                let mut u = json!({
+                    "id": user.uuid,
+                    "encryption": non_empty(p.vless_encryption.as_deref()).unwrap_or("none")
+                });
+                if transport_kind.is_none() {
+                    u["flow"] =
+                        json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
+                }
+                let mut reality = json!({
+                    "serverName": sni,
+                    "fingerprint": "chrome",
+                    "publicKey": p.reality_public_key.as_deref().unwrap_or(""),
+                    "shortId": p.reality_short_id.as_deref().unwrap_or("")
+                });
+                if let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref()) {
+                    reality["mldsa65Verify"] = json!(pqv);
+                }
+                json!({
+                    "tag": tag,
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": host,
+                            "port": port,
+                            "users": [u]
+                        }]
+                    },
+                    "streamSettings": build_xray_stream_settings(
+                        inbound,
+                        sni,
+                        Some("reality"),
+                        Some(("realitySettings", reality))
+                    )
+                })
+            }
+            InboundProtocol::VlessTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let mut u = json!({
+                    "id": user.uuid,
+                    "encryption": non_empty(p.vless_encryption.as_deref()).unwrap_or("none")
+                });
+                if transport_kind.is_none() {
+                    u["flow"] =
+                        json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
+                }
+                let tls = json!({
+                    "serverName": sni,
+                    "allowInsecure": p.allow_insecure
+                });
+                json!({
+                    "tag": tag,
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": host,
+                            "port": port,
+                            "users": [u]
+                        }]
+                    },
+                    "streamSettings": build_xray_stream_settings(
+                        inbound,
+                        sni,
+                        Some("tls"),
+                        Some(("tlsSettings", tls))
+                    )
+                })
+            }
+            InboundProtocol::TrojanTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let tls = json!({
+                    "serverName": sni,
+                    "allowInsecure": p.allow_insecure
+                });
+                json!({
+                    "tag": tag,
+                    "protocol": "trojan",
+                    "settings": {
+                        "servers": [{ "address": host, "port": port, "password": user.password }]
+                    },
+                    "streamSettings": build_xray_stream_settings(
+                        inbound,
+                        sni,
+                        Some("tls"),
+                        Some(("tlsSettings", tls))
+                    )
+                })
+            }
+            InboundProtocol::Shadowsocks => {
+                let (method, password) = ss_client_password(user, inbound);
+                let mut obj = json!({
+                    "tag": tag,
+                    "protocol": "shadowsocks",
+                    "settings": {
+                        "servers": [{ "address": host, "port": port, "method": method, "password": password }]
+                    }
+                });
+                if transport_kind.is_some() {
+                    obj["streamSettings"] = build_xray_stream_settings(inbound, host, None, None);
+                }
+                obj
+            }
+            InboundProtocol::VmessWs => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let (sec_kind, sec_obj) = if has_optional_tls(inbound) {
+                    (
+                        Some("tls"),
+                        Some((
+                            "tlsSettings",
+                            json!({ "serverName": sni, "allowInsecure": p.allow_insecure }),
+                        )),
+                    )
+                } else {
+                    (None, None)
+                };
+                json!({
+                    "tag": tag,
+                    "protocol": "vmess",
+                    "settings": {
+                        "vnext": [{
+                            "address": host,
+                            "port": port,
+                            "users": [{ "id": user.uuid, "security": "auto" }]
+                        }]
+                    },
+                    "streamSettings": build_xray_stream_settings(inbound, sni, sec_kind, sec_obj)
+                })
+            }
+            InboundProtocol::Socks5 | InboundProtocol::Mixed => json!({
+                "tag": tag,
+                "protocol": "socks",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "users": [{ "user": user.username, "pass": user.password }]
+                    }]
+                }
+            }),
+            InboundProtocol::Http => json!({
+                "tag": tag,
+                "protocol": "http",
+                "settings": {
+                    "servers": [{
+                        "address": host,
+                        "port": port,
+                        "users": [{ "user": user.username, "pass": user.password }]
+                    }]
+                }
+            }),
+            _ => continue,
+        };
+        outbounds.push(ob);
+    }
+    outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
+    let routing = json!({
+        "domainStrategy": "IPIfNonMatch",
+        "rules": [
+            { "type": "field", "domain": ["geosite:category-ads-all"], "outboundTag": "block" },
+            { "type": "field", "ip": ["geoip:private"], "outboundTag": "direct" },
+            { "type": "field", "domain": ["geosite:cn"], "outboundTag": "direct" },
+            { "type": "field", "ip": ["geoip:cn"], "outboundTag": "direct" }
+        ]
+    });
+    serde_json::to_string_pretty(&json!({ "outbounds": outbounds, "routing": routing }))
+        .unwrap_or_else(|_| "{}".into())
+        + "\n"
+}
+
+/// 生成 Anywhere 客户端 AJSON 订阅（与 Dubhe `dubhe export --target anywhere` 格式完全对齐）。
+pub fn render_anywhere_json(title: &str, user: &User, endpoints: &[(&Node, &Inbound)]) -> String {
+    let mut proxies = Vec::new();
+
+    for (index, (node, inbound)) in endpoints.iter().enumerate() {
+        let p = &inbound.params;
+        let transport_kind = effective_transport_kind(inbound);
+        let mut out = Map::new();
+        out.insert("id".into(), json!(format!("n{index}")));
+        out.insert("name".into(), json!(proxy_display_name(node, inbound)));
+        out.insert("server".into(), json!(node.public_host));
+        out.insert("port".into(), json!(inbound.client_port()));
+
+        let is_vless = matches!(
+            inbound.protocol,
+            InboundProtocol::VlessReality | InboundProtocol::VlessTls
+        );
+
+        match inbound.protocol {
+            InboundProtocol::VlessReality | InboundProtocol::VlessTls => {
+                out.insert("protocol".into(), json!("vless"));
+                out.insert("uuid".into(), json!(user.uuid));
+                if transport_kind.is_none() {
+                    let flow = non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision");
+                    out.insert("flow".into(), json!(flow));
+                }
+                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"))
+                {
+                    out.insert("encryption".into(), json!(enc_str));
+                }
+            }
+            InboundProtocol::TrojanTls => {
+                out.insert("protocol".into(), json!("trojan"));
+                out.insert("password".into(), json!(user.password));
+            }
+            InboundProtocol::Shadowsocks => {
+                let (method, password) = ss_client_password(user, inbound);
+                out.insert("protocol".into(), json!("shadowsocks"));
+                out.insert("method".into(), json!(method));
+                out.insert("password".into(), json!(password));
+            }
+            InboundProtocol::Hysteria2 => {
+                out.insert("protocol".into(), json!("hysteria"));
+                out.insert("password".into(), json!(user.password));
+                if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                    out.insert("upMbps".into(), json!(up));
+                }
+                if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                    out.insert("downMbps".into(), json!(down));
+                }
+                if let Some(obfs_pw) = non_empty(p.obfs_password.as_deref()) {
+                    let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                    let mut opts = json!({ "type": obfs_kind, "password": obfs_pw });
+                    if let Some(min) = p.gecko_min_packet_size {
+                        opts["minPacketSize"] = json!(min);
+                    }
+                    if let Some(max) = p.gecko_max_packet_size {
+                        opts["maxPacketSize"] = json!(max);
+                    }
+                    out.insert("obfs".into(), opts);
+                }
+            }
+            InboundProtocol::AnyTls => {
+                out.insert("protocol".into(), json!("anytls"));
+                out.insert("password".into(), json!(user.password));
+            }
+            InboundProtocol::Nw3 => {
+                out.insert("protocol".into(), json!("nowhere"));
+                out.insert(
+                    "key".into(),
+                    json!(non_empty(p.nw3_key.as_deref()).unwrap_or("")),
+                );
+                out.insert("morph".into(), json!(p.nw3_morph.unwrap_or(true)));
+                if let Some(grade) = non_empty(p.nw3_grade.as_deref()) {
+                    out.insert("grade".into(), json!(grade));
+                }
+                if let Some(cipher) = non_empty(p.nw3_cipher.as_deref()) {
+                    out.insert("cipher".into(), json!(cipher));
+                }
+            }
+            _ => continue,
+        }
+
+        // Anywhere AJSON 仅对 VLESS 读取 transport（支持 ws/grpc/httpupgrade/xhttp 非 h3）
+        if is_vless {
+            match transport_kind.as_deref() {
+                None => {}
+                Some("ws") => {
+                    let mut ws = json!({
+                        "type": "ws",
+                        "path": non_empty(p.ws_path.as_deref()).unwrap_or("/ws")
+                    });
+                    if let Some(h) = non_empty(p.ws_host.as_deref()) {
+                        ws["host"] = json!(h);
+                    }
+                    out.insert("transport".into(), ws);
+                }
+                Some("grpc") => {
+                    let svc =
+                        grpc_service_name(non_empty(p.grpc_path.as_deref()).unwrap_or("/grpc/Tun"));
+                    out.insert(
+                        "transport".into(),
+                        json!({
+                            "type": "grpc",
+                            "serviceName": svc,
+                            "multiMode": false
+                        }),
+                    );
+                }
+                Some("httpupgrade") => {
+                    let mut up = json!({
+                        "type": "httpupgrade",
+                        "path": non_empty(p.httpupgrade_path.as_deref()).unwrap_or("/upgrade")
+                    });
+                    if let Some(h) = non_empty(p.httpupgrade_host.as_deref()) {
+                        up["host"] = json!(h);
+                    }
+                    out.insert("transport".into(), up);
+                }
+                Some("xhttp") => {
+                    if p.xhttp_h3 {
+                        continue;
+                    }
+                    let mut xh = json!({
+                        "type": "xhttp",
+                        "path": non_empty(p.xhttp_path.as_deref()).unwrap_or("/xhttp"),
+                        "mode": non_empty(p.xhttp_mode.as_deref()).unwrap_or("auto")
+                    });
+                    if let Some(h) = non_empty(p.xhttp_host.as_deref()) {
+                        xh["host"] = json!(h);
+                    }
+                    out.insert("transport".into(), xh);
+                }
+                Some(_) => continue,
+            }
+        } else if transport_kind.is_some() {
+            continue;
+        }
+
+        // nowhere 固定 TLS 1.3，AJSON 中不接受 security 字段
+        if inbound.protocol == InboundProtocol::Nw3 {
+            proxies.push(Value::Object(out));
+            continue;
+        }
+
+        match inbound.protocol {
+            InboundProtocol::VlessReality => {
+                let sni = non_empty(p.reality_server_name.as_deref())
+                    .or_else(|| non_empty(p.reality_target.as_deref()))
+                    .unwrap_or("aws.amazon.com");
+                out.insert(
+                    "security".into(),
+                    json!({
+                        "type": "reality",
+                        "sni": sni,
+                        "publicKey": p.reality_public_key.as_deref().unwrap_or(""),
+                        "shortId": p.reality_short_id.as_deref().unwrap_or(""),
+                        "fingerprint": "chrome"
+                    }),
+                );
+            }
+            InboundProtocol::VlessTls
+            | InboundProtocol::TrojanTls
+            | InboundProtocol::Hysteria2
+            | InboundProtocol::AnyTls => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+                out.insert("security".into(), json!({ "type": "tls", "sni": sni }));
+            }
+            InboundProtocol::Shadowsocks => {}
+            _ => {}
+        }
+
+        proxies.push(Value::Object(out));
+    }
+
+    serde_json::to_string_pretty(&json!({
+        "anywhere": 1,
+        "name": title,
+        "proxies": proxies
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+        + "\n"
+}
+
+pub fn render_wireguard_conf(
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
+    let mut out = String::new();
+    for (node, inbound) in endpoints {
+        if inbound.protocol != InboundProtocol::Wireguard {
+            continue;
+        }
+        let p = &inbound.params;
+        let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+        let ip = wireguard_client_ip(subnet, user.id, all_users)
+            .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+        out.push_str(&format!("# Node: {} ({})\n", node.name, inbound.tag));
+        out.push_str("[Interface]\n");
+        out.push_str(&format!("PrivateKey = {}\n", user.wg_private_key));
+        out.push_str(&format!("Address = {ip}\n"));
+        out.push_str("DNS = 1.1.1.1, 8.8.8.8\n");
+        out.push_str(&format!("MTU = {}\n\n", p.wg_mtu.unwrap_or(1420)));
+        out.push_str("[Peer]\n");
+        out.push_str(&format!(
+            "PublicKey = {}\n",
+            p.wg_public_key.as_deref().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "Endpoint = {}:{}\n",
+            host_port_bracket(&node.public_host),
+            inbound.client_port()
+        ));
+        out.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
+        out.push_str("PersistentKeepalive = 25\n\n");
+    }
+    if out.is_empty() {
+        "# 当前用户未分配 WireGuard 入站节点\n".to_owned()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Store;
+    use crate::models::{
+        CreateInboundRequest, CreateNodeRequest, CreateUserRequest, InboundParams, NodeMode,
+    };
+
+    #[test]
+    fn renders_all_subscription_formats_and_userinfo_header() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "jp-1".into(),
+                public_host: "jp.example.com".into(),
+                group_name: "JP".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/jp.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "reality".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "wg0".into(),
+                protocol: InboundProtocol::Wireguard,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 51820,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["JP".into()],
+                quota_bytes: 100 * 1024 * 1024 * 1024,
+                expires_at_ms: Some(1_800_000_000_000),
+                reset_day: Some(1),
+            })
+            .unwrap();
+
+        let settings = AppSettings {
+            sub_base_url: "https://sub.example.com".into(),
+            profile_title: "MyDubhe".into(),
+            sync_interval_secs: 10,
+            sub_exclude_offline: false,
+            sub_route_mode: "rule".into(),
+        };
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+
+        let preview = build_user_preview(&settings, &user, &nodes, &inbounds, &users);
+        assert_eq!(preview.node_count, 2);
+        assert_eq!(preview.uris.len(), 1);
+        assert!(preview.uris[0].starts_with("vless://"));
+        assert!(preview.clash_yaml.contains("type: vless"));
+        assert!(preview.clash_yaml.contains("type: wireguard"));
+        assert!(preview.clash_yaml.contains("allowed-ips: ['0.0.0.0/0']"));
+        assert!(preview.clash_yaml.contains("enhanced-mode: fake-ip"));
+        assert!(
+            preview
+                .clash_yaml
+                .contains("IP-CIDR,192.168.0.0/16,DIRECT,no-resolve")
+        );
+
+        let ajson: Value = serde_json::from_str(&preview.anywhere_json).unwrap();
+        assert_eq!(ajson["anywhere"], 1);
+        assert_eq!(ajson["name"], "MyDubhe");
+        assert_eq!(ajson["proxies"][0]["protocol"], "vless");
+        assert_eq!(ajson["proxies"][0]["security"]["type"], "reality");
+
+        // sing-box 1.12+ 默认将 WireGuard 放在顶层 endpoints[] 中
+        let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
+        assert_eq!(sb["endpoints"][0]["type"], "wireguard");
+        assert_eq!(sb["endpoints"][0]["peers"][0]["port"], 51820);
+        assert!(
+            !sb["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["type"] == "wireguard")
+        );
+        assert_eq!(sb["route"]["rules"][0]["ip_is_private"], true);
+
+        // ?compat=legacy 兼容 sing-box <= 1.10 将 WireGuard 放回 outbounds[]
+        let legacy_sb_text = render_subscription_body(
+            SubFormat::SingBox,
+            RenderOptions { legacy_wg: true },
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        );
+        let legacy_sb: Value = serde_json::from_str(&legacy_sb_text).unwrap();
+        assert!(legacy_sb.get("endpoints").is_none());
+        assert!(
+            legacy_sb["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|o| o["type"] == "wireguard")
+        );
+
+        // sub_exclude_offline 开启时过滤掉离线节点
+        let strict_settings = AppSettings {
+            sub_exclude_offline: true,
+            ..settings.clone()
+        };
+        let strict_preview = build_user_preview(&strict_settings, &user, &nodes, &inbounds, &users);
+        assert_eq!(strict_preview.node_count, 0);
+
+        assert!(preview.wg_conf.contains("Address = 10.88.0.2/32"));
+        assert!(format_profile_title_header("我的Dubhe").starts_with("base64:"));
+        assert_eq!(
+            preview.userinfo_header,
+            "upload=0; download=0; total=107374182400; expire=1800000000"
+        );
+        assert_eq!(
+            SubFormat::resolve(None, Some("ClashVerge/2.0")),
+            SubFormat::Clash
+        );
+        assert_eq!(
+            SubFormat::resolve(None, Some("sing-box 1.12")),
+            SubFormat::SingBox
+        );
+        assert_eq!(
+            SubFormat::resolve(Some("anywhere"), None),
+            SubFormat::Anywhere
+        );
+        assert_eq!(
+            SubFormat::resolve(None, Some("Anywhere/1.4")),
+            SubFormat::Anywhere
+        );
+        assert_eq!(
+            SubFormat::resolve(Some("wg"), Some("ClashVerge/2.0")),
+            SubFormat::Wireguard
+        );
+
+        // 数字序号 Tag 直接拼接无连字符（如 🇺🇸US + 01 -> 🇺🇸US01）
+        let mut num_node = nodes[0].clone();
+        num_node.name = "🇺🇸US".into();
+        let mut num_ib = inbounds[0].clone();
+        num_ib.tag = "01".into();
+        assert_eq!(proxy_display_name(&num_node, &num_ib), "🇺🇸US01");
+    }
+
+    #[test]
+    fn renders_new_protocols_transports_and_anywhere_ajson() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "hk-2".into(),
+                public_host: "hk.example.com".into(),
+                group_name: "HK".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/hk.json".into(),
+                dubhe_api_addr: "127.0.0.1:9091".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+
+        // NW3 v3.6 (grade + cipher)
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "nw3-in".into(),
+                protocol: InboundProtocol::Nw3,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    nw3_morph: Some(true),
+                    nw3_grade: Some("core".into()),
+                    nw3_cipher: Some("aes".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Snell v5（Clash/Mihomo 兼容最高 v5）+ Snell v6（sing-box 承接）
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-v5".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 6159,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    snell_version: Some(5),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-in".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 6160,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    snell_version: Some(6),
+                    snell_mode: Some("default".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Naive H3
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "naive-in".into(),
+                protocol: InboundProtocol::Naive,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    sni: Some("naive.example.com".into()),
+                    naive_h3: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Shadowsocks + ShadowTLS v3 detour chain
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "ss-inner".into(),
+                protocol: InboundProtocol::Shadowsocks,
+                listen_ip: "127.0.0.1".into(),
+                listen_port: 8388,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "stls-in".into(),
+                protocol: InboundProtocol::ShadowTls,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8445,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    shadowtls_handshake_server: Some("www.apple.com".into()),
+                    shadowtls_detour: Some("ss-inner".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // VLESS + REALITY + XHTTP
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-xhttp".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8446,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    transport_type: Some("xhttp".into()),
+                    xhttp_path: Some("/xh".into()),
+                    xhttp_mode: Some("packet-up".into()),
+                    vless_encryption: Some("mlkem768x25519plus.native.0rtt.test".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Hysteria2 + Gecko
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-gecko".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8447,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    sni: Some("hy2.example.com".into()),
+                    obfs_type: Some("gecko".into()),
+                    obfs_password: Some("gecko-secret".into()),
+                    gecko_min_packet_size: Some(64),
+                    gecko_max_packet_size: Some(1200),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["HK".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        let settings = AppSettings::default();
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+        let preview = build_user_preview(&settings, &user, &nodes, &inbounds, &users);
+
+        assert!(preview.uris.iter().any(|u| u.starts_with("nowhere://")));
+        assert!(preview.uris.iter().any(|u| u.starts_with("naive+quic://")));
+        assert!(
+            preview
+                .uris
+                .iter()
+                .any(|u| u.contains("type=xhttp") && u.contains("packet%2Dup"))
+        );
+
+        // Clash: Snell v5 保留、Snell v6 跳过（防 Mihomo 拒绝），同时支持 XHTTP / VLESS Encryption / Hy2 Gecko / ShadowTLS
+        assert!(preview.clash_yaml.contains("type: snell"));
+        assert!(preview.clash_yaml.contains("version: 5"));
+        assert!(!preview.clash_yaml.contains("version: 6"));
+        assert!(preview.clash_yaml.contains("network: xhttp"));
+        assert!(
+            preview
+                .clash_yaml
+                .contains("encryption: \"mlkem768x25519plus.native.0rtt.test\"")
+        );
+        assert!(preview.clash_yaml.contains("obfs: \"gecko\""));
+        assert!(preview.clash_yaml.contains("obfs-min-packet-size: 64"));
+        assert!(preview.clash_yaml.contains("plugin: shadow-tls"));
+        assert!(preview.clash_yaml.contains("\"rule-set:apple-cn\":"));
+        assert!(preview.clash_yaml.contains("\"rule-set:games-cn\":"));
+
+        // sing-box: default_domain_resolver + Naive + ShadowTLS + Snell v5(wire 4)/v6
+        let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
+        assert_eq!(sb["route"]["default_domain_resolver"], "dns-local");
+        let obs = sb["outbounds"].as_array().unwrap();
+        assert!(
+            obs.iter()
+                .any(|o| o["type"] == "naive" && o["quic"] == true)
+        );
+        assert!(
+            obs.iter()
+                .any(|o| o["type"] == "snell" && o["version"] == 6 && o["mode"] == "default")
+        );
+        assert!(
+            obs.iter()
+                .any(|o| o["type"] == "snell" && o["version"] == 4)
+        );
+        assert!(
+            obs.iter()
+                .any(|o| o["type"] == "shadowtls" && o["version"] == 3)
+        );
+        assert!(
+            obs.iter()
+                .any(|o| o["type"] == "shadowsocks" && o["detour"] == "hk-2-stls-in-stls")
+        );
+
+        // Xray: VLESS XHTTP + VLESS encryption
+        let xr: Value = serde_json::from_str(&preview.xray_json).unwrap();
+        let xobs = xr["outbounds"].as_array().unwrap();
+        assert!(xobs.iter().any(|o| {
+            o["tag"] == "hk-2-vless-xhttp"
+                && o["streamSettings"]["network"] == "xhttp"
+                && o["settings"]["vnext"][0]["users"][0]["encryption"]
+                    == "mlkem768x25519plus.native.0rtt.test"
+        }));
+
+        // Anywhere AJSON: NW3 + VLESS XHTTP + Hy2 Gecko
+        let ajson: Value = serde_json::from_str(&preview.anywhere_json).unwrap();
+        let proxies = ajson["proxies"].as_array().unwrap();
+        assert!(proxies.iter().any(|p| {
+            p["protocol"] == "nowhere"
+                && p["grade"] == "core"
+                && p["cipher"] == "aes"
+                && p.get("security").is_none()
+        }));
+        assert!(proxies.iter().any(|p| {
+            p["protocol"] == "vless"
+                && p["transport"]["type"] == "xhttp"
+                && p["encryption"] == "mlkem768x25519plus.native.0rtt.test"
+        }));
+        assert!(proxies.iter().any(|p| {
+            p["protocol"] == "hysteria"
+                && p["obfs"]["type"] == "gecko"
+                && p["obfs"]["minPacketSize"] == 64
+        }));
+    }
+}

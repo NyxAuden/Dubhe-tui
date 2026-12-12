@@ -1,0 +1,6 @@
+/target
+*.db
+*.db-shm
+*.db-wal
+panel.toml
+.DS_Store

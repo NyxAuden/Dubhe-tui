@@ -1,0 +1,492 @@
+//! 多节点后台同步、单节点互斥锁对账、历史版本回滚与批量用户管控引擎：
+//! - 每节点独立异步互斥锁，彻底避免定时巡检、用户变更触发与手动部署/回滚的并发竞态；
+//! - 定时拉取在线节点的 `/healthz`、`/status`、`/stats`、`/stats/users`，写入按倍率计费的 SQLite 总账；
+//! - 每次配置下发自动记录完整快照至 `node_deployments`，支持一键回滚到任意历史修订；
+//! - 执行月度账期自动重置、内存级软限额同步与批量用户运维操作。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use chrono::Utc;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+
+use crate::compiler::compile_node_config;
+use crate::crypto::generate_deployment_id;
+use crate::db::Store;
+use crate::models::{
+    AgentApplyResponse, BatchActionResult, BatchUserAction, BatchUsersRequest, ClusterConnection,
+    Node, RenewUserRequest, UpdateUserRequest,
+};
+use crate::node_ops::NodeClient;
+
+#[derive(Clone)]
+pub struct SyncEngine {
+    pub store: Store,
+    pub client: NodeClient,
+    pub wake: Arc<Notify>,
+    node_locks: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
+}
+
+impl SyncEngine {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            client: NodeClient::new(),
+            wake: Arc::new(Notify::new()),
+            node_locks: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn node_lock(&self, node_id: i64) -> Arc<AsyncMutex<()>> {
+        let mut map = self.node_locks.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(
+            map.entry(node_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
+    }
+
+    /// 触发后台立即执行一轮同步（例如用户在 TUI 中新增/续期/禁用了账号）。
+    pub fn trigger_sync(&self) {
+        self.wake.notify_one();
+    }
+
+    /// 启动 7x24h 后台定时对账与管控循环。
+    pub fn spawn_background(self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = self.sync_all_nodes(false).await {
+                    tracing::warn!(%err, "多节点巡检周期异常");
+                }
+                let interval = self
+                    .store
+                    .get_settings()
+                    .map(|s| s.sync_interval_secs)
+                    .unwrap_or(10)
+                    .clamp(2, 3600);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
+                    _ = self.wake.notified() => {}
+                }
+            }
+        })
+    }
+
+    /// 对全部启用节点执行一次完整对账、月度重置和自动配置同步。
+    pub async fn sync_all_nodes(&self, force_apply: bool) -> Result<()> {
+        let now = Utc::now();
+        let _ = self.store.run_billing_resets(now)?;
+
+        let nodes = self.store.list_nodes()?;
+        let mut handles = Vec::new();
+        for node in nodes {
+            if !node.enabled {
+                continue;
+            }
+            let engine = self.clone();
+            handles.push(tokio::spawn(async move {
+                let _ = engine.sync_single_node(node.id, force_apply).await;
+            }));
+        }
+        for handle in handles {
+            let _ = handle.await;
+        }
+        Ok(())
+    }
+
+    /// 针对单个节点执行健康检查 -> 流量记账 -> 按需原子热更新 -> 软限额同步（单节点串行互斥）。
+    pub async fn sync_single_node(
+        &self,
+        node_id: i64,
+        force_apply: bool,
+    ) -> Result<Option<AgentApplyResponse>> {
+        let lock = self.node_lock(node_id);
+        let _guard = lock.lock().await;
+
+        let Some(node) = self.store.get_node(node_id)? else {
+            return Ok(None);
+        };
+
+        // 1. 探测节点健康与运行态统计。
+        if let Err(err) = self.client.healthz(&node).await {
+            let msg = err.to_string();
+            let _ = self.store.update_node_runtime(
+                node.id,
+                false,
+                Some(&msg),
+                None,
+                None,
+                None,
+                Some(0),
+                None,
+                None,
+            );
+            // 若要求强制写入配置，即使 dubhe 尚未启动也允许落盘初始配置。
+            if force_apply {
+                return self.compile_and_apply(&node, true).await;
+            }
+            return Err(err);
+        }
+
+        let status = self.client.status(&node).await.ok();
+        let stats = self.client.stats(&node).await.ok();
+        let user_stats = self.client.user_stats(&node).await.unwrap_or_default();
+
+        // 2. 重启安全增量记账（按节点倍率计费，记账后用户可能恰好触发超额！）。
+        let _ = self.store.ingest_user_stats(node.id, &user_stats)?;
+
+        let active_dep = status
+            .as_ref()
+            .and_then(|s| s.active_deployment_id.as_deref());
+        let active_rev = status.as_ref().map(|s| s.active_revision as i64);
+        let last_apply = status
+            .as_ref()
+            .and_then(|s| s.last_apply.as_ref().map(|r| r.result.as_str()));
+
+        self.store.update_node_runtime(
+            node.id,
+            true,
+            None,
+            active_dep,
+            active_rev,
+            last_apply,
+            stats.as_ref().map(|s| s.connections as i64),
+            stats.as_ref().map(|s| s.uplink as i64),
+            stats.as_ref().map(|s| s.downlink as i64),
+        )?;
+
+        // 3. 重新读取记账后的最新节点与用户，决定是否需要下发新配置。
+        let refreshed_node = self.store.get_node(node.id)?.unwrap_or(node);
+        let apply_res = self.compile_and_apply(&refreshed_node, force_apply).await?;
+
+        // 4. 对所有当前活跃用户同步内核内存级软限额（余量配额 + 到期时间），实现同步间隔内秒级拦截。
+        self.push_soft_limits(&refreshed_node).await;
+
+        Ok(apply_res)
+    }
+
+    async fn compile_and_apply(
+        &self,
+        node: &Node,
+        force_apply: bool,
+    ) -> Result<Option<AgentApplyResponse>> {
+        let inbounds = self.store.list_inbounds(Some(node.id))?;
+        if inbounds.iter().all(|i| !i.enabled) {
+            return Ok(None);
+        }
+        let all_users = self.store.list_users()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let compiled = compile_node_config(node, &inbounds, &all_users, now_ms)?;
+
+        if !force_apply
+            && node.last_business_hash.as_deref() == Some(compiled.business_hash.as_str())
+        {
+            return Ok(None);
+        }
+
+        let resp = self
+            .client
+            .apply_config(node, &compiled.deployment_id, &compiled.config)
+            .await?;
+
+        let config_json =
+            serde_json::to_string_pretty(&compiled.config).unwrap_or_else(|_| "{}".to_owned());
+        let _ = self.store.record_node_deployment(
+            node.id,
+            &compiled.deployment_id,
+            &compiled.business_hash,
+            &resp.mode,
+            &resp.result,
+            compiled.active_usernames.len(),
+            &config_json,
+            &resp.message,
+        );
+
+        if resp.applied {
+            self.store.set_node_applied_hash(
+                node.id,
+                &compiled.business_hash,
+                &compiled.deployment_id,
+                &resp.result,
+            )?;
+            let _ = self.store.record_event(
+                "info",
+                "deploy",
+                &format!(
+                    "节点 {} 下发成功 (dep={}, mode={}, result={}, active_users={})",
+                    node.name,
+                    compiled.deployment_id,
+                    resp.mode,
+                    resp.result,
+                    compiled.active_usernames.len()
+                ),
+            );
+        } else {
+            let _ = self.store.update_node_runtime(
+                node.id,
+                true,
+                Some(&resp.message),
+                resp.active_deployment_id.as_deref(),
+                Some(resp.active_revision as i64),
+                Some(&resp.result),
+                None,
+                None,
+                None,
+            );
+            let _ = self.store.record_event(
+                "error",
+                "deploy",
+                &format!("节点 {} 下发失败: {}", node.name, resp.message),
+            );
+        }
+
+        Ok(Some(resp))
+    }
+
+    /// 将指定节点回滚到某次历史部署快照（重新签发 `rb-...` deployment_id 触发 `dubhe` 原子热更新）。
+    pub async fn rollback_node(
+        &self,
+        node_id: i64,
+        target_deployment_id: &str,
+    ) -> Result<AgentApplyResponse> {
+        let lock = self.node_lock(node_id);
+        let _guard = lock.lock().await;
+
+        let node = self
+            .store
+            .get_node(node_id)?
+            .ok_or_else(|| anyhow::anyhow!("节点不存在: {node_id}"))?;
+        let snapshot = self
+            .store
+            .get_node_deployment(node_id, target_deployment_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!("未找到节点 {} 的部署历史 {target_deployment_id}", node.name)
+            })?;
+
+        let mut cfg: Value = serde_json::from_str(&snapshot.config_json)
+            .map_err(|e| anyhow::anyhow!("历史快照 JSON 损坏: {e}"))?;
+        // dubhe 内核严格要求 deployment_id 为 32 位小写十六进制。
+        let new_dep_id = generate_deployment_id();
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("deployment_id".to_owned(), json!(new_dep_id));
+        } else {
+            bail!("历史快照不是有效 JSON 对象");
+        }
+
+        let resp = self.client.apply_config(&node, &new_dep_id, &cfg).await?;
+        let cfg_text = serde_json::to_string_pretty(&cfg).unwrap_or_else(|_| "{}".to_owned());
+        let note = format!("rollback from {target_deployment_id}: {}", resp.message);
+        let _ = self.store.record_node_deployment(
+            node.id,
+            &new_dep_id,
+            &snapshot.business_hash,
+            &format!("rollback:{}", resp.mode),
+            &resp.result,
+            snapshot.active_users.max(0) as usize,
+            &cfg_text,
+            &note,
+        );
+
+        if resp.applied {
+            // 同步更新 last_business_hash 为回滚快照的哈希，避免下一轮巡检立刻覆盖掉回滚配置。
+            self.store.set_node_applied_hash(
+                node.id,
+                &snapshot.business_hash,
+                &new_dep_id,
+                &resp.result,
+            )?;
+            let _ = self.store.record_event(
+                "warn",
+                "rollback",
+                &format!(
+                    "节点 {} 已回滚至历史版本 {} (新部署 {})",
+                    node.name, target_deployment_id, new_dep_id
+                ),
+            );
+        } else {
+            let _ = self.store.record_event(
+                "error",
+                "rollback",
+                &format!(
+                    "节点 {} 回滚至 {} 失败: {}",
+                    node.name, target_deployment_id, resp.message
+                ),
+            );
+        }
+        Ok(resp)
+    }
+
+    /// 拉取指定节点的运行日志（远端 Agent 日志缓冲或本机 journalctl）。
+    pub async fn fetch_node_logs(&self, node_id: i64, tail: usize) -> Result<Vec<String>> {
+        let node = self
+            .store
+            .get_node(node_id)?
+            .ok_or_else(|| anyhow::anyhow!("节点不存在: {node_id}"))?;
+        self.client.logs(&node, tail).await
+    }
+
+    async fn push_soft_limits(&self, node: &Node) {
+        let Ok(inbounds) = self.store.list_inbounds(Some(node.id)) else {
+            return;
+        };
+        let Ok(users) = self.store.list_users() else {
+            return;
+        };
+        let now_ms = Utc::now().timestamp_millis();
+        for inbound in inbounds.iter().filter(|i| i.enabled) {
+            for user in users
+                .iter()
+                .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
+            {
+                let quota = user.remaining_bytes().unwrap_or(0);
+                let exp = user
+                    .expires_at_ms
+                    .filter(|v| *v > 0)
+                    .map(|v| v as u64)
+                    .unwrap_or(0);
+                let _ = self
+                    .client
+                    .set_user_limits(node, &inbound.tag, &user.username, Some(quota), Some(exp))
+                    .await;
+            }
+        }
+    }
+
+    /// 执行批量用户运维操作（启用/禁用/续期/清零流量/踢线/删除），逐条容错并触发一次统一同步。
+    pub async fn execute_batch_users(&self, req: BatchUsersRequest) -> Result<BatchActionResult> {
+        let mut seen = HashSet::new();
+        let ids: Vec<i64> = req
+            .user_ids
+            .into_iter()
+            .filter(|id| seen.insert(*id))
+            .collect();
+        if ids.is_empty() {
+            bail!("未选择任何用户");
+        }
+
+        let mut affected = 0usize;
+        let mut errors = Vec::new();
+        let action_label = match &req.action {
+            BatchUserAction::Enable => "批量启用",
+            BatchUserAction::Disable => "批量禁用",
+            BatchUserAction::Renew { .. } => "批量续期",
+            BatchUserAction::ResetTraffic => "批量清零流量",
+            BatchUserAction::Kick => "批量踢线",
+            BatchUserAction::Delete => "批量删除",
+        };
+
+        for id in ids {
+            let res: Result<()> = match &req.action {
+                BatchUserAction::Enable => self
+                    .store
+                    .update_user(
+                        id,
+                        UpdateUserRequest {
+                            enabled: Some(true),
+                            ..Default::default()
+                        },
+                    )
+                    .map(|_| ()),
+                BatchUserAction::Disable => self
+                    .store
+                    .update_user(
+                        id,
+                        UpdateUserRequest {
+                            enabled: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .map(|_| ()),
+                BatchUserAction::Renew {
+                    days,
+                    reset_traffic,
+                } => self
+                    .store
+                    .renew_user(
+                        id,
+                        RenewUserRequest {
+                            days: *days,
+                            reset_traffic: *reset_traffic,
+                        },
+                    )
+                    .map(|_| ()),
+                BatchUserAction::ResetTraffic => self.store.reset_user_traffic(id).map(|_| ()),
+                BatchUserAction::Kick => match self.store.get_user(id)? {
+                    Some(u) => self.kick_user(&u.username).await.map(|_| ()),
+                    None => Err(anyhow::anyhow!("用户不存在: {id}")),
+                },
+                BatchUserAction::Delete => {
+                    if self.store.delete_user(id)? {
+                        Ok(())
+                    } else {
+                        Err(anyhow::anyhow!("用户不存在: {id}"))
+                    }
+                }
+            };
+            match res {
+                Ok(()) => affected += 1,
+                Err(err) => errors.push(format!("#{id}: {err}")),
+            }
+        }
+
+        if affected > 0 {
+            let _ = self.store.record_event(
+                "info",
+                "batch",
+                &format!("{action_label}完成: 成功 {affected}，失败 {}", errors.len()),
+            );
+            if !matches!(req.action, BatchUserAction::Kick) {
+                self.trigger_sync();
+            }
+        }
+
+        Ok(BatchActionResult { affected, errors })
+    }
+
+    /// 聚合全集群全部在线节点的活跃连接列表。
+    pub async fn list_cluster_connections(&self) -> Result<Vec<ClusterConnection>> {
+        let nodes = self.store.list_nodes()?;
+        let mut out = Vec::new();
+        for node in nodes.into_iter().filter(|n| n.enabled) {
+            if let Ok(conns) = self.client.connections(&node).await {
+                for conn in conns {
+                    out.push(ClusterConnection {
+                        node_id: node.id,
+                        node_name: node.name.clone(),
+                        conn,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// 跨全集群强制踢出某个用户当前所有活跃连接。
+    pub async fn kick_user(&self, username: &str) -> Result<usize> {
+        let nodes = self.store.list_nodes()?;
+        let mut kicked = 0usize;
+        for node in nodes.into_iter().filter(|n| n.enabled) {
+            if let Ok(conns) = self.client.connections(&node).await {
+                for conn in conns {
+                    if conn.user.as_deref() == Some(username)
+                        && self
+                            .client
+                            .close_connection(&node, conn.id)
+                            .await
+                            .unwrap_or(false)
+                    {
+                        kicked += 1;
+                    }
+                }
+            }
+        }
+        let _ = self.store.record_event(
+            "info",
+            "connection",
+            &format!("强制断开用户 {username} 的 {kicked} 条活跃连接"),
+        );
+        Ok(kicked)
+    }
+}

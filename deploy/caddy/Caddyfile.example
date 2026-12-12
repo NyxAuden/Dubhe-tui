@@ -1,0 +1,21 @@
+sub.example.com {
+    encode gzip zstd
+
+    header {
+        X-Robots-Tag "noindex, nofollow"
+        X-Content-Type-Options "nosniff"
+        Referrer-Policy "no-referrer"
+    }
+
+    handle /sub/* {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    handle /healthz {
+        reverse_proxy 127.0.0.1:8080
+    }
+
+    handle {
+        respond "Not Found" 404
+    }
+}

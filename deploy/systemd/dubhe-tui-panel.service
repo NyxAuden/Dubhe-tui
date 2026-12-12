@@ -1,0 +1,22 @@
+[Unit]
+Description=Dubhe-TUI Control Plane & Subscription Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dubhe
+Group=dubhe
+ExecStart=/usr/local/bin/dubhe-tui --config /etc/dubhe-tui/panel.toml serve
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65535
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dubhe-tui /etc/dubhe
+
+[Install]
+WantedBy=multi-user.target

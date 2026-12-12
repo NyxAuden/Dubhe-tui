@@ -1,0 +1,1123 @@
+//! 核心领域模型、数据库实体、节点/入站/用户协议定义、审计与分析 DTO。
+
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// 全局系统设置。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// 对外订阅基础 URL（例如 `https://sub.example.com` 或 `http://1.2.3.4:8080`）。
+    pub sub_base_url: String,
+    /// 订阅配置显示的组合名称（Clash/sing-box 组名与文件名）。
+    pub profile_title: String,
+    /// 多节点后台对账与巡检间隔（秒）。
+    pub sync_interval_secs: u64,
+    /// 订阅生成时是否自动剔除当前离线节点（默认 false，避免瞬时抖动清掉节点）。
+    #[serde(default)]
+    pub sub_exclude_offline: bool,
+    /// 订阅路由模板：`rule`（私网直连 + 规则分流，默认）或 `global`（全局代理）。
+    #[serde(default = "default_route_mode")]
+    pub sub_route_mode: String,
+}
+
+fn default_route_mode() -> String {
+    "rule".to_owned()
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            sub_base_url: "http://127.0.0.1:8080".to_owned(),
+            profile_title: "Dubhe".to_owned(),
+            sync_interval_secs: 10,
+            sub_exclude_offline: false,
+            sub_route_mode: default_route_mode(),
+        }
+    }
+}
+
+/// 节点接入模式：本机直连管理或通过远端 `dubhe-tui agent` 桥接。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeMode {
+    Local,
+    Agent,
+}
+
+impl NodeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Agent => "agent",
+        }
+    }
+
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "agent" => Ok(Self::Agent),
+            other => anyhow::bail!("不支持的节点模式: {other}（仅支持 local / agent）"),
+        }
+    }
+}
+
+/// 节点级高级 Dubhe v2 配置覆盖（出站链/路由分流/DNS/首包嗅探/限额/后台服务/地理数据集）。
+///
+/// 全部字段按 Dubhe Schema v2 原样透传并在部署前经 `dubhe check` 严格校验；
+/// 省略时沿用默认的单 `direct` 出站与直连路由。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct NodeExtraConfig {
+    /// 附加出站列表（如上游代理、`selector`、`urltest`、`reject`、`reverse`、`nw3-vector`、`wireguard`）；
+    /// 若未包含 `tag: "direct"`，编译器会自动补齐一个默认 `direct` 出站。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outbounds: Vec<Value>,
+    /// 自定义 `route` 对象（含 `default`、`rules`、`domain_strategy`、`geosite:`/`geoip:`/`mmdb:`/`rule_set:` 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Value>,
+    /// 自定义 `dns` 对象（`servers`、`rules`、`hosts`、`ca_file`、`optimistic` 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Value>,
+    /// 自定义 `sniffing` 首包嗅探策略（`enabled`、`dest_override`、`route_only`、`timeout_ms`、`inbounds`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sniffing: Option<Value>,
+    /// 自定义 `limits` 资源上限（`max_connections`、`idle_timeout_ms`、`handshake_timeout_ms` 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Value>,
+    /// 顶层后台服务列表（`nw3_egress`、`reverse_bridge`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub services: Vec<Value>,
+    /// 地理数据集配置（`geosite`/`geoip`/`mmdb`/`rule_sets` 路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo: Option<Value>,
+}
+
+impl NodeExtraConfig {
+    pub fn is_empty(&self) -> bool {
+        self.outbounds.is_empty()
+            && self.route.is_none()
+            && self.dns.is_none()
+            && self.sniffing.is_none()
+            && self.limits.is_none()
+            && self.services.is_empty()
+            && self.geo.is_none()
+    }
+}
+
+/// 节点数据库记录（包含实时运行态快照、计费倍率、自定义 CA 钉扎与节点级高级配置）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Node {
+    pub id: i64,
+    pub name: String,
+    /// 对外客户端连接地址（域名或公网 IP，用于生成订阅链接）。
+    pub public_host: String,
+    /// 可选地区/分组标签（例如 `HK`、`JP`、`US`、`default`），用于按用户授权分流。
+    pub group_name: String,
+    pub mode: NodeMode,
+    pub enabled: bool,
+    /// 节点计费流量倍率（例如 `0.5` 优惠节点、`1.0` 标准、`2.0` 专线）。
+    #[serde(default = "default_multiplier")]
+    pub traffic_multiplier: f64,
+
+    // Local 模式字段
+    pub dubhe_bin: String,
+    pub dubhe_config_path: String,
+    pub dubhe_api_addr: String,
+    pub dubhe_api_token: String,
+    pub dubhe_pid_file: Option<String>,
+
+    // Agent 模式字段
+    pub agent_url: Option<String>,
+    pub agent_token: Option<String>,
+    /// 可选自定义 CA / 自签证书 PEM（或本机 PEM 文件路径），用于严格校验自签 HTTPS Agent。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_ca_cert: Option<String>,
+
+    /// 节点级高级 Dubhe 配置（多出站/路由/DNS/嗅探/限额/服务/Geo）。
+    #[serde(default)]
+    pub extra_config: NodeExtraConfig,
+
+    // 同步与运行态快照
+    pub online: bool,
+    pub last_seen_ms: Option<i64>,
+    pub last_error: Option<String>,
+    pub active_deployment_id: Option<String>,
+    pub active_revision: i64,
+    pub last_business_hash: Option<String>,
+    pub last_apply_result: Option<String>,
+    pub active_connections: i64,
+    pub total_uplink: i64,
+    pub total_downlink: i64,
+    pub created_at_ms: i64,
+}
+
+fn default_multiplier() -> f64 {
+    1.0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateNodeRequest {
+    pub name: String,
+    pub public_host: String,
+    #[serde(default = "default_group")]
+    pub group_name: String,
+    pub mode: NodeMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_multiplier")]
+    pub traffic_multiplier: f64,
+    #[serde(default = "default_dubhe_bin")]
+    pub dubhe_bin: String,
+    #[serde(default = "default_dubhe_config")]
+    pub dubhe_config_path: String,
+    #[serde(default = "default_dubhe_api_addr")]
+    pub dubhe_api_addr: String,
+    #[serde(default)]
+    pub dubhe_api_token: String,
+    #[serde(default)]
+    pub dubhe_pid_file: Option<String>,
+    #[serde(default)]
+    pub agent_url: Option<String>,
+    #[serde(default)]
+    pub agent_token: Option<String>,
+    #[serde(default)]
+    pub agent_ca_cert: Option<String>,
+    #[serde(default)]
+    pub extra_config: Option<NodeExtraConfig>,
+}
+
+fn default_group() -> String {
+    "default".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dubhe_bin() -> String {
+    "dubhe".to_owned()
+}
+
+fn default_dubhe_config() -> String {
+    "/etc/dubhe/config.json".to_owned()
+}
+
+fn default_dubhe_api_addr() -> String {
+    "127.0.0.1:9090".to_owned()
+}
+
+/// 节点上的协议入站模板（完整覆盖 Dubhe Schema v2 全部 16 种入站协议）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InboundProtocol {
+    VlessReality,
+    VlessTls,
+    TrojanTls,
+    Hysteria2,
+    Tuic,
+    Shadowsocks,
+    Wireguard,
+    AnyTls,
+    VmessWs,
+    Socks5,
+    Http,
+    Mixed,
+    Nw3,
+    Snell,
+    Naive,
+    ShadowTls,
+    DokodemoDoor,
+}
+
+impl InboundProtocol {
+    pub const ALL: &'static [Self] = &[
+        Self::VlessReality,
+        Self::VlessTls,
+        Self::TrojanTls,
+        Self::Hysteria2,
+        Self::Tuic,
+        Self::Shadowsocks,
+        Self::Wireguard,
+        Self::AnyTls,
+        Self::VmessWs,
+        Self::Nw3,
+        Self::Snell,
+        Self::Naive,
+        Self::ShadowTls,
+        Self::Socks5,
+        Self::Http,
+        Self::Mixed,
+        Self::DokodemoDoor,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VlessReality => "vless_reality",
+            Self::VlessTls => "vless_tls",
+            Self::TrojanTls => "trojan_tls",
+            Self::Hysteria2 => "hysteria2",
+            Self::Tuic => "tuic",
+            Self::Shadowsocks => "shadowsocks",
+            Self::Wireguard => "wireguard",
+            Self::AnyTls => "anytls",
+            Self::VmessWs => "vmess_ws",
+            Self::Socks5 => "socks5",
+            Self::Http => "http",
+            Self::Mixed => "mixed",
+            Self::Nw3 => "nw3",
+            Self::Snell => "snell",
+            Self::Naive => "naive",
+            Self::ShadowTls => "shadowtls",
+            Self::DokodemoDoor => "dokodemo_door",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::VlessReality => "VLESS+REALITY",
+            Self::VlessTls => "VLESS+TLS",
+            Self::TrojanTls => "Trojan+TLS",
+            Self::Hysteria2 => "Hysteria2",
+            Self::Tuic => "TUIC v5",
+            Self::Shadowsocks => "Shadowsocks",
+            Self::Wireguard => "WireGuard",
+            Self::AnyTls => "AnyTLS",
+            Self::VmessWs => "VMess",
+            Self::Socks5 => "SOCKS5",
+            Self::Http => "HTTP",
+            Self::Mixed => "Mixed",
+            Self::Nw3 => "NW3 (Nowhere)",
+            Self::Snell => "Snell v4/v5/v6",
+            Self::Naive => "NaiveProxy",
+            Self::ShadowTls => "ShadowTLS v3",
+            Self::DokodemoDoor => "Dokodemo-Door",
+        }
+    }
+
+    pub fn parse(value: &str) -> anyhow::Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "vless_reality" | "reality" => Ok(Self::VlessReality),
+            "vless_tls" | "vless" => Ok(Self::VlessTls),
+            "trojan_tls" | "trojan" => Ok(Self::TrojanTls),
+            "hysteria2" | "hy2" => Ok(Self::Hysteria2),
+            "tuic" | "tuic5" => Ok(Self::Tuic),
+            "shadowsocks" | "ss" | "ss2022" => Ok(Self::Shadowsocks),
+            "wireguard" | "wg" => Ok(Self::Wireguard),
+            "anytls" => Ok(Self::AnyTls),
+            "vmess_ws" | "vmess" => Ok(Self::VmessWs),
+            "socks5" | "socks" => Ok(Self::Socks5),
+            "http" => Ok(Self::Http),
+            "mixed" => Ok(Self::Mixed),
+            "nw3" | "nowhere" => Ok(Self::Nw3),
+            "snell" | "snell4" | "snell5" | "snell6" => Ok(Self::Snell),
+            "naive" | "naiveproxy" => Ok(Self::Naive),
+            "shadowtls" | "shadow_tls" | "shadow-tls" => Ok(Self::ShadowTls),
+            "dokodemo_door" | "dokodemo-door" | "dokodemo" => Ok(Self::DokodemoDoor),
+            other => anyhow::bail!("不支持的入站协议类型: {other}"),
+        }
+    }
+}
+
+/// 各协议的可扩展参数（存入 SQLite JSON 列，完整覆盖 Dubhe v2 的正交传输、安全层与协议扩展）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InboundParams {
+    // TLS / kTLS 通用字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub allow_insecure: bool,
+    /// Linux kTLS 内核发送卸载（需与 `tls_kernel_rx` 成对开启）。
+    #[serde(default)]
+    pub tls_kernel_tx: bool,
+    /// Linux kTLS 内核接收卸载。
+    #[serde(default)]
+    pub tls_kernel_rx: bool,
+
+    // 入站级公共扩展（PROXY protocol / fallbacks）
+    /// PROXY protocol v1/v2 受信任前置代理 CIDR 列表（非空即启用）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_protocol_trusted: Vec<String>,
+    /// VLESS / Trojan / AnyTLS 的认证失败回落目标列表（Dubhe `fallbacks` 数组）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Value>,
+
+    // REALITY 字段
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_target_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_short_id: Option<String>,
+    /// REALITY 可选 ML-DSA-65 服务端种子（Dubhe `mldsa65_seed`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_mldsa65_seed: Option<String>,
+    /// REALITY 客户端 ML-DSA-65 公钥校验值（订阅导出用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_mldsa65_verify: Option<String>,
+
+    // VLESS / VMess 协议扩展
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_flow: Option<String>,
+    /// VLESS Encryption 服务端 `decryption` 配置串（`mlkem768x25519plus...`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_decryption: Option<String>,
+    /// VLESS Encryption 客户端 `encryption` 配置串（订阅导出用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_encryption: Option<String>,
+    /// VLESS / VMess XUDP 开关（None 使用 Dubhe 默认值 true）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xudp: Option<bool>,
+    /// VMess `packetaddr` 开关。
+    #[serde(default)]
+    pub packetaddr: bool,
+    /// VLESS / Trojan 非 TLS 传输显式放行（`allow_insecure_transport`）。
+    #[serde(default)]
+    pub allow_insecure_transport: bool,
+
+    // 正交传输层（VLESS / VMess / Trojan：`raw`|`ws`|`grpc`|`xhttp`|`httpupgrade`|`kcp`|`http`|`quic`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ws_host: Option<String>,
+    /// gRPC single path（例如 `/grpc/Tun`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_path: Option<String>,
+    /// gRPC 可选 multi path（例如 `/grpc/TunMulti`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grpc_multi_path: Option<String>,
+    /// XHTTP path（默认 `/xhttp`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_host: Option<String>,
+    /// XHTTP 模式：`auto` | `stream-one` | `stream-up` | `packet-up`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_mode: Option<String>,
+    /// XHTTP over QUIC/HTTP3（需真实 TLS 证书）。
+    #[serde(default)]
+    pub xhttp_h3: bool,
+    /// HTTPUpgrade path 与 host。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub httpupgrade_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub httpupgrade_host: Option<String>,
+    /// mKCP 传输参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kcp_mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kcp_tti: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kcp_seed: Option<String>,
+    /// mKCP 混淆头：`none` | `srtp` | `utp` | `wechat-video` | `dtls` | `wireguard`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kcp_header: Option<String>,
+    /// V2Ray HTTP/2 传输 path 与 hosts。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub http_hosts: Vec<String>,
+
+    // Shadowsocks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ss_server_password: Option<String>,
+
+    // Hysteria2 / TUIC
+    /// Hysteria2 混淆类型：`salamander`（默认）或 `gecko`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfs_password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gecko_min_packet_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gecko_max_packet_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_mbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_mbps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub congestion_control: Option<String>,
+    /// Hysteria2 / TUIC BBR 档位：`conservative` | `standard` | `aggressive`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbr_profile: Option<String>,
+    #[serde(default)]
+    pub ignore_client_bandwidth: bool,
+    #[serde(default)]
+    pub disable_loss_compensation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masquerade: Option<Value>,
+    /// TUIC 0-RTT 握手开关与自定义 ALPN。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_rtt_handshake: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tuic_alpn: Vec<String>,
+
+    // AnyTLS
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_padding_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anytls_idle_session_timeout_ms: Option<u64>,
+
+    // WireGuard
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_mtu: Option<u16>,
+
+    // NW3（Nowhere v3.6 Portal）
+    /// 32 位小写十六进制共享密钥（创建时自动生成）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_key: Option<String>,
+    /// Morph 线格式伪装（默认 true）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_morph: Option<bool>,
+    /// Morph 掩码级别：`core`（3.6 默认）或 `full`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_grade: Option<String>,
+    /// Morph 流密码：`aes`（3.6 默认）或 `chacha`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_cipher: Option<String>,
+    /// Portal 出口模式：`direct`（默认）、`egress` 或 `[USER:PASS@]HOST:PORT`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_out: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_dial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_rate: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nw3_etar: Option<u32>,
+
+    // Snell（v4 / v5 / v6）
+    /// Snell 协议版本：`4` | `5` | `6`（默认 6）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_version: Option<u8>,
+    /// Snell 共享 PSK（创建时自动生成）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_psk: Option<String>,
+    /// Snell v6 记录模式：`default` | `unshaped` | `unsafe-raw`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_mode: Option<String>,
+    /// Snell v4/v5 混淆模式：`http` | `tls`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snell_obfs_mode: Option<String>,
+
+    // NaiveProxy
+    /// 同端口启用 HTTP/3 (QUIC) 入站。
+    #[serde(default)]
+    pub naive_h3: bool,
+    /// 启用 sing-box H1 首八块填充与 UoT。
+    #[serde(default)]
+    pub naive_h1_padding: bool,
+
+    // ShadowTLS v3
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowtls_handshake_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowtls_handshake_port: Option<u16>,
+    /// 同节点内层代理入站 tag（如 shadowsocks / snell / socks5 / http / mixed）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowtls_detour: Option<String>,
+    #[serde(default)]
+    pub shadowtls_strict_mode: bool,
+    /// `authed` 或 `all`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadowtls_wildcard_sni: Option<String>,
+
+    // Dokodemo-Door（固定目标转发）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dokodemo_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dokodemo_port: Option<u16>,
+    /// `tcp` | `udp` | `tcp,udp`（默认 `tcp,udp`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dokodemo_network: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dokodemo_sniffing: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Inbound {
+    pub id: i64,
+    pub node_id: i64,
+    pub tag: String,
+    pub protocol: InboundProtocol,
+    pub listen_ip: String,
+    pub listen_port: u16,
+    /// 可选客户端连接端口（前置 NAT/反代转发场景，默认与 `listen_port` 相同）。
+    pub public_port: Option<u16>,
+    pub enabled: bool,
+    pub params: InboundParams,
+    pub created_at_ms: i64,
+}
+
+impl Inbound {
+    pub fn client_port(&self) -> u16 {
+        self.public_port.unwrap_or(self.listen_port)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateInboundRequest {
+    pub node_id: i64,
+    pub tag: String,
+    pub protocol: InboundProtocol,
+    #[serde(default = "default_listen_ip")]
+    pub listen_ip: String,
+    pub listen_port: u16,
+    #[serde(default)]
+    pub public_port: Option<u16>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub params: InboundParams,
+}
+
+fn default_listen_ip() -> String {
+    "0.0.0.0".to_owned()
+}
+
+/// 用户实态计算结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserStatus {
+    Active,
+    Disabled,
+    Expired,
+    OverQuota,
+}
+
+impl UserStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Active => "正常",
+            Self::Disabled => "已禁用",
+            Self::Expired => "已到期",
+            Self::OverQuota => "已超额",
+        }
+    }
+}
+
+/// 平台用户（多协议统一身份 + 流量配额 + 到期日 + 自动重置周期 + 订阅审计元数据）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct User {
+    pub id: i64,
+    pub username: String,
+    pub note: String,
+    pub enabled: bool,
+
+    // 多协议凭据（新增用户自动生成）
+    pub uuid: String,
+    pub password: String,
+    pub ss2022_psk_16: String,
+    pub ss2022_psk_32: String,
+    pub wg_private_key: String,
+    pub wg_public_key: String,
+    /// 订阅随机 Token（用于 `/sub/{token}`，可随时轮换作废旧链接）。
+    pub sub_token: String,
+
+    /// 允许访问的节点分组列表（空数组或含 `"*"` 表示全部启用节点）。
+    pub allowed_groups: Vec<String>,
+
+    /// 流量配额上限（字节，0 表示无限）。
+    pub quota_bytes: i64,
+    pub used_uplink: i64,
+    pub used_downlink: i64,
+
+    /// 到期时间戳（Unix 毫秒，None 或 0 表示永不过期）。
+    pub expires_at_ms: Option<i64>,
+    /// 每月自动重置流量日（1..=28；None 表示不自动重置）。
+    pub reset_day: Option<u8>,
+    /// 最近一次执行自动重置的年月（`YYYY-MM`）。
+    pub last_reset_ym: Option<String>,
+
+    // 订阅拉取审计摘要
+    #[serde(default)]
+    pub last_sub_pull_ms: Option<i64>,
+    #[serde(default)]
+    pub last_sub_ip: Option<String>,
+    #[serde(default)]
+    pub last_sub_ua: Option<String>,
+    #[serde(default)]
+    pub sub_pull_count: i64,
+
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl User {
+    pub fn used_total(&self) -> i64 {
+        self.used_uplink.saturating_add(self.used_downlink)
+    }
+
+    pub fn effective_status(&self, now_ms: i64) -> UserStatus {
+        if !self.enabled {
+            return UserStatus::Disabled;
+        }
+        if let Some(exp) = self.expires_at_ms
+            && exp > 0
+            && now_ms >= exp
+        {
+            return UserStatus::Expired;
+        }
+        if self.quota_bytes > 0 && self.used_total() >= self.quota_bytes {
+            return UserStatus::OverQuota;
+        }
+        UserStatus::Active
+    }
+
+    pub fn is_active(&self, now_ms: i64) -> bool {
+        self.effective_status(now_ms) == UserStatus::Active
+    }
+
+    /// 该用户是否有权限使用指定分组的节点。
+    pub fn can_access_group(&self, group_name: &str) -> bool {
+        if self.allowed_groups.is_empty() {
+            return true;
+        }
+        self.allowed_groups
+            .iter()
+            .any(|g| g == "*" || g.eq_ignore_ascii_case(group_name))
+    }
+
+    /// 计算用户剩余可用字节（None 表示不限额）。
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        if self.quota_bytes <= 0 {
+            return None;
+        }
+        Some(self.quota_bytes.saturating_sub(self.used_total()).max(0) as u64)
+    }
+
+    /// 是否到达本月自动流量重置日。
+    pub fn should_auto_reset(&self, now: DateTime<Utc>) -> Option<String> {
+        let reset_day = self.reset_day?;
+        if !(1..=28).contains(&reset_day) {
+            return None;
+        }
+        if now.day() < u32::from(reset_day) {
+            return None;
+        }
+        let ym = format!("{:04}-{:02}", now.year(), now.month());
+        if self.last_reset_ym.as_deref() == Some(ym.as_str()) {
+            return None;
+        }
+        Some(ym)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub quota_bytes: i64,
+    #[serde(default)]
+    pub expires_at_ms: Option<i64>,
+    #[serde(default)]
+    pub reset_day: Option<u8>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct UpdateUserRequest {
+    pub note: Option<String>,
+    pub enabled: Option<bool>,
+    pub allowed_groups: Option<Vec<String>>,
+    pub quota_bytes: Option<i64>,
+    /// `Some(Some(ms))` 设置到期时间；`Some(None)` 设为永不过期；`None` 不变。
+    pub expires_at_ms: Option<Option<i64>>,
+    pub reset_day: Option<Option<u8>>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenewUserRequest {
+    /// 续期天数（例如 7 / 30 / 90 / 365；0 表示清除到期时间设为永不过期）。
+    pub days: i64,
+    /// 可选：顺便重置已用流量。
+    #[serde(default)]
+    pub reset_traffic: bool,
+}
+
+/// 批量用户操作请求（供多选批量管理使用）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum BatchUserAction {
+    Enable,
+    Disable,
+    Renew {
+        days: i64,
+        #[serde(default)]
+        reset_traffic: bool,
+    },
+    ResetTraffic,
+    Kick,
+    Delete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchUsersRequest {
+    pub user_ids: Vec<i64>,
+    #[serde(flatten)]
+    pub action: BatchUserAction,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BatchActionResult {
+    pub affected: usize,
+    pub errors: Vec<String>,
+}
+
+/// 每日流量统计数据点（供 7 天/30 天柱状图展示）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DailyTrafficPoint {
+    pub day: String,
+    pub uplink: i64,
+    pub downlink: i64,
+}
+
+impl DailyTrafficPoint {
+    pub fn total(&self) -> i64 {
+        self.uplink.saturating_add(self.downlink)
+    }
+}
+
+/// 节点历史部署快照（支持审计与一键回滚）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeDeployment {
+    pub id: i64,
+    pub node_id: i64,
+    pub deployment_id: String,
+    pub business_hash: String,
+    pub mode: String,
+    pub result: String,
+    pub active_users: i64,
+    pub config_json: String,
+    pub message: String,
+    pub created_at_ms: i64,
+}
+
+/// 订阅拉取审计日志（追踪源 IP 与客户端 UA，用于发现泄露链接）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubAccessLog {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub username: String,
+    pub client_ip: String,
+    pub user_agent: String,
+    pub format: String,
+    pub status_code: u16,
+    pub ts_ms: i64,
+}
+
+/// 系统审计/巡检/部署事件日志。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventRecord {
+    pub id: i64,
+    pub ts_ms: i64,
+    pub level: String,
+    pub category: String,
+    pub message: String,
+}
+
+// ============================================================================
+// dubhe 内核 Admin API 协议结构体（精确对齐 dubhe/src/admin.rs 与 dubhe-core）
+// ============================================================================
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DubheStats {
+    pub connections: u64,
+    pub tcp_flows: u64,
+    pub udp_associations: u64,
+    pub grpc_streams: u64,
+    pub xhttp_sessions: u64,
+    pub uplink: u64,
+    pub downlink: u64,
+    pub dropped: u64,
+    pub rejected: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DubheUserStat {
+    pub inbound: String,
+    pub user: String,
+    pub uplink: u64,
+    pub downlink: u64,
+    pub since_ms: u64,
+    pub quota_bytes: u64,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DubheApplyRecord {
+    pub attempt: u64,
+    pub requested_deployment_id: Option<String>,
+    pub mode: String,
+    pub result: String,
+    pub error_code: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DubheStatus {
+    pub api_version: u32,
+    pub instance_id: String,
+    pub active_revision: u64,
+    pub active_deployment_id: Option<String>,
+    pub last_apply: Option<DubheApplyRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DubheConnection {
+    pub id: u64,
+    pub inbound: String,
+    pub outbound: String,
+    pub network: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub peer: Option<String>,
+    #[serde(default)]
+    pub user: Option<String>,
+    pub started_ms: u64,
+    pub upload: u64,
+    pub download: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DubheConnectionsResponse {
+    pub connections: Vec<DubheConnection>,
+}
+
+/// 跨节点汇总后的单条活跃连接视图。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClusterConnection {
+    pub node_id: i64,
+    pub node_name: String,
+    #[serde(flatten)]
+    pub conn: DubheConnection,
+}
+
+/// 远端 Agent 部署请求与结果。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentApplyRequest {
+    pub deployment_id: String,
+    pub config: Value,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentApplyResponse {
+    pub applied: bool,
+    pub mode: String,
+    pub result: String,
+    pub active_deployment_id: Option<String>,
+    pub active_revision: u64,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentInfo {
+    pub hostname: String,
+    pub os: String,
+    pub arch: String,
+    pub dubhe_pid: Option<u32>,
+    pub managed_process: bool,
+    pub dubhe_healthy: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AgentLogsResponse {
+    pub lines: Vec<String>,
+}
+
+/// TUI 总览页聚合响应（包含 7 天趋势柱状图与近期订阅审计）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OverviewResponse {
+    pub now_ms: i64,
+    pub settings: AppSettings,
+    pub total_nodes: usize,
+    pub online_nodes: usize,
+    pub total_inbounds: usize,
+    pub total_users: usize,
+    pub active_users: usize,
+    pub expired_users: usize,
+    pub over_quota_users: usize,
+    pub active_connections: i64,
+    pub cluster_uplink: i64,
+    pub cluster_downlink: i64,
+    pub nodes: Vec<Node>,
+    pub inbounds: Vec<Inbound>,
+    pub users: Vec<User>,
+    pub events: Vec<EventRecord>,
+    #[serde(default)]
+    pub daily_traffic: Vec<DailyTrafficPoint>,
+    #[serde(default)]
+    pub recent_sub_logs: Vec<SubAccessLog>,
+}
+
+/// 订阅预览响应（供 TUI 订阅弹窗与二维码渲染使用）。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UserSubscriptionPreview {
+    pub username: String,
+    pub sub_token: String,
+    pub url_auto: String,
+    pub url_clash: String,
+    pub url_singbox: String,
+    pub url_xray: String,
+    pub url_uri: String,
+    pub url_wg: String,
+    #[serde(default)]
+    pub url_anywhere: String,
+    pub userinfo_header: String,
+    pub node_count: usize,
+    pub uris: Vec<String>,
+    pub clash_yaml: String,
+    pub singbox_json: String,
+    pub xray_json: String,
+    pub wg_conf: String,
+    #[serde(default)]
+    pub anywhere_json: String,
+}
+
+/// REALITY / ShadowTLS 伪装目标动态探测请求（支持多云精选池 + 同 `/24` 邻居扫描 + 已有入站避重）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct RealityProbeRequest {
+    /// 部署服务器公网主机名或 IP（用于计算子网邻近度与同 `/24` 邻居扫描基准；留空则自动探测本机出网 IP）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_host: Option<String>,
+    /// 额外追加探测的自定义候选域名。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_domains: Vec<String>,
+    /// 需要避开的域名（例如同节点其他入站已占用的伪装目标）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_domains: Vec<String>,
+    /// 是否同时扫描部署 IP 同 `/24` 网段的 443 邻居站点以发掘超低延迟独享伪装对象。
+    #[serde(default)]
+    pub scan_neighbors: bool,
+    /// 同 `/24` 邻居扫描的最大 IP 数量（默认 48，范围 1..=254）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neighbor_limit: Option<usize>,
+    /// 单目标探测超时毫秒数（默认 2200ms）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    /// 是否允许挂在 Cloudflare CDN 上的域名（默认 false，严格硬拦截防 CF 隧道偷流量；其他 CDN 仅降权不淘汰）。
+    #[serde(default)]
+    pub allow_shared_cdn: bool,
+    /// 返回排行榜条数上限（默认 15；0 表示全部返回）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_n: Option<usize>,
+}
+
+/// 单个候选伪装目标的实测结果。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RealityProbeCandidate {
+    pub domain: String,
+    pub port: u16,
+    /// 来源：`curated`（内置多云大厂池）| `neighbor`（同 `/24` 邻居发现）| `custom`（用户追加）。
+    pub source: String,
+    /// 实际测通的目标 IP。
+    pub resolved_ip: String,
+    pub tcp_rtt_ms: f64,
+    pub tls_rtt_ms: f64,
+    pub tls13: bool,
+    pub h2: bool,
+    pub ipv4_ok: bool,
+    pub ipv6_ok: bool,
+    /// 若本机支持 IPv6 且目标发布 AAAA，但 IPv6 握手失败则为 true（防 Akamai/CDN IPv6 黑洞）。
+    pub dual_stack_broken: bool,
+    pub same_subnet_24: bool,
+    pub same_subnet_16: bool,
+    /// 是否命中 Cloudflare 或其他多租户 CDN（Cloudflare 默认硬淘汰防隧道偷流量；其他 CDN 仅降权）。
+    #[serde(default)]
+    pub shared_cdn: bool,
+    /// 是否在中国大陆被 GFW 阻断或高干扰（命中直接硬淘汰，防止客户端 SNI 在出国链路被 RST）。
+    #[serde(default)]
+    pub gfw_blocked: bool,
+    /// HTTPS `HEAD /` 状态码（用于检测 301/302 跨域跳转与 403/429/503 反爬拦截）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// 若发生 30x 重定向则记录目标 `Location`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_location: Option<String>,
+    pub cert_valid_days: i64,
+    /// 综合评分（越低越优）。
+    pub score: f64,
+    /// 是否满足全部 REALITY 生产级准入条件（TLS 1.3 + H2 + 合法证书 + 无双栈黑洞）。
+    pub eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// REALITY / ShadowTLS 伪装目标探测报告。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RealityProbeReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_ipv4: Option<String>,
+    pub host_has_ipv6: bool,
+    pub scanned_neighbors: usize,
+    pub discovered_neighbor_domains: usize,
+    pub total_probed: usize,
+    pub eligible_count: usize,
+    /// 综合延迟、邻近度、双栈健康度并在最优梯队中避重抽选的推荐伪装目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<String>,
+    pub candidates: Vec<RealityProbeCandidate>,
+    pub elapsed_ms: u64,
+}
+
+/// 根据天数续期：若尚未过期则在原到期时间上叠加，若已过期则从当前时刻起算。
+pub fn compute_renewed_expiry_ms(
+    current_expiry_ms: Option<i64>,
+    now_ms: i64,
+    days: i64,
+) -> Option<i64> {
+    if days <= 0 {
+        return None;
+    }
+    let base = match current_expiry_ms {
+        Some(existing) if existing > now_ms => existing,
+        _ => now_ms,
+    };
+    Some(base.saturating_add(days.saturating_mul(86_400_000)))
+}
+
+/// 解析 `YYYY-MM-DD` 为当日 23:59:59 UTC 毫秒时间戳。
+pub fn parse_date_end_ms(text: &str) -> anyhow::Result<i64> {
+    let trimmed = text.trim();
+    let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+        .map_err(|_| anyhow::anyhow!("日期格式应为 YYYY-MM-DD，收到: {trimmed}"))?;
+    let dt = Utc
+        .with_ymd_and_hms(date.year(), date.month(), date.day(), 23, 59, 59)
+        .single()
+        .ok_or_else(|| anyhow::anyhow!("无效日期: {trimmed}"))?;
+    Ok(dt.timestamp_millis())
+}
+
+/// 计算距离到期剩余天数（负数表示已过期天数）。
+pub fn days_until_expiry(expires_at_ms: i64, now_ms: i64) -> i64 {
+    let diff = Duration::milliseconds(expires_at_ms - now_ms);
+    if diff.num_seconds() >= 0 {
+        (diff.num_seconds() + 86_399) / 86_400
+    } else {
+        diff.num_seconds() / 86_400
+    }
+}

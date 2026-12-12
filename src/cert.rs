@@ -1,0 +1,375 @@
+//! 内置 TLS 证书工具箱：
+//! - 纯 Rust 自签 X.509 v3（ECDSA P-256）证书生成（适配 Hysteria2/TUIC/Trojan/AnyTLS/Agent HTTPS）；
+//! - 证书到期时间与 SAN 状态巡检；
+//! - ACME（`acme.sh` / `certbot`）非交互签发与零停机 `dubhe` `SIGHUP` 证书轮换协同。
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Duration, Utc};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use rustls_pki_types::CertificateDer;
+use rustls_pki_types::pem::PemObject;
+use serde::{Deserialize, Serialize};
+use x509_parser::extensions::ParsedExtension;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+use crate::crypto::write_private_atomic;
+use crate::dubhe_client::{resolve_dubhe_pid, send_sighup};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GeneratedCert {
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub domains: Vec<String>,
+    pub valid_days: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CertStatus {
+    pub path: PathBuf,
+    pub subject: String,
+    pub sans: Vec<String>,
+    pub not_before: String,
+    pub not_after: String,
+    pub days_remaining: i64,
+    pub expired: bool,
+    pub expiring_soon: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AcmeIssueRequest {
+    pub domain: String,
+    pub email: String,
+    pub out_dir: PathBuf,
+    pub webroot: Option<PathBuf>,
+    pub staging: bool,
+    pub dubhe_pid_file: Option<PathBuf>,
+    pub dubhe_config_path: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AcmeIssueOutcome {
+    pub provider: String,
+    pub cert_path: PathBuf,
+    pub key_path: PathBuf,
+    pub reloaded_pid: Option<u32>,
+    pub renew_hint: String,
+}
+
+/// 纯 Rust 生成自签名 X.509 v3 ECDSA 证书（`cert.pem` + `0600` `key.pem`），零外部 openssl 依赖。
+pub fn generate_self_signed(
+    domains: &[String],
+    valid_days: u32,
+    out_dir: &Path,
+) -> Result<GeneratedCert> {
+    let clean_domains: Vec<String> = domains
+        .iter()
+        .map(|d| d.trim().to_owned())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if clean_domains.is_empty() {
+        bail!("至少需要提供一个域名或 IP（例如 --domains example.com,127.0.0.1）");
+    }
+    let days = valid_days.clamp(1, 3650);
+
+    let mut params =
+        CertificateParams::new(clean_domains.clone()).context("构造 X.509 SAN 参数失败")?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, clean_domains[0].clone());
+    dn.push(DnType::OrganizationName, "Dubhe Self-Signed");
+    params.distinguished_name = dn;
+
+    let now = rcgen::date_time_ymd(
+        Utc::now().format("%Y").to_string().parse().unwrap_or(2026),
+        Utc::now().format("%m").to_string().parse().unwrap_or(1),
+        Utc::now().format("%d").to_string().parse().unwrap_or(1),
+    );
+    let until_dt = Utc::now() + Duration::days(i64::from(days));
+    let until = rcgen::date_time_ymd(
+        until_dt.format("%Y").to_string().parse().unwrap_or(2036),
+        until_dt.format("%m").to_string().parse().unwrap_or(1),
+        until_dt.format("%d").to_string().parse().unwrap_or(1),
+    );
+    params.not_before = now;
+    params.not_after = until;
+
+    let key_pair = KeyPair::generate().context("生成 ECDSA 私钥失败")?;
+    let cert = params
+        .self_signed(&key_pair)
+        .context("签发自签名 X.509 证书失败")?;
+
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("创建证书目录失败: {}", out_dir.display()))?;
+    let cert_path = out_dir.join("cert.pem");
+    let key_path = out_dir.join("key.pem");
+
+    std::fs::write(&cert_path, cert.pem())
+        .with_context(|| format!("写入证书文件失败: {}", cert_path.display()))?;
+    write_private_atomic(&key_path, key_pair.serialize_pem().as_bytes())?;
+
+    Ok(GeneratedCert {
+        cert_path,
+        key_path,
+        domains: clean_domains,
+        valid_days: days,
+    })
+}
+
+/// 解析本地 PEM 证书的 Subject、SAN、有效期与到期剩余天数。
+pub fn inspect_certificate(cert_path: &Path) -> Result<CertStatus> {
+    let first_der = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("读取证书失败: {}", cert_path.display()))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("证书文件中没有有效 PEM 块: {}", cert_path.display()))?
+        .with_context(|| format!("解析 PEM 失败: {}", cert_path.display()))?;
+
+    let (_, parsed) = X509Certificate::from_der(first_der.as_ref())
+        .map_err(|e| anyhow::anyhow!("解析 X.509 DER 失败: {e}"))?;
+
+    let subject = parsed.subject().to_string();
+    let mut sans = Vec::new();
+    for ext in parsed.extensions() {
+        if let ParsedExtension::SubjectAlternativeName(san) = ext.parsed_extension() {
+            for name in &san.general_names {
+                sans.push(name.to_string());
+            }
+        }
+    }
+
+    let nb_ts = parsed.validity().not_before.timestamp();
+    let na_ts = parsed.validity().not_after.timestamp();
+    let now_ts = Utc::now().timestamp();
+    let days_remaining = (na_ts - now_ts) / 86_400;
+
+    let fmt_ts = |ts: i64| {
+        DateTime::<Utc>::from_timestamp(ts, 0)
+            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+            .unwrap_or_else(|| ts.to_string())
+    };
+
+    Ok(CertStatus {
+        path: cert_path.to_path_buf(),
+        subject,
+        sans,
+        not_before: fmt_ts(nb_ts),
+        not_after: fmt_ts(na_ts),
+        days_remaining,
+        expired: na_ts <= now_ts,
+        expiring_soon: days_remaining <= 15,
+    })
+}
+
+/// 自动探测 `acme.sh` 或 `certbot` 申请 Let's Encrypt 正式证书，安装到 `out_dir/{cert,key}.pem`，
+/// 并在提供运行中的 `dubhe` 进程时自动发 `SIGHUP` 触发零停机证书轮换。
+pub fn issue_acme_certificate(req: &AcmeIssueRequest) -> Result<AcmeIssueOutcome> {
+    let domain = req.domain.trim();
+    if domain.is_empty() || domain.contains(char::is_whitespace) {
+        bail!("ACME 域名非法: {domain}");
+    }
+    std::fs::create_dir_all(&req.out_dir)
+        .with_context(|| format!("创建输出目录失败: {}", req.out_dir.display()))?;
+    let cert_path = req.out_dir.join("cert.pem");
+    let key_path = req.out_dir.join("key.pem");
+
+    let provider = if let Some(acme_sh) = find_acme_sh() {
+        run_acme_sh(&acme_sh, req, &cert_path, &key_path)?;
+        "acme.sh".to_owned()
+    } else if command_exists("certbot") {
+        run_certbot(req, &cert_path, &key_path)?;
+        "certbot".to_owned()
+    } else {
+        bail!(
+            "未检测到 acme.sh 或 certbot。\n\
+             可选方案：\n\
+             1) 安装 acme.sh: curl https://get.acme.sh | sh -s email={}\n\
+             2) 使用 Caddy 自动 HTTPS: dubhe-tui deploy caddy --sub-domain {domain}\n\
+             3) 测试/自签场景: dubhe-tui cert self-signed --domains {domain} --out-dir {}",
+            req.email,
+            req.out_dir.display()
+        );
+    };
+
+    // 签发后若指定了运行中的 dubhe 进程，直接发 SIGHUP 触发零停机 TLS 证书轮换。
+    let reloaded_pid = if let Some(cfg_path) = req.dubhe_config_path.as_deref() {
+        if let Some(pid) = resolve_dubhe_pid(req.dubhe_pid_file.as_deref(), cfg_path) {
+            send_sighup(pid)?;
+            Some(pid)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let renew_hint = format!(
+        "0 3 * * * dubhe-tui cert acme-issue --domain {domain} --email {} --out-dir {}{}",
+        req.email,
+        req.out_dir.display(),
+        req.webroot
+            .as_ref()
+            .map(|w| format!(" --webroot {}", w.display()))
+            .unwrap_or_default()
+    );
+
+    Ok(AcmeIssueOutcome {
+        provider,
+        cert_path,
+        key_path,
+        reloaded_pid,
+        renew_hint,
+    })
+}
+
+fn find_acme_sh() -> Option<PathBuf> {
+    if command_exists("acme.sh") {
+        return Some(PathBuf::from("acme.sh"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let p = PathBuf::from(home).join(".acme.sh").join("acme.sh");
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn command_exists(bin: &str) -> bool {
+    Command::new("sh")
+        .args(["-c", &format!("command -v {bin} >/dev/null 2>&1")])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn run_acme_sh(
+    bin: &Path,
+    req: &AcmeIssueRequest,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<()> {
+    let mut issue = Command::new(bin);
+    issue.args(["--issue", "-d", &req.domain, "--keylength", "ec-256"]);
+    if req.staging {
+        issue.arg("--staging");
+    }
+    if let Some(webroot) = &req.webroot {
+        issue.arg("-w").arg(webroot);
+    } else {
+        issue.arg("--standalone");
+    }
+    let out = issue.output().context("执行 acme.sh --issue 失败")?;
+    // acme.sh 返回码 2 表示证书仍在有效期内无需重签，继续执行安装即可。
+    if !out.status.success() && out.status.code() != Some(2) {
+        bail!(
+            "acme.sh 签发失败: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let install = Command::new(bin)
+        .args([
+            "--install-cert",
+            "-d",
+            &req.domain,
+            "--ecc",
+            "--fullchain-file",
+        ])
+        .arg(cert_path)
+        .arg("--key-file")
+        .arg(key_path)
+        .output()
+        .context("执行 acme.sh --install-cert 失败")?;
+    if !install.status.success() {
+        bail!(
+            "acme.sh 安装证书失败: {}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn run_certbot(req: &AcmeIssueRequest, cert_path: &Path, key_path: &Path) -> Result<()> {
+    let mut cmd = Command::new("certbot");
+    cmd.args([
+        "certonly",
+        "--non-interactive",
+        "--agree-tos",
+        "--key-type",
+        "ecdsa",
+        "-m",
+        &req.email,
+        "-d",
+        &req.domain,
+    ]);
+    if req.staging {
+        cmd.arg("--staging");
+    }
+    if let Some(webroot) = &req.webroot {
+        cmd.arg("--webroot").arg("-w").arg(webroot);
+    } else {
+        cmd.arg("--standalone");
+    }
+    let out = cmd.output().context("执行 certbot 失败")?;
+    if !out.status.success() {
+        bail!(
+            "certbot 签发失败: {} {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let live_dir = PathBuf::from("/etc/letsencrypt/live").join(&req.domain);
+    let fullchain = std::fs::read(live_dir.join("fullchain.pem"))
+        .with_context(|| format!("读取 certbot fullchain 失败: {}", live_dir.display()))?;
+    let privkey = std::fs::read(live_dir.join("privkey.pem"))
+        .with_context(|| format!("读取 certbot privkey 失败: {}", live_dir.display()))?;
+    std::fs::write(cert_path, fullchain)?;
+    write_private_atomic(key_path, &privkey)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn self_signed_cert_generates_valid_pem_and_inspects_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let generated = generate_self_signed(
+            &["sub.example.com".into(), "127.0.0.1".into()],
+            365,
+            dir.path(),
+        )
+        .unwrap();
+        assert!(generated.cert_path.exists());
+        assert!(generated.key_path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&generated.key_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let status = inspect_certificate(&generated.cert_path).unwrap();
+        assert!(!status.expired);
+        assert!(status.days_remaining >= 360);
+        assert!(status.sans.iter().any(|s| s.contains("sub.example.com")));
+
+        // 同时验证能直接被 rustls 服务端配置加载。
+        let cfg =
+            crate::tls::load_server_config(&generated.cert_path, &generated.key_path).unwrap();
+        assert_eq!(cfg.alpn_protocols.len(), 2);
+    }
+}

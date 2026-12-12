@@ -1,0 +1,1229 @@
+//! 将节点、入站与当前活跃用户编译为 `dubhe` v2 严格 JSON 配置，并计算业务哈希与 WireGuard 客户端 IP。
+//!
+//! 完整覆盖 Dubhe Schema v2 全部 16 种入站协议、正交传输层（WS / gRPC / XHTTP(h1/h2/h3) /
+//! HTTPUpgrade / mKCP / HTTP / QUIC）、安全与协议扩展（VLESS Encryption / REALITY ML-DSA-65 /
+//! kTLS / PROXY protocol / fallbacks / Hysteria2 Gecko & BBR / TUIC 0-RTT / AnyTLS padding）
+//! 以及节点级多出站/路由/DNS/嗅探/限额/后台服务/Geo 配置。
+
+use std::net::Ipv4Addr;
+
+use anyhow::{Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::crypto::{generate_deployment_id, sha256_hex};
+use crate::models::{Inbound, InboundParams, InboundProtocol, Node, User};
+
+/// 编译后的单节点 `dubhe` 配置产物。
+#[derive(Clone, Debug)]
+pub struct CompiledNodeConfig {
+    pub deployment_id: String,
+    /// 不含 `deployment_id` 的确定性业务内容 SHA-256，用于判定是否需要触发 `SIGHUP`。
+    pub business_hash: String,
+    pub config: Value,
+    /// 当前被编入该节点的活跃用户名列表。
+    pub active_usernames: Vec<String>,
+}
+
+/// 归一化入站的有效传输类型（`None` 表示原生 RAW TCP）。
+pub fn effective_transport_kind(inbound: &Inbound) -> Option<String> {
+    let p = &inbound.params;
+    if let Some(raw) = p
+        .transport_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let lowered = raw.to_ascii_lowercase();
+        return match lowered.as_str() {
+            "raw" | "tcp" | "none" => None,
+            other => Some(other.to_owned()),
+        };
+    }
+    match inbound.protocol {
+        InboundProtocol::VmessWs => Some("ws".to_owned()),
+        InboundProtocol::VlessTls if p.ws_path.as_deref().is_some_and(|s| !s.is_empty()) => {
+            Some("ws".to_owned())
+        }
+        _ => None,
+    }
+}
+
+/// 为指定节点的全部启用入站、活跃用户与节点级高级配置生成完整 `dubhe` v2 配置。
+pub fn compile_node_config(
+    node: &Node,
+    inbounds: &[Inbound],
+    all_users: &[User],
+    now_ms: i64,
+) -> Result<CompiledNodeConfig> {
+    let enabled_inbounds: Vec<&Inbound> = inbounds
+        .iter()
+        .filter(|i| i.node_id == node.id && i.enabled)
+        .collect();
+    if enabled_inbounds.is_empty() {
+        bail!("节点 {} 尚未配置任何启用的入站协议", node.name);
+    }
+
+    let active_users: Vec<&User> = all_users
+        .iter()
+        .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
+        .collect();
+
+    let mut compiled_inbounds = Vec::with_capacity(enabled_inbounds.len());
+    for inbound in &enabled_inbounds {
+        compiled_inbounds.push(compile_inbound(node, inbound, &active_users, all_users)?);
+    }
+
+    let extras = &node.extra_config;
+    let mut outbounds = extras.outbounds.clone();
+    let has_direct = outbounds
+        .iter()
+        .any(|o| o.get("tag").and_then(Value::as_str) == Some("direct"));
+    if !has_direct {
+        outbounds.insert(0, json!({ "tag": "direct", "type": "direct" }));
+    }
+
+    let route = extras
+        .route
+        .clone()
+        .unwrap_or_else(|| json!({ "default": "direct" }));
+
+    let mut config = json!({
+        "version": 2,
+        "inbounds": compiled_inbounds,
+        "outbounds": outbounds,
+        "route": route,
+        "api": {
+            "listen": node.dubhe_api_addr,
+            "token": node.dubhe_api_token
+        }
+    });
+
+    if let Some(obj) = config.as_object_mut() {
+        if let Some(dns) = &extras.dns {
+            obj.insert("dns".to_owned(), dns.clone());
+        }
+        if let Some(sniffing) = &extras.sniffing {
+            obj.insert("sniffing".to_owned(), sniffing.clone());
+        }
+        if let Some(limits) = &extras.limits {
+            obj.insert("limits".to_owned(), limits.clone());
+        }
+        if !extras.services.is_empty() {
+            obj.insert("services".to_owned(), Value::Array(extras.services.clone()));
+        }
+        if let Some(geo) = &extras.geo {
+            obj.insert("geo".to_owned(), geo.clone());
+        }
+    }
+
+    // 在插入 deployment_id 之前计算业务哈希，确保相同业务配置不会重复触发 SIGHUP。
+    let canonical = serde_json::to_vec(&config)?;
+    let business_hash = sha256_hex(&canonical);
+
+    let deployment_id = generate_deployment_id();
+    if let Some(obj) = config.as_object_mut() {
+        obj.insert("deployment_id".to_owned(), json!(deployment_id));
+    }
+
+    Ok(CompiledNodeConfig {
+        deployment_id,
+        business_hash,
+        config,
+        active_usernames: active_users.iter().map(|u| u.username.clone()).collect(),
+    })
+}
+
+fn compile_inbound(
+    node: &Node,
+    inbound: &Inbound,
+    active_users: &[&User],
+    all_users: &[User],
+) -> Result<Value> {
+    let listen = format_listen(&inbound.listen_ip, inbound.listen_port);
+    let p = &inbound.params;
+
+    let mut obj = match inbound.protocol {
+        InboundProtocol::VlessReality => {
+            let transport = compile_v2ray_transport(inbound)?;
+            // Dubhe 仅允许 RAW TCP VLESS 使用 Vision flow。
+            let flow = if transport.is_none() {
+                p.vless_flow
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(Some("xtls-rprx-vision"))
+            } else {
+                None
+            };
+            let users = vless_users(node, inbound, active_users, flow);
+            let target_host = p
+                .reality_target
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("aws.amazon.com");
+            let target_port = p.reality_target_port.unwrap_or(443);
+            let sni = p
+                .reality_server_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(target_host);
+            let priv_key = p
+                .reality_private_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 reality_private_key", inbound.tag))?;
+            let short_id = p
+                .reality_short_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("01020304");
+            let mut security = json!({
+                "type": "reality",
+                "target": { "host": target_host, "port": target_port },
+                "private_key": priv_key,
+                "server_names": [sni],
+                "short_ids": [short_id],
+                "strict_fallback_sni": true
+            });
+            if let Some(seed) = p.reality_mldsa65_seed.as_deref().filter(|s| !s.is_empty()) {
+                security["mldsa65_seed"] = json!(seed);
+            }
+            let mut out = json!({
+                "type": "vless",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": security
+            });
+            if let Some(tr) = transport {
+                out["transport"] = tr;
+            }
+            apply_vless_extensions(&mut out, p, false);
+            out
+        }
+        InboundProtocol::VlessTls => {
+            let transport = compile_v2ray_transport(inbound)?;
+            let flow = if transport.is_none() {
+                p.vless_flow
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .or(Some("xtls-rprx-vision"))
+            } else {
+                None
+            };
+            let users = vless_users(node, inbound, active_users, flow);
+            let mut out = json!({
+                "type": "vless",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            } else if transport.is_none() {
+                // RAW VLESS+TLS 必须带 TLS 证书。
+                out["security"] = tls_security(inbound)?;
+            }
+            if let Some(tr) = transport {
+                out["transport"] = tr;
+            }
+            let allow_fallbacks = out.get("transport").is_none()
+                && p.vless_decryption
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .is_empty();
+            apply_vless_extensions(&mut out, p, allow_fallbacks);
+            out
+        }
+        InboundProtocol::TrojanTls => {
+            let users = password_users(node, inbound, active_users);
+            let transport = compile_v2ray_transport(inbound)?;
+            let mut out = json!({
+                "type": "trojan",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if has_tls_paths(p) || transport.is_none() {
+                out["security"] = tls_security(inbound)?;
+            }
+            if let Some(tr) = transport {
+                out["transport"] = tr;
+                if p.allow_insecure_transport {
+                    out["allow_insecure_transport"] = json!(true);
+                }
+            } else if !p.fallbacks.is_empty() {
+                out["fallbacks"] = Value::Array(p.fallbacks.clone());
+            }
+            out
+        }
+        InboundProtocol::Hysteria2 => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "hysteria2",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": tls_security(inbound)?
+            });
+            if let Some(obfs_pw) = p.obfs_password.as_deref().filter(|s| !s.is_empty()) {
+                let kind = p
+                    .obfs_type
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("salamander");
+                let mut obfs = json!({ "type": kind, "password": obfs_pw });
+                if kind.eq_ignore_ascii_case("gecko") {
+                    if let Some(min) = p.gecko_min_packet_size {
+                        obfs["min_packet_size"] = json!(min);
+                    }
+                    if let Some(max) = p.gecko_max_packet_size {
+                        obfs["max_packet_size"] = json!(max);
+                    }
+                }
+                out["obfs"] = obfs;
+            }
+            if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                out["up_mbps"] = json!(up);
+            }
+            if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                out["down_mbps"] = json!(down);
+            }
+            if p.ignore_client_bandwidth {
+                out["ignore_client_bandwidth"] = json!(true);
+            }
+            if p.disable_loss_compensation {
+                out["disable_loss_compensation"] = json!(true);
+            }
+            let cc = p
+                .congestion_control
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    p.bbr_profile
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|_| "bbr")
+                });
+            if let Some(cc) = cc {
+                out["congestion_control"] = json!(cc);
+            }
+            if let Some(profile) = p.bbr_profile.as_deref().filter(|s| !s.is_empty())
+                && cc == Some("bbr")
+            {
+                out["bbr_profile"] = json!(profile);
+            }
+            if let Some(masq) = &p.masquerade {
+                out["masquerade"] = masq.clone();
+            }
+            out
+        }
+        InboundProtocol::Tuic => {
+            let users: Vec<Value> = if active_users.is_empty() {
+                vec![json!({
+                    "name": "__dubhe_locked__",
+                    "uuid": locked_uuid(&node.dubhe_api_token, &inbound.tag),
+                    "password": locked_password(&node.dubhe_api_token, &inbound.tag)
+                })]
+            } else {
+                active_users
+                    .iter()
+                    .map(|u| json!({ "name": u.username, "uuid": u.uuid, "password": u.password }))
+                    .collect()
+            };
+            let mut out = json!({
+                "type": "tuic",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": tls_security(inbound)?
+            });
+            let cc = p
+                .congestion_control
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    p.bbr_profile
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|_| "bbr")
+                });
+            if let Some(cc) = cc {
+                out["congestion_control"] = json!(cc);
+            }
+            if let Some(profile) = p.bbr_profile.as_deref().filter(|s| !s.is_empty())
+                && cc == Some("bbr")
+            {
+                out["bbr_profile"] = json!(profile);
+            }
+            if let Some(z) = p.zero_rtt_handshake {
+                out["zero_rtt_handshake"] = json!(z);
+            }
+            if !p.tuic_alpn.is_empty() {
+                out["alpn"] = json!(p.tuic_alpn);
+            }
+            out
+        }
+        InboundProtocol::Shadowsocks => {
+            let method = p
+                .ss_method
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("2022-blake3-aes-128-gcm");
+            let server_pw = p
+                .ss_server_password
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 ss_server_password", inbound.tag))?;
+            let is_2022 = method.starts_with("2022-");
+            let mut out = json!({
+                "type": "shadowsocks",
+                "tag": inbound.tag,
+                "listen": listen,
+                "method": method,
+                "password": server_pw
+            });
+            if is_2022 {
+                let use_32 = method.contains("256") || method.contains("chacha20");
+                let users: Vec<Value> = if active_users.is_empty() {
+                    vec![json!({
+                        "name": "__dubhe_locked__",
+                        "password": locked_ss2022_psk(&node.dubhe_api_token, &inbound.tag, if use_32 { 32 } else { 16 })
+                    })]
+                } else {
+                    active_users
+                        .iter()
+                        .map(|u| {
+                            let pw = if use_32 {
+                                &u.ss2022_psk_32
+                            } else {
+                                &u.ss2022_psk_16
+                            };
+                            json!({ "name": u.username, "password": pw })
+                        })
+                        .collect()
+                };
+                out["users"] = json!(users);
+            }
+            out
+        }
+        InboundProtocol::Wireguard => {
+            let priv_key = p
+                .wg_private_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 wg_private_key", inbound.tag))?;
+            let subnet = p
+                .wg_subnet
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("10.88.0.1/24");
+            let peers: Vec<Value> = if active_users.is_empty() {
+                vec![json!({
+                    "public_key": locked_wg_pubkey(&node.dubhe_api_token, &inbound.tag),
+                    "allowed_ips": [wireguard_ip_at_offset(subnet, 254)?],
+                    "keepalive": 25
+                })]
+            } else {
+                let mut list = Vec::with_capacity(active_users.len());
+                for u in active_users {
+                    let ip = wireguard_client_ip(subnet, u.id, all_users)?;
+                    list.push(json!({
+                        "public_key": u.wg_public_key,
+                        "allowed_ips": [ip],
+                        "keepalive": 25
+                    }));
+                }
+                list
+            };
+            json!({
+                "type": "wireguard",
+                "tag": inbound.tag,
+                "listen": listen,
+                "private_key": priv_key,
+                "address": [subnet],
+                "peers": peers,
+                "mtu": p.wg_mtu.unwrap_or(1420)
+            })
+        }
+        InboundProtocol::AnyTls => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "anytls",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": tls_security(inbound)?
+            });
+            if let Some(scheme) = p.anytls_padding_scheme.as_deref().filter(|s| !s.is_empty()) {
+                out["padding_scheme"] = json!(scheme);
+            }
+            if let Some(idle_ms) = p.anytls_idle_session_timeout_ms {
+                out["idle_session_timeout_ms"] = json!(idle_ms);
+            }
+            if !p.fallbacks.is_empty() {
+                out["fallbacks"] = Value::Array(p.fallbacks.clone());
+            }
+            out
+        }
+        InboundProtocol::VmessWs => {
+            let users: Vec<Value> = if active_users.is_empty() {
+                vec![json!({
+                    "name": "__dubhe_locked__",
+                    "uuid": locked_uuid(&node.dubhe_api_token, &inbound.tag)
+                })]
+            } else {
+                active_users
+                    .iter()
+                    .map(|u| json!({ "name": u.username, "uuid": u.uuid }))
+                    .collect()
+            };
+            let transport = compile_v2ray_transport(inbound)?;
+            let mut out = json!({
+                "type": "vmess",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if let Some(tr) = transport {
+                out["transport"] = tr;
+            }
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            }
+            if let Some(xudp) = p.xudp {
+                out["xudp"] = json!(xudp);
+            }
+            if p.packetaddr {
+                out["packetaddr"] = json!(true);
+            }
+            out
+        }
+        InboundProtocol::Socks5 => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "socks5",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if p.allow_insecure {
+                out["allow_insecure"] = json!(true);
+            }
+            out
+        }
+        InboundProtocol::Http => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "http",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if p.allow_insecure {
+                out["allow_insecure"] = json!(true);
+            }
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            }
+            out
+        }
+        InboundProtocol::Mixed => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "mixed",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users
+            });
+            if p.allow_insecure {
+                out["allow_insecure"] = json!(true);
+            }
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            }
+            out
+        }
+        InboundProtocol::Nw3 => {
+            let key = p
+                .nw3_key
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 nw3_key", inbound.tag))?;
+            let morph = p.nw3_morph.unwrap_or(true);
+            let out_mode = p
+                .nw3_out
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("direct");
+            let mut out = json!({
+                "type": "nw3",
+                "tag": inbound.tag,
+                "listen": listen,
+                "key": key,
+                "morph": morph,
+                "out": out_mode
+            });
+            if let Some(grade) = p.nw3_grade.as_deref().filter(|s| !s.is_empty()) {
+                out["grade"] = json!(grade);
+            }
+            if let Some(cipher) = p.nw3_cipher.as_deref().filter(|s| !s.is_empty()) {
+                out["cipher"] = json!(cipher);
+            }
+            if let Some(dial) = p.nw3_dial.as_deref().filter(|s| !s.is_empty()) {
+                out["dial"] = json!(dial);
+            }
+            if let Some(rate) = p.nw3_rate {
+                out["rate"] = json!(rate);
+            }
+            if let Some(etar) = p.nw3_etar {
+                out["etar"] = json!(etar);
+            }
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            }
+            out
+        }
+        InboundProtocol::Snell => {
+            let version = p.snell_version.unwrap_or(6);
+            let psk = p
+                .snell_psk
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 snell_psk", inbound.tag))?;
+            let mut out = json!({
+                "type": "snell",
+                "tag": inbound.tag,
+                "listen": listen,
+                "version": version,
+                "psk": psk
+            });
+            if version == 6 {
+                if let Some(mode) = p.snell_mode.as_deref().filter(|s| !s.is_empty()) {
+                    out["mode"] = json!(mode);
+                }
+                if !active_users.is_empty() {
+                    let users: Vec<Value> = active_users
+                        .iter()
+                        .map(|u| json!({ "name": u.username, "userkey": u.password }))
+                        .collect();
+                    out["users"] = json!(users);
+                }
+            } else if let Some(obfs_mode) = p.snell_obfs_mode.as_deref().filter(|s| !s.is_empty()) {
+                out["obfs_mode"] = json!(obfs_mode);
+            }
+            out
+        }
+        InboundProtocol::Naive => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "naive",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": tls_security(inbound)?
+            });
+            if p.naive_h3 {
+                out["h3"] = json!(true);
+            }
+            if p.naive_h1_padding {
+                out["h1_padding"] = json!(true);
+            }
+            out
+        }
+        InboundProtocol::ShadowTls => {
+            let users = password_users(node, inbound, active_users);
+            let server = p
+                .shadowtls_handshake_server
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("aws.amazon.com");
+            let server_port = p.shadowtls_handshake_port.unwrap_or(443);
+            let detour = p
+                .shadowtls_detour
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "ShadowTLS 入站 {} 必须配置 shadowtls_detour（内层代理 tag）",
+                        inbound.tag
+                    )
+                })?;
+            let mut out = json!({
+                "type": "shadowtls",
+                "tag": inbound.tag,
+                "listen": listen,
+                "version": 3,
+                "users": users,
+                "handshake": {
+                    "server": server,
+                    "server_port": server_port
+                },
+                "strict_mode": p.shadowtls_strict_mode,
+                "detour": detour
+            });
+            if let Some(wildcard) = p
+                .shadowtls_wildcard_sni
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                out["wildcard_sni"] = json!(wildcard);
+            }
+            out
+        }
+        InboundProtocol::DokodemoDoor => {
+            let address = p
+                .dokodemo_address
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 dokodemo_address", inbound.tag))?;
+            let port = p
+                .dokodemo_port
+                .filter(|port| *port > 0)
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少有效 dokodemo_port", inbound.tag))?;
+            let network = p
+                .dokodemo_network
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("tcp,udp");
+            let mut out = json!({
+                "type": "dokodemo-door",
+                "tag": inbound.tag,
+                "listen": listen,
+                "address": address,
+                "port": port,
+                "network": network
+            });
+            if let Some(sniff) = &p.dokodemo_sniffing {
+                out["sniffing"] = sniff.clone();
+            }
+            out
+        }
+    };
+
+    // PROXY protocol 仅支持标准 TCP 入站（不支持 NW3 与纯 UDP 协议）。
+    if !p.proxy_protocol_trusted.is_empty() && supports_proxy_protocol(inbound) {
+        obj["proxy_protocol"] = json!({
+            "trusted_proxies": p.proxy_protocol_trusted
+        });
+    }
+
+    Ok(obj)
+}
+
+fn supports_proxy_protocol(inbound: &Inbound) -> bool {
+    if matches!(
+        inbound.protocol,
+        InboundProtocol::Nw3
+            | InboundProtocol::Hysteria2
+            | InboundProtocol::Tuic
+            | InboundProtocol::Wireguard
+    ) {
+        return false;
+    }
+    if matches!(
+        effective_transport_kind(inbound).as_deref(),
+        Some("kcp" | "quic")
+    ) {
+        return false;
+    }
+    if effective_transport_kind(inbound).as_deref() == Some("xhttp") && inbound.params.xhttp_h3 {
+        return false;
+    }
+    true
+}
+
+fn has_tls_paths(p: &InboundParams) -> bool {
+    p.tls_cert_path.as_deref().is_some_and(|s| !s.is_empty())
+        && p.tls_key_path.as_deref().is_some_and(|s| !s.is_empty())
+}
+
+fn vless_users(
+    node: &Node,
+    inbound: &Inbound,
+    active_users: &[&User],
+    flow: Option<&str>,
+) -> Vec<Value> {
+    if active_users.is_empty() {
+        let mut entry = json!({
+            "name": "__dubhe_locked__",
+            "uuid": locked_uuid(&node.dubhe_api_token, &inbound.tag)
+        });
+        if let Some(flow) = flow {
+            entry["flow"] = json!(flow);
+        }
+        vec![entry]
+    } else {
+        active_users
+            .iter()
+            .map(|u| {
+                let mut entry = json!({ "name": u.username, "uuid": u.uuid });
+                if let Some(flow) = flow {
+                    entry["flow"] = json!(flow);
+                }
+                entry
+            })
+            .collect()
+    }
+}
+
+fn apply_vless_extensions(out: &mut Value, p: &InboundParams, allow_fallbacks: bool) {
+    if let Some(dec) = p.vless_decryption.as_deref().filter(|s| !s.is_empty()) {
+        out["decryption"] = json!(dec);
+    }
+    if let Some(xudp) = p.xudp {
+        out["xudp"] = json!(xudp);
+    }
+    if p.allow_insecure_transport && out.get("transport").is_some() {
+        out["allow_insecure_transport"] = json!(true);
+    }
+    if allow_fallbacks && !p.fallbacks.is_empty() {
+        out["fallbacks"] = Value::Array(p.fallbacks.clone());
+    }
+}
+
+fn compile_v2ray_transport(inbound: &Inbound) -> Result<Option<Value>> {
+    let p = &inbound.params;
+    let Some(kind) = effective_transport_kind(inbound) else {
+        return Ok(None);
+    };
+    let transport = match kind.as_str() {
+        "ws" => {
+            let path = p
+                .ws_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/ws");
+            let mut obj = json!({ "type": "ws", "path": path });
+            if let Some(host) = p.ws_host.as_deref().filter(|s| !s.is_empty()) {
+                obj["host"] = json!(host);
+            }
+            obj
+        }
+        "grpc" => {
+            let path = p
+                .grpc_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_path.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("/grpc/Tun");
+            let mut obj = json!({ "type": "grpc", "path": path });
+            if let Some(multi) = p.grpc_multi_path.as_deref().filter(|s| !s.is_empty()) {
+                obj["multi_path"] = json!(multi);
+            }
+            obj
+        }
+        "xhttp" => {
+            let path = p
+                .xhttp_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_path.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("/xhttp");
+            let mut obj = json!({ "type": "xhttp", "path": path });
+            if let Some(host) = p
+                .xhttp_host
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_host.as_deref().filter(|s| !s.is_empty()))
+            {
+                obj["host"] = json!(host);
+            }
+            if let Some(mode) = p.xhttp_mode.as_deref().filter(|s| !s.is_empty()) {
+                obj["mode"] = json!(mode);
+            }
+            if p.xhttp_h3 {
+                obj["h3"] = json!(true);
+            }
+            obj
+        }
+        "httpupgrade" => {
+            let path = p
+                .httpupgrade_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_path.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("/upgrade");
+            let mut obj = json!({ "type": "httpupgrade", "path": path });
+            if let Some(host) = p
+                .httpupgrade_host
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_host.as_deref().filter(|s| !s.is_empty()))
+            {
+                obj["host"] = json!(host);
+            }
+            obj
+        }
+        "kcp" => {
+            let mut obj = json!({ "type": "kcp" });
+            if let Some(mtu) = p.kcp_mtu {
+                obj["mtu"] = json!(mtu);
+            }
+            if let Some(tti) = p.kcp_tti {
+                obj["tti"] = json!(tti);
+            }
+            if let Some(seed) = p.kcp_seed.as_deref().filter(|s| !s.is_empty()) {
+                obj["seed"] = json!(seed);
+            }
+            if let Some(header) = p.kcp_header.as_deref().filter(|s| !s.is_empty()) {
+                let lowered = header.to_ascii_lowercase();
+                let kind = match lowered.as_str() {
+                    "wechat-video" => "wechat",
+                    other => other,
+                };
+                obj["header"] = json!({ "type": kind });
+            }
+            obj
+        }
+        "http" => {
+            let path = p
+                .http_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| p.ws_path.as_deref().filter(|s| !s.is_empty()))
+                .unwrap_or("/");
+            let mut obj = json!({ "type": "http", "path": path });
+            if !p.http_hosts.is_empty() {
+                obj["host"] = json!(p.http_hosts);
+            } else if let Some(host) = p.ws_host.as_deref().filter(|s| !s.is_empty()) {
+                obj["host"] = json!([host]);
+            }
+            obj
+        }
+        "quic" => json!({ "type": "quic" }),
+        other => bail!("入站 {} 使用了不支持的传输类型: {other}", inbound.tag),
+    };
+    Ok(Some(transport))
+}
+
+fn tls_security(inbound: &Inbound) -> Result<Value> {
+    let cert = inbound
+        .params
+        .tls_cert_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("入站 {} 需要 tls_cert_path", inbound.tag))?;
+    let key = inbound
+        .params
+        .tls_key_path
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("入站 {} 需要 tls_key_path", inbound.tag))?;
+    let mut obj = json!({
+        "type": "tls",
+        "certificate": cert,
+        "private_key": key
+    });
+    if inbound.params.tls_kernel_tx {
+        obj["kernel_tx"] = json!(true);
+    }
+    if inbound.params.tls_kernel_rx {
+        obj["kernel_rx"] = json!(true);
+    }
+    Ok(obj)
+}
+
+fn password_users(node: &Node, inbound: &Inbound, active_users: &[&User]) -> Vec<Value> {
+    if active_users.is_empty() {
+        vec![json!({
+            "name": "__dubhe_locked__",
+            "password": locked_password(&node.dubhe_api_token, &inbound.tag)
+        })]
+    } else {
+        active_users
+            .iter()
+            .map(|u| json!({ "name": u.username, "password": u.password }))
+            .collect()
+    }
+}
+
+fn format_listen(ip: &str, port: u16) -> String {
+    let trimmed = ip.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+/// 确定性为 WireGuard 用户分配 `/32` 隧道内网 IP（服务端占 `.1`，用户从 `.2` 起顺序分配）。
+pub fn wireguard_client_ip(subnet: &str, user_id: i64, all_users: &[User]) -> Result<String> {
+    let mut ids: Vec<i64> = all_users.iter().map(|u| u.id).collect();
+    ids.sort_unstable();
+    let idx = ids
+        .iter()
+        .position(|id| *id == user_id)
+        .ok_or_else(|| anyhow::anyhow!("用户 ID {user_id} 不在用户列表中"))?;
+    let offset = 2u32 + (idx as u32);
+    if offset > 253 {
+        bail!("WireGuard /24 子网超出最大客户端容量（252 人）");
+    }
+    wireguard_ip_at_offset(subnet, offset)
+}
+
+fn wireguard_ip_at_offset(subnet: &str, offset: u32) -> Result<String> {
+    let ip_part = subnet.split('/').next().unwrap_or("10.88.0.1").trim();
+    let base: Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("WireGuard 子网不是有效 IPv4 CIDR: {subnet}"))?;
+    let octets = base.octets();
+    let assigned = Ipv4Addr::new(octets[0], octets[1], octets[2], offset as u8);
+    Ok(format!("{assigned}/32"))
+}
+
+fn derive_locked_seed(secret: &str, tag: &str, domain: &str) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(domain.as_bytes());
+    h.update(b":");
+    h.update(secret.as_bytes());
+    h.update(b":");
+    h.update(tag.as_bytes());
+    h.finalize().into()
+}
+
+fn locked_uuid(secret: &str, tag: &str) -> String {
+    let seed = derive_locked_seed(secret, tag, "dubhe-tui-locked-uuid");
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&seed[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+fn locked_password(secret: &str, tag: &str) -> String {
+    let seed = derive_locked_seed(secret, tag, "dubhe-tui-locked-pass");
+    hex::encode(&seed[..16])
+}
+
+fn locked_ss2022_psk(secret: &str, tag: &str, len: usize) -> String {
+    let seed = derive_locked_seed(secret, tag, "dubhe-tui-locked-ss2022");
+    STANDARD.encode(&seed[..len])
+}
+
+fn locked_wg_pubkey(secret: &str, tag: &str) -> String {
+    let seed = derive_locked_seed(secret, tag, "dubhe-tui-locked-wg");
+    let sk = x25519_dalek::StaticSecret::from(seed);
+    let pk = x25519_dalek::PublicKey::from(&sk);
+    STANDARD.encode(pk.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::Store;
+    use crate::models::{
+        CreateInboundRequest, CreateNodeRequest, CreateUserRequest, InboundParams, NodeExtraConfig,
+        NodeMode,
+    };
+
+    #[test]
+    fn compiler_hash_is_stable_and_handles_zero_and_active_users() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "local".into(),
+                public_host: "1.2.3.4".into(),
+                group_name: "default".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/c.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "reality".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+
+        let c1 = compile_node_config(&node, &inbounds, &[], now).unwrap();
+        let c2 = compile_node_config(&node, &inbounds, &[], now).unwrap();
+        assert_eq!(c1.business_hash, c2.business_hash);
+        assert_ne!(c1.deployment_id, c2.deployment_id);
+        assert_eq!(
+            c1.config["inbounds"][0]["users"][0]["name"],
+            "__dubhe_locked__"
+        );
+
+        let _alice = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let users = store.list_users().unwrap();
+        let c3 = compile_node_config(&node, &inbounds, &users, now).unwrap();
+        assert_ne!(c3.business_hash, c1.business_hash);
+        assert_eq!(c3.active_usernames, vec!["alice"]);
+        assert_eq!(c3.config["inbounds"][0]["users"][0]["name"], "alice");
+    }
+
+    #[test]
+    fn compiler_emits_all_new_protocols_transports_and_node_extras() {
+        let store = Store::open_in_memory().unwrap();
+        let extras = NodeExtraConfig {
+            outbounds: vec![json!({ "tag": "block", "type": "reject" })],
+            route: Some(json!({
+                "default": "direct",
+                "rules": [{ "ip_is_private": true, "outbound": "block" }]
+            })),
+            dns: Some(json!({ "servers": ["1.1.1.1:53"] })),
+            sniffing: Some(json!({ "enabled": true, "dest_override": ["tls", "http"] })),
+            limits: Some(json!({ "max_connections": 2048 })),
+            services: vec![],
+            geo: None,
+        };
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "full-node".into(),
+                public_host: "node.example.com".into(),
+                group_name: "default".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/full.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: Some(extras),
+            })
+            .unwrap();
+        let _alice = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        // NW3 (with grade + cipher)
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "nw3-in".into(),
+                protocol: InboundProtocol::Nw3,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 2000,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    nw3_grade: Some("core".into()),
+                    nw3_cipher: Some("aes".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // Snell v6
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-in".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 6160,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    snell_version: Some(6),
+                    snell_mode: Some("default".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // VLESS + XHTTP + TLS + kTLS + PROXY protocol
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-xhttp".into(),
+                protocol: InboundProtocol::VlessTls,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    tls_kernel_tx: true,
+                    tls_kernel_rx: true,
+                    transport_type: Some("xhttp".into()),
+                    xhttp_path: Some("/xh".into()),
+                    xhttp_mode: Some("stream-up".into()),
+                    proxy_protocol_trusted: vec!["127.0.0.1/32".into()],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+        let users = store.list_users().unwrap();
+        let compiled = compile_node_config(
+            &node,
+            &inbounds,
+            &users,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .unwrap();
+
+        // 验证 node extras 完整注入且自动保留 direct 出站
+        assert_eq!(compiled.config["outbounds"][0]["tag"], "direct");
+        assert_eq!(compiled.config["outbounds"][1]["tag"], "block");
+        assert_eq!(compiled.config["dns"]["servers"][0], "1.1.1.1:53");
+        assert_eq!(compiled.config["sniffing"]["enabled"], true);
+        assert_eq!(compiled.config["limits"]["max_connections"], 2048);
+
+        // 验证 NW3 / Snell / VLESS+XHTTP
+        let nw3 = &compiled.config["inbounds"][0];
+        assert_eq!(nw3["type"], "nw3");
+        assert_eq!(nw3["grade"], "core");
+        assert_eq!(nw3["cipher"], "aes");
+
+        let snell = &compiled.config["inbounds"][1];
+        assert_eq!(snell["type"], "snell");
+        assert_eq!(snell["version"], 6);
+        assert_eq!(snell["users"][0]["name"], "alice");
+
+        let xhttp = &compiled.config["inbounds"][2];
+        assert_eq!(xhttp["transport"]["type"], "xhttp");
+        assert_eq!(xhttp["transport"]["mode"], "stream-up");
+        assert!(xhttp["users"][0].get("flow").is_none());
+        assert_eq!(xhttp["security"]["kernel_tx"], true);
+        assert_eq!(
+            xhttp["proxy_protocol"]["trusted_proxies"][0],
+            "127.0.0.1/32"
+        );
+    }
+}
