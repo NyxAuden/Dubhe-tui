@@ -616,7 +616,7 @@ pub fn protocol_defaults(
             "nw3-8443",
             "8443",
             "",
-            "可选 grade:cipher（如 full:chacha / core:aes），密钥自动生成",
+            "默认 full:chacha（兼容 Anywhere），配 TLS 证书启用 CA 校验，密钥自动生成",
         ),
         InboundProtocol::Snell => (
             "snell-6160",

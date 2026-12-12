@@ -1460,6 +1460,14 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
             if params.nw3_morph.is_none() {
                 params.nw3_morph = Some(true);
             }
+            // 默认使用 full + chacha，确保与 Anywhere 客户端及 Nowhere 3.5/3.6 均兼容；
+            // 高级用户可显式设为 core / aes。
+            if params.nw3_grade.as_deref().unwrap_or("").is_empty() {
+                params.nw3_grade = Some("full".to_owned());
+            }
+            if params.nw3_cipher.as_deref().unwrap_or("").is_empty() {
+                params.nw3_cipher = Some("chacha".to_owned());
+            }
             if params.nw3_out.as_deref().unwrap_or("").is_empty() {
                 params.nw3_out = Some("direct".to_owned());
             }
