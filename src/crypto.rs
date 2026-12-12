@@ -172,6 +172,21 @@ pub fn format_ech_config_pem(config_base64: &str) -> String {
     format!("-----BEGIN ECH CONFIGS-----\n{config_base64}\n-----END ECH CONFIGS-----")
 }
 
+/// 生成可直接粘贴到 DNS（Cloudflare/BIND）的 HTTPS RR (TYPE65) 记录文本。
+pub fn format_ech_https_rr(domain: &str, config_base64: &str) -> String {
+    let host = domain.trim().trim_end_matches('.');
+    format!("{host}. 300 IN HTTPS 1 . alpn=\"h3,h2\" ech=\"{config_base64}\"")
+}
+
+/// 生成 VLESS Encryption（`mlkem768x25519plus` X25519 0-RTT）服务端 `decryption` 与客户端 `encryption` 密钥对。
+pub fn generate_vless_encryption_pair() -> (String, String) {
+    let (priv_b64, pub_b64) = generate_reality_keypair();
+    (
+        format!("mlkem768x25519plus.native.600s.{priv_b64}"),
+        format!("mlkem768x25519plus.native.0rtt.{pub_b64}"),
+    )
+}
+
 /// 提取标准 Base64 形态的 `ECHConfigList`（兼容裸 Base64 与 PEM 块）。
 pub fn normalize_ech_config_base64(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
@@ -219,8 +234,9 @@ pub fn ech_config_id_byte(raw: &str) -> Option<u8> {
     bytes.get(6).copied()
 }
 
-/// 生成一组符合校验约束的 AmneziaWG (AWG v1.0) 随机混淆参数。
+/// 生成一组符合校验约束的 AmneziaWG v2.0 随机混淆参数（含 `S3/S4` 与两两互不相交的 `H1..H4` 区间）。
 pub fn generate_amnezia_wg_params() -> crate::models::AmneziaWgParams {
+    use crate::models::AmneziaHeaderSpec;
     use rand::Rng;
     let mut rng = rand::thread_rng();
     let s1 = rng.gen_range(15u16..=80);
@@ -228,26 +244,45 @@ pub fn generate_amnezia_wg_params() -> crate::models::AmneziaWgParams {
     while 148usize + usize::from(s1) == 92usize + usize::from(s2) {
         s2 = rng.gen_range(15u16..=80);
     }
-    let mut hs = [0u32; 4];
-    for i in 0..4 {
-        loop {
-            let candidate = rng.gen_range(100_000u32..=2_000_000_000);
-            if !hs[..i].contains(&candidate) {
-                hs[i] = candidate;
-                break;
-            }
-        }
+    let mut s3 = rng.gen_range(12u16..=64);
+    while 64usize + usize::from(s3) == 148usize + usize::from(s1)
+        || 64usize + usize::from(s3) == 92usize + usize::from(s2)
+    {
+        s3 = rng.gen_range(12u16..=64);
     }
+    let s4 = rng.gen_range(8u16..=24);
+
+    // 4 段严格互不相交的随机区间（每段宽 50_000~200_000），杜绝单值魔数指纹。
+    let mut bases = [0u32; 4];
+    for (idx, slot) in bases.iter_mut().enumerate() {
+        let sector_start = 100_000u32 + (idx as u32) * 400_000_000;
+        *slot = rng.gen_range(sector_start..=(sector_start + 300_000_000));
+    }
+    let mk_range = |base: u32, rng: &mut rand::rngs::ThreadRng| {
+        let span = rng.gen_range(50_000u32..=200_000);
+        AmneziaHeaderSpec::Range(format!("{base}-{}", base + span))
+    };
+    let h1 = mk_range(bases[0], &mut rng);
+    let h2 = mk_range(bases[1], &mut rng);
+    let h3 = mk_range(bases[2], &mut rng);
+    let h4 = mk_range(bases[3], &mut rng);
     crate::models::AmneziaWgParams {
         jc: 4,
         jmin: 40,
         jmax: 70,
         s1,
         s2,
-        h1: hs[0],
-        h2: hs[1],
-        h3: hs[2],
-        h4: hs[3],
+        s3,
+        s4,
+        h1,
+        h2,
+        h3,
+        h4,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
     }
 }
 

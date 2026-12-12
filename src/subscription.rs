@@ -492,6 +492,9 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
                         enc(obfs)
                     ));
                 }
+                if let Some(ports) = non_empty(p.hy2_ports.as_deref()) {
+                    q.push_str(&format!("&mport={}", enc(ports)));
+                }
                 format!(
                     "hysteria2://{}@{host}:{port}?{q}#{name}",
                     enc(&user.password)
@@ -882,6 +885,9 @@ pub fn render_clash_yaml(
                         "      short-id: {}\n",
                         yaml_quote(p.reality_short_id.as_deref().unwrap_or(""))
                     ));
+                    if let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref()) {
+                        block.push_str(&format!("      mldsa65-verify: {}\n", yaml_quote(pqv)));
+                    }
                 }
                 ok
             }
@@ -960,6 +966,11 @@ pub fn render_clash_yaml(
                 if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
                     block.push_str(&format!("    down: \"{down} Mbps\"\n"));
                 }
+                if let Some(ports) = non_empty(p.hy2_ports.as_deref()) {
+                    block.push_str(&format!("    ports: {}\n", yaml_quote(ports)));
+                    let interval = p.hy2_hop_interval.filter(|v| *v > 0).unwrap_or(30);
+                    block.push_str(&format!("    hop-interval: {interval}\n"));
+                }
                 true
             }
             InboundProtocol::Tuic => {
@@ -1019,17 +1030,48 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    mtu: {}\n", p.wg_mtu.unwrap_or(1420)));
                 block.push_str("    allowed-ips: ['0.0.0.0/0']\n");
                 block.push_str("    remote-dns-resolve: true\n");
-                if let Some(awg) = p.wg_amnezia {
+                if let Some(awg) = &p.wg_amnezia {
                     block.push_str("    amnezia-wg-option:\n");
+                    if awg.is_v2() {
+                        block.push_str("      version: 2\n");
+                    }
                     block.push_str(&format!("      jc: {}\n", awg.jc));
                     block.push_str(&format!("      jmin: {}\n", awg.jmin));
                     block.push_str(&format!("      jmax: {}\n", awg.jmax));
                     block.push_str(&format!("      s1: {}\n", awg.s1));
                     block.push_str(&format!("      s2: {}\n", awg.s2));
-                    block.push_str(&format!("      h1: {}\n", awg.h1));
-                    block.push_str(&format!("      h2: {}\n", awg.h2));
-                    block.push_str(&format!("      h3: {}\n", awg.h3));
-                    block.push_str(&format!("      h4: {}\n", awg.h4));
+                    if awg.s3 > 0 {
+                        block.push_str(&format!("      s3: {}\n", awg.s3));
+                    }
+                    if awg.s4 > 0 {
+                        block.push_str(&format!("      s4: {}\n", awg.s4));
+                    }
+                    for (k, h) in [
+                        ("h1", &awg.h1),
+                        ("h2", &awg.h2),
+                        ("h3", &awg.h3),
+                        ("h4", &awg.h4),
+                    ] {
+                        match h {
+                            crate::models::AmneziaHeaderSpec::Single(v) => {
+                                block.push_str(&format!("      {k}: {v}\n"));
+                            }
+                            crate::models::AmneziaHeaderSpec::Range(s) => {
+                                block.push_str(&format!("      {k}: {}\n", yaml_quote(s.trim())));
+                            }
+                        }
+                    }
+                    for (k, v) in [
+                        ("i1", &awg.i1),
+                        ("i2", &awg.i2),
+                        ("i3", &awg.i3),
+                        ("i4", &awg.i4),
+                        ("i5", &awg.i5),
+                    ] {
+                        if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            block.push_str(&format!("      {k}: {}\n", yaml_quote(s)));
+                        }
+                    }
                 }
                 block.push_str("    udp: true\n");
                 true
@@ -1569,6 +1611,19 @@ pub fn render_singbox_json(
                 if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
                     obj["down_mbps"] = json!(down);
                 }
+                if let Some(ports) = non_empty(p.hy2_ports.as_deref()) {
+                    let sb_ports: Vec<String> = ports
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|seg| seg.replace('-', ":"))
+                        .collect();
+                    if !sb_ports.is_empty() {
+                        obj["server_ports"] = json!(sb_ports);
+                        let interval = p.hy2_hop_interval.filter(|v| *v > 0).unwrap_or(30);
+                        obj["hop_interval"] = json!(format!("{interval}s"));
+                    }
+                }
                 obj
             }
             InboundProtocol::Tuic => {
@@ -1944,14 +1999,13 @@ pub fn render_singbox_json(
             "dns".to_owned(),
             json!({
                 "servers": [
-                    { "tag": "dns-remote", "address": "https://1.1.1.1/dns-query", "detour": title },
-                    { "tag": "dns-local", "address": "223.5.5.5", "detour": "direct" }
+                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": title },
+                    { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
                 ],
                 "rules": [
                     { "rule_set": ["geosite-private", "geosite-apple-cn", "geosite-microsoft-cn", "geosite-cn"], "server": "dns-local" }
                 ],
-                "final": "dns-remote",
-                "independent_cache": true
+                "final": "dns-remote"
             }),
         );
     }
@@ -2461,16 +2515,33 @@ pub fn render_wireguard_conf(
         out.push_str(&format!("Address = {ip}\n"));
         out.push_str("DNS = 1.1.1.1, 8.8.8.8\n");
         out.push_str(&format!("MTU = {}\n", p.wg_mtu.unwrap_or(1420)));
-        if let Some(awg) = p.wg_amnezia {
+        if let Some(awg) = &p.wg_amnezia {
             out.push_str(&format!("Jc = {}\n", awg.jc));
             out.push_str(&format!("Jmin = {}\n", awg.jmin));
             out.push_str(&format!("Jmax = {}\n", awg.jmax));
             out.push_str(&format!("S1 = {}\n", awg.s1));
             out.push_str(&format!("S2 = {}\n", awg.s2));
-            out.push_str(&format!("H1 = {}\n", awg.h1));
-            out.push_str(&format!("H2 = {}\n", awg.h2));
-            out.push_str(&format!("H3 = {}\n", awg.h3));
-            out.push_str(&format!("H4 = {}\n", awg.h4));
+            if awg.s3 > 0 {
+                out.push_str(&format!("S3 = {}\n", awg.s3));
+            }
+            if awg.s4 > 0 {
+                out.push_str(&format!("S4 = {}\n", awg.s4));
+            }
+            out.push_str(&format!("H1 = {}\n", awg.h1.as_conf_value()));
+            out.push_str(&format!("H2 = {}\n", awg.h2.as_conf_value()));
+            out.push_str(&format!("H3 = {}\n", awg.h3.as_conf_value()));
+            out.push_str(&format!("H4 = {}\n", awg.h4.as_conf_value()));
+            for (k, v) in [
+                ("I1", &awg.i1),
+                ("I2", &awg.i2),
+                ("I3", &awg.i3),
+                ("I4", &awg.i4),
+                ("I5", &awg.i5),
+            ] {
+                if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    out.push_str(&format!("{k} = {s}\n"));
+                }
+            }
         }
         out.push('\n');
         out.push_str("[Peer]\n");
@@ -3138,7 +3209,26 @@ mod tests {
                 public_port: None,
                 enabled: true,
                 params: InboundParams {
-                    wg_amnezia: Some(awg),
+                    wg_amnezia: Some(awg.clone()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-hop".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "::".into(),
+                listen_port: 8445,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/certs/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/certs/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    hy2_ports: Some("20000-25000".into()),
+                    hy2_hop_interval: Some(30),
                     ..Default::default()
                 },
             })
@@ -3165,13 +3255,35 @@ mod tests {
             comp_inb[0]["security"]["ech"]["previous_keys"][0]["config"],
             old_cfg
         );
-        assert_eq!(comp_inb[1]["amnezia"]["h1"], awg.h1);
+        assert_eq!(comp_inb[1]["amnezia"]["h1"], awg.h1.as_conf_value());
         assert_eq!(comp_inb[1]["amnezia"]["s1"], awg.s1);
+        assert_eq!(comp_inb[1]["amnezia"]["s3"], awg.s3);
+        assert_eq!(comp_inb[1]["amnezia"]["s4"], awg.s4);
 
         let preview = build_user_preview(&AppSettings::default(), &user, &nodes, &inbounds, &users);
         assert!(preview.clash_yaml.contains("amnezia-wg-option:"));
-        assert!(preview.clash_yaml.contains(&format!("h1: {}", awg.h1)));
-        assert!(preview.wg_conf.contains(&format!("H1 = {}", awg.h1)));
-        assert!(preview.wg_conf.contains(&format!("Jc = {}", awg.jc)));
+        assert!(preview.clash_yaml.contains("version: 2"));
+        assert!(preview.clash_yaml.contains(&awg.h1.as_conf_value()));
+        assert!(preview.clash_yaml.contains("ports: \"20000-25000\""));
+        assert!(preview.clash_yaml.contains("hop-interval: 30"));
+        assert!(
+            preview
+                .wg_conf
+                .contains(&format!("H1 = {}", awg.h1.as_conf_value()))
+        );
+        assert!(preview.wg_conf.contains(&format!("S4 = {}", awg.s4)));
+        assert!(preview.uris.iter().any(|u| u.contains("mport=20000")));
+
+        // sing-box 1.14+ typed DNS servers & Hy2 server_ports
+        let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
+        assert_eq!(sb["dns"]["servers"][0]["type"], "https");
+        assert_eq!(sb["dns"]["servers"][1]["type"], "udp");
+        assert!(sb["dns"].get("independent_cache").is_none());
+        let obs = sb["outbounds"].as_array().unwrap();
+        assert!(obs.iter().any(|o| {
+            o["type"] == "hysteria2"
+                && o["server_ports"] == json!(["20000:25000"])
+                && o["hop_interval"] == "30s"
+        }));
     }
 }

@@ -448,8 +448,8 @@ fn compile_inbound(
                 "peers": peers,
                 "mtu": p.wg_mtu.unwrap_or(1420)
             });
-            if let Some(awg) = p.wg_amnezia {
-                out["amnezia"] = json!({
+            if let Some(awg) = &p.wg_amnezia {
+                let mut obj = json!({
                     "jc": awg.jc,
                     "jmin": awg.jmin,
                     "jmax": awg.jmax,
@@ -460,6 +460,24 @@ fn compile_inbound(
                     "h3": awg.h3,
                     "h4": awg.h4
                 });
+                if awg.s3 > 0 {
+                    obj["s3"] = json!(awg.s3);
+                }
+                if awg.s4 > 0 {
+                    obj["s4"] = json!(awg.s4);
+                }
+                for (k, v) in [
+                    ("i1", &awg.i1),
+                    ("i2", &awg.i2),
+                    ("i3", &awg.i3),
+                    ("i4", &awg.i4),
+                    ("i5", &awg.i5),
+                ] {
+                    if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        obj[k] = json!(s);
+                    }
+                }
+                out["amnezia"] = obj;
             }
             out
         }

@@ -348,8 +348,29 @@ impl InboundProtocol {
     }
 }
 
-/// AmneziaWG (AWG v1.0) 线格式混淆参数（与 Dubhe `amnezia` 及 Mihomo `amnezia-wg-option` 字段一致）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// AmneziaWG 报文魔数：兼容 v1.0 单值整数（`u32`）与 v2.0 区间字符串（`"min-max"`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AmneziaHeaderSpec {
+    Single(u32),
+    Range(String),
+}
+
+impl AmneziaHeaderSpec {
+    pub fn as_conf_value(&self) -> String {
+        match self {
+            Self::Single(v) => v.to_string(),
+            Self::Range(s) => s.trim().to_owned(),
+        }
+    }
+
+    pub fn is_range(&self) -> bool {
+        matches!(self, Self::Range(s) if s.contains('-'))
+    }
+}
+
+/// AmneziaWG (AWG v1.0 / v1.5 / v2.0) 线格式混淆参数（与 Dubhe `amnezia` 及 Mihomo `amnezia-wg-option` 字段一致）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmneziaWgParams {
     #[serde(default)]
     pub jc: u16,
@@ -361,10 +382,35 @@ pub struct AmneziaWgParams {
     pub s1: u16,
     #[serde(default)]
     pub s2: u16,
-    pub h1: u32,
-    pub h2: u32,
-    pub h3: u32,
-    pub h4: u32,
+    #[serde(default)]
+    pub s3: u16,
+    #[serde(default)]
+    pub s4: u16,
+    pub h1: AmneziaHeaderSpec,
+    pub h2: AmneziaHeaderSpec,
+    pub h3: AmneziaHeaderSpec,
+    pub h4: AmneziaHeaderSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i5: Option<String>,
+}
+
+impl AmneziaWgParams {
+    pub fn is_v2(&self) -> bool {
+        self.s3 > 0
+            || self.s4 > 0
+            || self.h1.is_range()
+            || self.h2.is_range()
+            || self.h3.is_range()
+            || self.h4.is_range()
+    }
 }
 
 /// 各协议的可扩展参数（存入 SQLite JSON 列，完整覆盖 Dubhe v2 的正交传输、安全层与协议扩展）。
@@ -530,6 +576,12 @@ pub struct InboundParams {
     pub disable_loss_compensation: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub masquerade: Option<Value>,
+    /// Hysteria2 客户端端口跳跃范围（如 `"20000-25000"`，配合服务端 nftables DNAT 映射至监听端口）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hy2_ports: Option<String>,
+    /// Hysteria2 端口跳跃间隔（秒，默认 30）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hy2_hop_interval: Option<u32>,
     /// TUIC 0-RTT 握手开关与自定义 ALPN。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_rtt_handshake: Option<bool>,

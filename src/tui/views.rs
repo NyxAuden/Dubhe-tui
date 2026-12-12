@@ -722,6 +722,13 @@ fn draw_inbounds(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespons
             if i.params.masquerade.is_some() || !i.params.fallbacks.is_empty() {
                 badges.push("masq".to_owned());
             }
+            if i.params
+                .hy2_ports
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                badges.push("hop".to_owned());
+            }
             if i.params.wg_amnezia.is_some() {
                 badges.push("AWG".to_owned());
             }

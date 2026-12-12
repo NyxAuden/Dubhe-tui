@@ -63,6 +63,10 @@ impl SubRateLimiter {
         if map.len() > 4096 {
             map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
         }
+        // 防止分布式肉鸡伪造海量 IP 撑爆内存：满载时直接按新桶限流（fail-closed）。
+        if map.len() >= 8192 && !map.contains_key(ip) {
+            return false;
+        }
         let entry = map.entry(ip.to_owned()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 1);
@@ -74,6 +78,20 @@ impl SubRateLimiter {
         entry.1 += 1;
         true
     }
+
+    /// 检查某 IP 是否已超过失败上限（不递增计数，用于管理 API 鉴权前置拦截）。
+    pub fn is_blocked(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(ip).is_some_and(|(start, count)| {
+            now.duration_since(*start) < self.window && *count >= self.max_per_window
+        })
+    }
+
+    /// 记录一次鉴权失败（超过窗口阈值后触发临时封禁）。
+    pub fn record_failure(&self, ip: &str) {
+        let _ = self.allow(ip);
+    }
 }
 
 #[derive(Clone)]
@@ -82,6 +100,7 @@ pub struct ControlState {
     pub sync: SyncEngine,
     pub admin_token: Arc<String>,
     pub sub_limiter: SubRateLimiter,
+    pub admin_auth_limiter: SubRateLimiter,
 }
 
 impl ControlState {
@@ -91,6 +110,7 @@ impl ControlState {
             sync,
             admin_token: Arc::new(admin_token),
             sub_limiter: SubRateLimiter::new(60, Duration::from_secs(60)),
+            admin_auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
         }
     }
 
@@ -102,6 +122,35 @@ impl ControlState {
 
 struct ClientIp(String);
 
+fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
+    // 仅当连接来自本机回环反代（Nginx/Caddy）时才信任 X-Forwarded-For / X-Real-IP，
+    // 防止公网直连攻击者伪造请求头绕过限流与污染审计日志。
+    let trust_forwarded = peer.is_some_and(|addr| addr.ip().to_canonical().is_loopback());
+    if trust_forwarded {
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xff.to_owned();
+        }
+        if let Some(xri) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return xri.to_owned();
+        }
+    }
+    if let Some(addr) = peer {
+        return addr.ip().to_canonical().to_string();
+    }
+    "unknown".to_owned()
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     type Rejection = Infallible;
 
@@ -109,29 +158,11 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
         parts: &mut Parts,
         _state: &S,
     ) -> std::result::Result<Self, Self::Rejection> {
-        if let Some(xff) = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Self(xff.to_owned()));
-        }
-        if let Some(xri) = parts
-            .headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Ok(Self(xri.to_owned()));
-        }
-        if let Some(ci) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            return Ok(Self(ci.0.ip().to_string()));
-        }
-        Ok(Self("unknown".to_owned()))
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0);
+        Ok(Self(extract_client_ip(&parts.headers, peer)))
     }
 }
 
@@ -208,7 +239,38 @@ pub fn build_admin_router(state: ControlState) -> Router {
         .route("/api/v1/events", get(api_list_events))
         .route("/api/v1/certs/self-signed", post(api_cert_self_signed))
         .route("/api/v1/certs/status", get(api_cert_status))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            admin_auth_rate_limit,
+        ))
         .with_state(state)
+}
+
+async fn admin_auth_rate_limit(
+    State(state): State<ControlState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0);
+    let ip = extract_client_ip(req.headers(), peer);
+    if state.admin_auth_limiter.is_blocked(&ip) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed auth attempts" })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return resp;
+    }
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        state.admin_auth_limiter.record_failure(&ip);
+    }
+    resp
 }
 
 /// 构造对外 HTTP 订阅路由（独立监听端口，仅暴露 `/sub/{token}`，其他路径与无效令牌统一返回中性 404，防主动探测识别）。
@@ -881,13 +943,19 @@ async fn api_keygen(
     auth(&headers, &state)?;
     let (r_priv, r_pub) = generate_reality_keypair();
     let (w_priv, w_pub) = generate_wireguard_keypair();
+    let (vless_dec, vless_enc) = crate::crypto::generate_vless_encryption_pair();
+    let awg = crate::crypto::generate_amnezia_wg_params();
     let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").map_err(internal_err)?;
+    let ech_https_rr = crate::crypto::format_ech_https_rr("example.com", &ech.config_base64);
     Ok(Json(json!({
         "reality_private_key": r_priv,
         "reality_public_key": r_pub,
         "reality_short_id": generate_short_id(8),
+        "vless_decryption": vless_dec,
+        "vless_encryption": vless_enc,
         "wg_private_key": w_priv,
         "wg_public_key": w_pub,
+        "amnezia_wg": awg,
         "ss2022_psk_16": generate_ss2022_psk(16),
         "ss2022_psk_32": generate_ss2022_psk(32),
         "nw3_key": generate_nw3_key(),
@@ -896,6 +964,7 @@ async fn api_keygen(
         "ech_config_pem": ech.config_pem,
         "ech_private_key": ech.private_key_base64,
         "ech_public_name": ech.public_name,
+        "ech_https_rr": ech_https_rr,
         "uuid": generate_uuid(),
         "password": generate_secret_token(18),
     })))
@@ -1350,4 +1419,45 @@ async fn api_backup(
         &format!("SQLite 在线备份完成: {}", req.dest.display()),
     );
     Ok(Json(json!({ "saved": req.dest.display().to_string() })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_ip_ignores_spoofed_forwarded_headers_from_public_peers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        headers.insert("x-real-ip", HeaderValue::from_static("5.6.7.8"));
+
+        let public_peer: SocketAddr = "203.0.113.9:54321".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, Some(public_peer)),
+            "203.0.113.9"
+        );
+
+        let v4_mapped_public: SocketAddr = "[::ffff:203.0.113.9]:54321".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, Some(v4_mapped_public)),
+            "203.0.113.9"
+        );
+
+        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, Some(loopback_peer)), "1.2.3.4");
+
+        let loopback_v6: SocketAddr = "[::1]:54321".parse().unwrap();
+        assert_eq!(extract_client_ip(&headers, Some(loopback_v6)), "1.2.3.4");
+    }
+
+    #[test]
+    fn admin_auth_limiter_blocks_after_threshold() {
+        let limiter = SubRateLimiter::new(3, Duration::from_secs(60));
+        assert!(!limiter.is_blocked("198.51.100.2"));
+        limiter.record_failure("198.51.100.2");
+        limiter.record_failure("198.51.100.2");
+        assert!(!limiter.is_blocked("198.51.100.2"));
+        limiter.record_failure("198.51.100.2");
+        assert!(limiter.is_blocked("198.51.100.2"));
+    }
 }
