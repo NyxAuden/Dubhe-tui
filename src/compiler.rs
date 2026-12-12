@@ -439,7 +439,7 @@ fn compile_inbound(
                 }
                 list
             };
-            json!({
+            let mut out = json!({
                 "type": "wireguard",
                 "tag": inbound.tag,
                 "listen": listen,
@@ -447,7 +447,21 @@ fn compile_inbound(
                 "address": [subnet],
                 "peers": peers,
                 "mtu": p.wg_mtu.unwrap_or(1420)
-            })
+            });
+            if let Some(awg) = p.wg_amnezia {
+                out["amnezia"] = json!({
+                    "jc": awg.jc,
+                    "jmin": awg.jmin,
+                    "jmax": awg.jmax,
+                    "s1": awg.s1,
+                    "s2": awg.s2,
+                    "h1": awg.h1,
+                    "h2": awg.h2,
+                    "h3": awg.h3,
+                    "h4": awg.h4
+                });
+            }
+            out
         }
         InboundProtocol::AnyTls => {
             let users = password_users(node, inbound, active_users);
@@ -939,10 +953,29 @@ fn tls_security(inbound: &Inbound) -> Result<Value> {
                 .filter(|s| !s.is_empty()),
         )
     {
-        obj["ech"] = json!({
+        let mut ech_obj = json!({
             "config": ech_cfg,
             "private_key": ech_priv
         });
+        if let (Some(prev_cfg), Some(prev_priv)) = (
+            inbound
+                .params
+                .ech_previous_config
+                .as_deref()
+                .and_then(crate::crypto::normalize_ech_config_base64),
+            inbound
+                .params
+                .ech_previous_private_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            ech_obj["previous_keys"] = json!([{
+                "config": prev_cfg,
+                "private_key": prev_priv
+            }]);
+        }
+        obj["ech"] = ech_obj;
     }
     Ok(obj)
 }

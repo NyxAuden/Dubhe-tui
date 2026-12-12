@@ -907,6 +907,46 @@ fn handle_tab_action(disp: &Dispatcher, app: &mut AppState, code: KeyCode) {
                     disp.send(app, WorkerCmd::ToggleInbound(inb.id), true);
                 }
             }
+            KeyCode::Char('E') => {
+                if let Some(inb) = app.current_inbound() {
+                    if inb.protocol.supports_ech() {
+                        disp.send(app, WorkerCmd::RotateInboundEch(inb.id), true);
+                    } else {
+                        app.set_toast(
+                            true,
+                            format!("入站 {} ({}) 不支持 TLS ECH", inb.tag, inb.protocol.label()),
+                        );
+                    }
+                }
+            }
+            KeyCode::Char('K') => {
+                if let Some(inb) = app.current_inbound() {
+                    if inb.protocol.supports_ktls() {
+                        disp.send(app, WorkerCmd::ToggleInboundKtls(Box::new(inb)), true);
+                    } else {
+                        app.set_toast(
+                            true,
+                            format!(
+                                "入站 {} ({}) 不支持 TCP kTLS 卸载",
+                                inb.tag,
+                                inb.protocol.label()
+                            ),
+                        );
+                    }
+                }
+            }
+            KeyCode::Char('A') => {
+                if let Some(inb) = app.current_inbound() {
+                    if inb.protocol == crate::models::InboundProtocol::Wireguard {
+                        disp.send(app, WorkerCmd::ToggleInboundAwg(Box::new(inb)), true);
+                    } else {
+                        app.set_toast(
+                            true,
+                            format!("入站 {} 不是 WireGuard，无法切换 AmneziaWG", inb.tag),
+                        );
+                    }
+                }
+            }
             KeyCode::Char('d') => {
                 if let Some(inb) = app.current_inbound() {
                     app.modal = Some(Modal::Confirm(ConfirmModal {

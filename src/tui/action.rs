@@ -62,6 +62,9 @@ pub enum WorkerCmd {
     },
     DeleteNode(i64),
     ToggleInbound(i64),
+    RotateInboundEch(i64),
+    ToggleInboundKtls(Box<Inbound>),
+    ToggleInboundAwg(Box<Inbound>),
     DeleteInbound(i64),
     ProbeReality {
         node_id: i64,
@@ -356,6 +359,99 @@ pub fn spawn_cmd(
                     reopen_form: None,
                 },
             },
+            WorkerCmd::RotateInboundEch(id) => match client.rotate_inbound_ech(id, None).await {
+                Ok(updated) => UiMsg::MutationDone {
+                    ok: true,
+                    msg: format!(
+                        "入站 {} ECH 密钥已平滑轮换{}",
+                        updated.tag,
+                        if updated.params.ech_previous_config.is_some() {
+                            "（旧密钥保留兼容窗口）"
+                        } else {
+                            "（已启用 ECH）"
+                        }
+                    ),
+                    need_refresh: true,
+                    reopen_form: None,
+                },
+                Err(err) => UiMsg::MutationDone {
+                    ok: false,
+                    msg: format!("轮换 ECH 失败: {err}"),
+                    need_refresh: false,
+                    reopen_form: None,
+                },
+            },
+            WorkerCmd::ToggleInboundKtls(inb) => {
+                let next = !(inb.params.tls_kernel_tx && inb.params.tls_kernel_rx);
+                let mut params = inb.params.clone();
+                params.tls_kernel_tx = next;
+                params.tls_kernel_rx = next;
+                let req = CreateInboundRequest {
+                    node_id: inb.node_id,
+                    tag: inb.tag.clone(),
+                    protocol: inb.protocol,
+                    listen_ip: inb.listen_ip.clone(),
+                    listen_port: inb.listen_port,
+                    public_port: inb.public_port,
+                    enabled: inb.enabled,
+                    params,
+                };
+                match client.update_inbound(inb.id, &req).await {
+                    Ok(updated) => UiMsg::MutationDone {
+                        ok: true,
+                        msg: format!(
+                            "入站 {} kTLS 卸载已{}",
+                            updated.tag,
+                            if next { "启用" } else { "关闭" }
+                        ),
+                        need_refresh: true,
+                        reopen_form: None,
+                    },
+                    Err(err) => UiMsg::MutationDone {
+                        ok: false,
+                        msg: format!("切换 kTLS 失败: {err}"),
+                        need_refresh: false,
+                        reopen_form: None,
+                    },
+                }
+            }
+            WorkerCmd::ToggleInboundAwg(inb) => {
+                let enable = inb.params.wg_amnezia.is_none();
+                let mut params = inb.params.clone();
+                params.wg_amnezia = if enable {
+                    Some(crate::crypto::generate_amnezia_wg_params())
+                } else {
+                    None
+                };
+                let req = CreateInboundRequest {
+                    node_id: inb.node_id,
+                    tag: inb.tag.clone(),
+                    protocol: inb.protocol,
+                    listen_ip: inb.listen_ip.clone(),
+                    listen_port: inb.listen_port,
+                    public_port: inb.public_port,
+                    enabled: inb.enabled,
+                    params,
+                };
+                match client.update_inbound(inb.id, &req).await {
+                    Ok(updated) => UiMsg::MutationDone {
+                        ok: true,
+                        msg: format!(
+                            "入站 {} AmneziaWG 混淆已{}",
+                            updated.tag,
+                            if enable { "启用" } else { "关闭" }
+                        ),
+                        need_refresh: true,
+                        reopen_form: None,
+                    },
+                    Err(err) => UiMsg::MutationDone {
+                        ok: false,
+                        msg: format!("切换 AmneziaWG 失败: {err}"),
+                        need_refresh: false,
+                        reopen_form: None,
+                    },
+                }
+            }
             WorkerCmd::DeleteInbound(id) => match client.delete_inbound(id).await {
                 Ok(()) => UiMsg::MutationDone {
                     ok: true,

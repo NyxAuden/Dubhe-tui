@@ -177,6 +177,10 @@ pub fn build_admin_router(state: ControlState) -> Router {
             put(api_update_inbound).delete(api_delete_inbound),
         )
         .route("/api/v1/inbounds/{id}/toggle", post(api_toggle_inbound))
+        .route(
+            "/api/v1/inbounds/{id}/rotate-ech",
+            post(api_rotate_inbound_ech),
+        )
         .route("/api/v1/inbounds/keygen", post(api_keygen))
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
         .route("/api/v1/users/batch", post(api_batch_users))
@@ -207,15 +211,21 @@ pub fn build_admin_router(state: ControlState) -> Router {
         .with_state(state)
 }
 
-/// 构造对外 HTTP 订阅路由（独立监听端口，仅暴露 `/sub/{token}` 与 `/healthz`，绝不暴露管理 API）。
+/// 构造对外 HTTP 订阅路由（独立监听端口，仅暴露 `/sub/{token}`，其他路径与无效令牌统一返回中性 404，防主动探测识别）。
 pub fn build_subscription_router(state: ControlState) -> Router {
     Router::new()
-        .route(
-            "/healthz",
-            get(|| async { Json(json!({ "status": "ok" })) }),
-        )
         .route("/sub/{token}", get(handle_subscription))
+        .fallback(handle_sub_not_found)
         .with_state(state)
+}
+
+async fn handle_sub_not_found() -> Response {
+    let mut resp = (StatusCode::NOT_FOUND, "404 page not found\n").into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    resp
 }
 
 /// 同时启动控制平面 API、订阅 HTTP/HTTPS 服务与后台同步引擎，支持 SIGTERM/SIGINT 优雅停机与 SQLite WAL checkpoint。
@@ -349,7 +359,7 @@ async fn handle_subscription(
                 fmt.as_str(),
                 StatusCode::NOT_FOUND.as_u16(),
             );
-            return (StatusCode::NOT_FOUND, "subscription not found").into_response();
+            return handle_sub_not_found().await;
         }
     };
 
@@ -820,6 +830,29 @@ async fn api_toggle_inbound(
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
     let item = state.store.toggle_inbound(id).map_err(bad_req)?;
+    state.sync.trigger_sync();
+    Ok(Json(json!(item)))
+}
+
+#[derive(Default, Deserialize)]
+struct RotateEchRequest {
+    #[serde(default)]
+    public_name: Option<String>,
+}
+
+async fn api_rotate_inbound_ech(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+    body: Option<Json<RotateEchRequest>>,
+) -> Result<Json<Value>, ApiErr> {
+    auth(&headers, &state)?;
+    let pub_name = body.and_then(|Json(b)| b.public_name);
+    let now_ms = Utc::now().timestamp_millis();
+    let item = state
+        .store
+        .rotate_inbound_ech(id, pub_name.as_deref(), now_ms)
+        .map_err(bad_req)?;
     state.sync.trigger_sync();
     Ok(Json(json!(item)))
 }

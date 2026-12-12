@@ -211,6 +211,46 @@ pub fn normalize_ech_config_base64(raw: &str) -> Option<String> {
     Some(STANDARD.encode(bytes))
 }
 
+/// 从标准 Base64 / PEM 的 `ECHConfigList` 提取首个 `ECHConfig.config_id`（用于轮换时避免 ID 冲突）。
+pub fn ech_config_id_byte(raw: &str) -> Option<u8> {
+    let b64 = normalize_ech_config_base64(raw)?;
+    let bytes = STANDARD.decode(b64).ok()?;
+    // ECHConfigList: 2B list_len + 2B version(0xfe0d) + 2B contents_len + 1B config_id
+    bytes.get(6).copied()
+}
+
+/// 生成一组符合校验约束的 AmneziaWG (AWG v1.0) 随机混淆参数。
+pub fn generate_amnezia_wg_params() -> crate::models::AmneziaWgParams {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let s1 = rng.gen_range(15u16..=80);
+    let mut s2 = rng.gen_range(15u16..=80);
+    while 148usize + usize::from(s1) == 92usize + usize::from(s2) {
+        s2 = rng.gen_range(15u16..=80);
+    }
+    let mut hs = [0u32; 4];
+    for i in 0..4 {
+        loop {
+            let candidate = rng.gen_range(100_000u32..=2_000_000_000);
+            if !hs[..i].contains(&candidate) {
+                hs[i] = candidate;
+                break;
+            }
+        }
+    }
+    crate::models::AmneziaWgParams {
+        jc: 4,
+        jmin: 40,
+        jmax: 70,
+        s1,
+        s2,
+        h1: hs[0],
+        h2: hs[1],
+        h3: hs[2],
+        h4: hs[3],
+    }
+}
+
 /// 计算 SHA-256 十六进制摘要（用于比较配置业务内容是否发生变化）。
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))

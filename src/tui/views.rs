@@ -641,7 +641,7 @@ fn draw_inbounds(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespons
                 .filter(|s| !s.is_empty())
                 .map(|t| format!(" [{t}]"))
                 .unwrap_or_default();
-            let summary = match i.protocol {
+            let mut summary = match i.protocol {
                 crate::models::InboundProtocol::VlessReality => format!(
                     "SNI={} sid={}{tr_badge}",
                     i.params.reality_server_name.as_deref().unwrap_or("-"),
@@ -700,6 +700,41 @@ fn draw_inbounds(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespons
                 ),
                 _ => format!("{}{tr_badge}", i.params.sni.as_deref().unwrap_or("-")),
             };
+            let mut badges = Vec::new();
+            if i.params
+                .ech_config
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && i.params
+                    .ech_private_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                if let Some(days) = i.params.ech_rotate_days.filter(|d| *d > 0) {
+                    badges.push(format!("ECH/{days}d"));
+                } else {
+                    badges.push("ECH".to_owned());
+                }
+            }
+            if i.params.tls_kernel_tx || i.params.tls_kernel_rx {
+                badges.push("kTLS".to_owned());
+            }
+            if i.params.masquerade.is_some() || !i.params.fallbacks.is_empty() {
+                badges.push("masq".to_owned());
+            }
+            if i.params.wg_amnezia.is_some() {
+                badges.push("AWG".to_owned());
+            }
+            if i.params
+                .vless_decryption
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
+            {
+                badges.push("PQ".to_owned());
+            }
+            if !badges.is_empty() {
+                summary.push_str(&format!(" [{}]", badges.join("+")));
+            }
             Row::new(vec![
                 Cell::from(format!("#{}", i.id)).style(Style::default().fg(theme.muted)),
                 Cell::from(node_name.to_owned()).style(Style::default().fg(theme.subtext)),
@@ -714,7 +749,7 @@ fn draw_inbounds(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespons
         .collect();
 
     let title = format!(
-        " 入站 ({}/{}) | a新增 e编辑 t启停 p探测伪装 P一键优选 g生成TLS证书 d删除 /搜索 ",
+        " 入站 ({}/{}) | a新增 e编辑 t启停 E轮换ECH K切kTLS A切AWG p探测伪装 g证书 d删除 /搜索 ",
         filtered.len(),
         ov.inbounds.len()
     );

@@ -78,6 +78,7 @@ impl SyncEngine {
     pub async fn sync_all_nodes(&self, force_apply: bool) -> Result<()> {
         let now = Utc::now();
         let _ = self.store.run_billing_resets(now)?;
+        let _ = self.store.run_ech_auto_rotations(now.timestamp_millis())?;
 
         let nodes = self.store.list_nodes()?;
         let mut handles = Vec::new();

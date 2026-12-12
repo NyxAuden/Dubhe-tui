@@ -1019,6 +1019,18 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    mtu: {}\n", p.wg_mtu.unwrap_or(1420)));
                 block.push_str("    allowed-ips: ['0.0.0.0/0']\n");
                 block.push_str("    remote-dns-resolve: true\n");
+                if let Some(awg) = p.wg_amnezia {
+                    block.push_str("    amnezia-wg-option:\n");
+                    block.push_str(&format!("      jc: {}\n", awg.jc));
+                    block.push_str(&format!("      jmin: {}\n", awg.jmin));
+                    block.push_str(&format!("      jmax: {}\n", awg.jmax));
+                    block.push_str(&format!("      s1: {}\n", awg.s1));
+                    block.push_str(&format!("      s2: {}\n", awg.s2));
+                    block.push_str(&format!("      h1: {}\n", awg.h1));
+                    block.push_str(&format!("      h2: {}\n", awg.h2));
+                    block.push_str(&format!("      h3: {}\n", awg.h3));
+                    block.push_str(&format!("      h4: {}\n", awg.h4));
+                }
                 block.push_str("    udp: true\n");
                 true
             }
@@ -2448,7 +2460,19 @@ pub fn render_wireguard_conf(
         out.push_str(&format!("PrivateKey = {}\n", user.wg_private_key));
         out.push_str(&format!("Address = {ip}\n"));
         out.push_str("DNS = 1.1.1.1, 8.8.8.8\n");
-        out.push_str(&format!("MTU = {}\n\n", p.wg_mtu.unwrap_or(1420)));
+        out.push_str(&format!("MTU = {}\n", p.wg_mtu.unwrap_or(1420)));
+        if let Some(awg) = p.wg_amnezia {
+            out.push_str(&format!("Jc = {}\n", awg.jc));
+            out.push_str(&format!("Jmin = {}\n", awg.jmin));
+            out.push_str(&format!("Jmax = {}\n", awg.jmax));
+            out.push_str(&format!("S1 = {}\n", awg.s1));
+            out.push_str(&format!("S2 = {}\n", awg.s2));
+            out.push_str(&format!("H1 = {}\n", awg.h1));
+            out.push_str(&format!("H2 = {}\n", awg.h2));
+            out.push_str(&format!("H3 = {}\n", awg.h3));
+            out.push_str(&format!("H4 = {}\n", awg.h4));
+        }
+        out.push('\n');
         out.push_str("[Peer]\n");
         out.push_str(&format!(
             "PublicKey = {}\n",
@@ -3031,5 +3055,123 @@ mod tests {
                 .iter()
                 .any(|p| { p["protocol"] == "anytls" && p["security"]["ech"] == ech_cfg })
         );
+    }
+
+    #[test]
+    fn ech_smooth_rotation_and_amnezia_wg_compile_and_export() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "us-1".into(),
+                public_host: "us.example.com".into(),
+                group_name: "US".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/etc/dubhe/config.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "test_admin_token_123456".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let anytls = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "anytls-rot".into(),
+                protocol: InboundProtocol::AnyTls,
+                listen_ip: "::".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/certs/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/certs/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    ech_public_name: Some("cloudflare-ech.com".into()),
+                    ech_rotate_days: Some(7),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let old_cfg = anytls.params.ech_config.clone().unwrap();
+        let old_priv = anytls.params.ech_private_key.clone().unwrap();
+        let base_ts = anytls.params.ech_rotated_at_ms.unwrap();
+
+        // Not due yet
+        assert_eq!(
+            store
+                .run_ech_auto_rotations(base_ts + 3 * 86_400_000)
+                .unwrap(),
+            0
+        );
+        // Due after 7 days -> smooth rotation preserves old key in previous_keys
+        assert_eq!(
+            store
+                .run_ech_auto_rotations(base_ts + 7 * 86_400_000)
+                .unwrap(),
+            1
+        );
+        let rotated = store.get_inbound(anytls.id).unwrap().unwrap();
+        assert_ne!(rotated.params.ech_config.as_deref(), Some(old_cfg.as_str()));
+        assert_eq!(
+            rotated.params.ech_previous_config.as_deref(),
+            Some(old_cfg.as_str())
+        );
+        assert_eq!(
+            rotated.params.ech_previous_private_key.as_deref(),
+            Some(old_priv.as_str())
+        );
+
+        let awg = crate::crypto::generate_amnezia_wg_params();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "awg-in".into(),
+                protocol: InboundProtocol::Wireguard,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 51820,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    wg_amnezia: Some(awg),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["US".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+
+        let compiled = crate::compiler::compile_node_config(&node, &inbounds, &users, 0).unwrap();
+        let comp_inb = compiled.config["inbounds"].as_array().unwrap();
+        assert_eq!(
+            comp_inb[0]["security"]["ech"]["previous_keys"][0]["config"],
+            old_cfg
+        );
+        assert_eq!(comp_inb[1]["amnezia"]["h1"], awg.h1);
+        assert_eq!(comp_inb[1]["amnezia"]["s1"], awg.s1);
+
+        let preview = build_user_preview(&AppSettings::default(), &user, &nodes, &inbounds, &users);
+        assert!(preview.clash_yaml.contains("amnezia-wg-option:"));
+        assert!(preview.clash_yaml.contains(&format!("h1: {}", awg.h1)));
+        assert!(preview.wg_conf.contains(&format!("H1 = {}", awg.h1)));
+        assert!(preview.wg_conf.contains(&format!("Jc = {}", awg.jc)));
     }
 }

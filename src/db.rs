@@ -907,6 +907,140 @@ impl Store {
         Ok(inbound)
     }
 
+    /// 对支持 ECH 的入站执行平滑密钥轮换：当前活跃密钥移入 `previous_keys`，生成新活跃密钥。
+    pub fn rotate_inbound_ech(
+        &self,
+        id: i64,
+        public_name_override: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Inbound> {
+        let mut inbound = self
+            .get_inbound(id)?
+            .ok_or_else(|| anyhow::anyhow!("入站不存在: {id}"))?;
+        if !inbound.protocol.supports_ech() {
+            anyhow::bail!(
+                "入站 {} ({}) 不支持 TLS ECH",
+                inbound.tag,
+                inbound.protocol.label()
+            );
+        }
+        let pub_name = public_name_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                inbound
+                    .params
+                    .ech_public_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("cloudflare-ech.com")
+            .to_owned();
+
+        let prev_id = inbound
+            .params
+            .ech_config
+            .as_deref()
+            .and_then(crate::crypto::ech_config_id_byte);
+
+        // 若已有活跃 ECH 密钥对，将其保留为上一代平滑解密密钥。
+        if let (Some(cur_cfg), Some(cur_priv)) = (
+            inbound
+                .params
+                .ech_config
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            inbound
+                .params
+                .ech_private_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            inbound.params.ech_previous_config = Some(cur_cfg.to_owned());
+            inbound.params.ech_previous_private_key = Some(cur_priv.to_owned());
+        }
+
+        // 尽量避免与上一代密钥 config_id 相同，确保客户端快速命中对应解密器。
+        let mut kp = crate::crypto::generate_ech_keypair(&pub_name)?;
+        if let Some(old_id) = prev_id {
+            for _ in 0..8 {
+                if kp.config_id != old_id {
+                    break;
+                }
+                kp = crate::crypto::generate_ech_keypair(&pub_name)?;
+            }
+        }
+        inbound.params.ech_public_name = Some(pub_name.clone());
+        inbound.params.ech_config = Some(kp.config_base64);
+        inbound.params.ech_private_key = Some(kp.private_key_base64);
+        inbound.params.ech_rotated_at_ms = Some(now_ms);
+
+        let params_json = serde_json::to_string(&inbound.params)?;
+        self.lock().execute(
+            "UPDATE inbounds SET params_json = ?1 WHERE id = ?2",
+            params![params_json, id],
+        )?;
+        let _ = self.record_event(
+            "info",
+            "ech",
+            &format!(
+                "入站 {} 已平滑轮换 ECH 密钥 (public_name={}, config_id={}, previous={})",
+                inbound.tag,
+                pub_name,
+                kp.config_id,
+                inbound.params.ech_previous_config.is_some()
+            ),
+        );
+        Ok(inbound)
+    }
+
+    /// 扫描所有配置了 `ech_rotate_days > 0` 的启用入站，到期时自动执行平滑轮换。
+    pub fn run_ech_auto_rotations(&self, now_ms: i64) -> Result<usize> {
+        let inbounds = self.list_inbounds(None)?;
+        let mut rotated = 0usize;
+        for ib in inbounds {
+            if !ib.enabled || !ib.protocol.supports_ech() {
+                continue;
+            }
+            let Some(days) = ib.params.ech_rotate_days.filter(|d| *d > 0) else {
+                continue;
+            };
+            let has_active = ib
+                .params
+                .ech_config
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && ib
+                    .params
+                    .ech_private_key
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+            if !has_active {
+                continue;
+            }
+            let Some(last_rotated) = ib.params.ech_rotated_at_ms else {
+                // 首次启用自动轮换：写入基准时间戳，不立即打断当前密钥。
+                let mut params = ib.params.clone();
+                params.ech_rotated_at_ms = Some(now_ms);
+                let params_json = serde_json::to_string(&params)?;
+                let _ = self.lock().execute(
+                    "UPDATE inbounds SET params_json = ?1 WHERE id = ?2",
+                    params![params_json, ib.id],
+                );
+                continue;
+            };
+            let period_ms = i64::from(days).saturating_mul(86_400_000);
+            if now_ms.saturating_sub(last_rotated) >= period_ms {
+                self.rotate_inbound_ech(ib.id, None, now_ms)?;
+                rotated += 1;
+            }
+        }
+        Ok(rotated)
+    }
+
     pub fn delete_inbound(&self, id: i64) -> Result<bool> {
         let tag = self.get_inbound(id)?.map(|i| i.tag);
         let changed = self
@@ -1520,6 +1654,9 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
         let kp = crate::crypto::generate_ech_keypair(pub_name)?;
         params.ech_config = Some(kp.config_base64);
         params.ech_private_key = Some(kp.private_key_base64);
+        if params.ech_rotated_at_ms.is_none() {
+            params.ech_rotated_at_ms = Some(Utc::now().timestamp_millis());
+        }
     }
     Ok(())
 }

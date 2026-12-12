@@ -261,6 +261,19 @@ impl PanelClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn rotate_inbound_ech(&self, id: i64, public_name: Option<&str>) -> Result<Inbound> {
+        let resp = Self::check_resp(
+            self.http
+                .post(format!("{}/api/v1/inbounds/{id}/rotate-ech", self.base_url))
+                .bearer_auth(&self.token)
+                .json(&serde_json::json!({ "public_name": public_name }))
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn delete_inbound(&self, id: i64) -> Result<()> {
         Self::check_resp(
             self.http

@@ -316,6 +316,55 @@ impl InboundProtocol {
             other => anyhow::bail!("不支持的入站协议类型: {other}"),
         }
     }
+
+    /// 是否支持 RFC 9849 服务端 TLS ECH（基于 rustls TLS/QUIC 证书终止的入站）。
+    pub fn supports_ech(self) -> bool {
+        matches!(
+            self,
+            Self::VlessTls
+                | Self::TrojanTls
+                | Self::Hysteria2
+                | Self::Tuic
+                | Self::AnyTls
+                | Self::VmessWs
+                | Self::Naive
+                | Self::Http
+                | Self::Mixed
+        )
+    }
+
+    /// 是否支持 Linux TCP kTLS 内核加解密卸载（TCP+TLS 协议，不含 QUIC/UDP）。
+    pub fn supports_ktls(self) -> bool {
+        matches!(
+            self,
+            Self::VlessTls
+                | Self::TrojanTls
+                | Self::AnyTls
+                | Self::VmessWs
+                | Self::Naive
+                | Self::Http
+                | Self::Mixed
+        )
+    }
+}
+
+/// AmneziaWG (AWG v1.0) 线格式混淆参数（与 Dubhe `amnezia` 及 Mihomo `amnezia-wg-option` 字段一致）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AmneziaWgParams {
+    #[serde(default)]
+    pub jc: u16,
+    #[serde(default)]
+    pub jmin: u16,
+    #[serde(default)]
+    pub jmax: u16,
+    #[serde(default)]
+    pub s1: u16,
+    #[serde(default)]
+    pub s2: u16,
+    pub h1: u32,
+    pub h2: u32,
+    pub h3: u32,
+    pub h4: u32,
 }
 
 /// 各协议的可扩展参数（存入 SQLite JSON 列，完整覆盖 Dubhe v2 的正交传输、安全层与协议扩展）。
@@ -345,6 +394,18 @@ pub struct InboundParams {
     /// 可选 ECH 外层公开域名（创建/更新入站时若填此项且未提供密钥则自动生成 ECH 密钥对）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ech_public_name: Option<String>,
+    /// 平滑轮换上一代 ECH `ECHConfigList`（轮换窗口内继续解密旧客户端连接，但不对外公告）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_previous_config: Option<String>,
+    /// 平滑轮换上一代 ECH HPKE 私钥（标准 Base64 32 字节 X25519 私钥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_previous_private_key: Option<String>,
+    /// ECH 自动平滑轮换周期（天，0 或 None 表示仅手动轮换）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_rotate_days: Option<u32>,
+    /// 最近一次 ECH 密钥生成/轮换时间戳（毫秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_rotated_at_ms: Option<i64>,
 
     // 入站级公共扩展（PROXY protocol / fallbacks）
     /// PROXY protocol v1/v2 受信任前置代理 CIDR 列表（非空即启用）。
@@ -481,7 +542,7 @@ pub struct InboundParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anytls_idle_session_timeout_ms: Option<u64>,
 
-    // WireGuard
+    // WireGuard / AmneziaWG
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wg_private_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,6 +551,9 @@ pub struct InboundParams {
     pub wg_subnet: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wg_mtu: Option<u16>,
+    /// 可选 AmneziaWG (AWG v1.0) 线格式混淆参数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wg_amnezia: Option<AmneziaWgParams>,
 
     // NW3（Nowhere v3.6 Portal）
     /// 32 位小写十六进制共享密钥（创建时自动生成）。
