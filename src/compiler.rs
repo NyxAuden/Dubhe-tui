@@ -924,6 +924,26 @@ fn tls_security(inbound: &Inbound) -> Result<Value> {
     if inbound.params.tls_kernel_rx {
         obj["kernel_rx"] = json!(true);
     }
+    if inbound.protocol != InboundProtocol::Nw3
+        && let (Some(ech_cfg), Some(ech_priv)) = (
+            inbound
+                .params
+                .ech_config
+                .as_deref()
+                .and_then(crate::crypto::normalize_ech_config_base64),
+            inbound
+                .params
+                .ech_private_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        )
+    {
+        obj["ech"] = json!({
+            "config": ech_cfg,
+            "private_key": ech_priv
+        });
+    }
     Ok(obj)
 }
 

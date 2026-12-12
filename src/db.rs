@@ -1502,6 +1502,25 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
         }
         _ => {}
     }
+    // 若用户显式填写了 ech_public_name 且未手工提供 ECH 密钥对，自动生成标准 X25519 ECH 密钥对。
+    if protocol != InboundProtocol::Nw3
+        && let Some(pub_name) = params
+            .ech_public_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && (params.ech_config.as_deref().unwrap_or("").trim().is_empty()
+            || params
+                .ech_private_key
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty())
+    {
+        let kp = crate::crypto::generate_ech_keypair(pub_name)?;
+        params.ech_config = Some(kp.config_base64);
+        params.ech_private_key = Some(kp.private_key_base64);
+    }
     Ok(())
 }
 

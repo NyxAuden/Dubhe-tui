@@ -306,6 +306,48 @@ fn has_optional_tls(inbound: &Inbound) -> bool {
         && non_empty(inbound.params.tls_key_path.as_deref()).is_some()
 }
 
+fn inbound_ech_b64(inbound: &Inbound) -> Option<String> {
+    if matches!(
+        inbound.protocol,
+        InboundProtocol::Nw3 | InboundProtocol::VlessReality
+    ) {
+        return None;
+    }
+    non_empty(inbound.params.ech_private_key.as_deref())?;
+    inbound
+        .params
+        .ech_config
+        .as_deref()
+        .and_then(crate::crypto::normalize_ech_config_base64)
+}
+
+fn append_clash_ech(block: &mut String, inbound: &Inbound) {
+    if let Some(ech) = inbound_ech_b64(inbound) {
+        block.push_str("    ech-opts:\n");
+        block.push_str("      enable: true\n");
+        block.push_str(&format!("      config: {}\n", yaml_quote(&ech)));
+    }
+}
+
+fn apply_singbox_ech(tls: &mut Value, inbound: &Inbound) {
+    if let Some(ech) = inbound_ech_b64(inbound) {
+        tls["ech"] = json!({
+            "enabled": true,
+            "config": [
+                "-----BEGIN ECH CONFIGS-----",
+                ech,
+                "-----END ECH CONFIGS-----"
+            ]
+        });
+    }
+}
+
+fn apply_xray_ech(tls: &mut Value, inbound: &Inbound) {
+    if let Some(ech) = inbound_ech_b64(inbound) {
+        tls["echConfigList"] = json!(ech);
+    }
+}
+
 fn find_detour_inbound<'a>(
     node_id: i64,
     detour_tag: Option<&str>,
@@ -414,6 +456,9 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
                     q.push_str(&format!("&flow={}", enc(flow)));
                 }
                 q.push_str(&format!("&security=tls&sni={}", enc(sni)));
+                if let Some(ech) = inbound_ech_b64(inbound) {
+                    q.push_str(&format!("&ech={}", enc(&ech)));
+                }
                 q.push_str(&uri_transport_query(inbound, sni));
                 q.push_str(&format!("&allowInsecure={}", u8::from(p.allow_insecure)));
                 format!("vless://{}@{host}:{port}?{q}#{name}", user.uuid)
@@ -425,6 +470,9 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
                     enc(sni),
                     u8::from(p.allow_insecure)
                 );
+                if let Some(ech) = inbound_ech_b64(inbound) {
+                    q.push_str(&format!("&ech={}", enc(&ech)));
+                }
                 if transport_kind.is_some() {
                     q.push_str(&uri_transport_query(inbound, sni));
                 }
@@ -433,6 +481,9 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
             InboundProtocol::Hysteria2 => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
                 let mut q = format!("sni={}&insecure={}", enc(sni), u8::from(p.allow_insecure));
+                if let Some(ech) = inbound_ech_b64(inbound) {
+                    q.push_str(&format!("&ech={}", enc(&ech)));
+                }
                 if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
                     let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
                     q.push_str(&format!(
@@ -464,6 +515,9 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
                 if p.zero_rtt_handshake == Some(true) {
                     q.push_str("&reduce_rtt=1");
                 }
+                if let Some(ech) = inbound_ech_b64(inbound) {
+                    q.push_str(&format!("&ech={}", enc(&ech)));
+                }
                 format!(
                     "tuic://{}:{}@{host}:{port}?{q}#{name}",
                     user.uuid,
@@ -477,12 +531,11 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
             }
             InboundProtocol::AnyTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
-                format!(
-                    "anytls://{}@{host}:{port}?sni={}&insecure={}#{name}",
-                    enc(&user.password),
-                    enc(sni),
-                    u8::from(p.allow_insecure)
-                )
+                let mut q = format!("sni={}&insecure={}", enc(sni), u8::from(p.allow_insecure));
+                if let Some(ech) = inbound_ech_b64(inbound) {
+                    q.push_str(&format!("&ech={}", enc(&ech)));
+                }
+                format!("anytls://{}@{host}:{port}?{q}#{name}", enc(&user.password))
             }
             InboundProtocol::VmessWs => {
                 let kind = transport_kind.as_deref().unwrap_or("ws");
@@ -848,6 +901,7 @@ pub fn render_clash_yaml(
                 block.push_str("    tls: true\n");
                 block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                append_clash_ech(&mut block, inbound);
                 if transport_kind.is_none() {
                     block.push_str(&format!(
                         "    flow: {}\n",
@@ -870,6 +924,7 @@ pub fn render_clash_yaml(
                 block.push_str("    udp: true\n");
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                append_clash_ech(&mut block, inbound);
                 if transport_kind.is_some() {
                     append_clash_transport(&mut block, inbound, sni)
                 } else {
@@ -885,6 +940,7 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                append_clash_ech(&mut block, inbound);
                 if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
                     let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
                     block.push_str(&format!("    obfs: {}\n", yaml_quote(obfs_kind)));
@@ -928,6 +984,7 @@ pub fn render_clash_yaml(
                     block.push_str("    reduce-rtt: true\n");
                 }
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                append_clash_ech(&mut block, inbound);
                 true
             }
             InboundProtocol::Shadowsocks => {
@@ -974,6 +1031,7 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                append_clash_ech(&mut block, inbound);
                 block.push_str("    udp: true\n");
                 true
             }
@@ -998,6 +1056,7 @@ pub fn render_clash_yaml(
                         block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
                     }
                     block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                    append_clash_ech(&mut block, inbound);
                 }
                 append_clash_transport(&mut block, inbound, host)
             }
@@ -1427,13 +1486,16 @@ pub fn render_singbox_json(
                 let Ok(transport) = singbox_transport_value(inbound, sni) else {
                     continue;
                 };
+                let mut tls =
+                    json!({ "enabled": true, "server_name": sni, "insecure": p.allow_insecure });
+                apply_singbox_ech(&mut tls, inbound);
                 let mut obj = json!({
                     "type": "vless",
                     "tag": tag,
                     "server": host,
                     "server_port": port,
                     "uuid": user.uuid,
-                    "tls": { "enabled": true, "server_name": sni, "insecure": p.allow_insecure }
+                    "tls": tls
                 });
                 if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
                     .filter(|e| !e.eq_ignore_ascii_case("none"))
@@ -1453,13 +1515,16 @@ pub fn render_singbox_json(
                 let Ok(transport) = singbox_transport_value(inbound, sni) else {
                     continue;
                 };
+                let mut tls =
+                    json!({ "enabled": true, "server_name": sni, "insecure": p.allow_insecure });
+                apply_singbox_ech(&mut tls, inbound);
                 let mut obj = json!({
                     "type": "trojan",
                     "tag": tag,
                     "server": host,
                     "server_port": port,
                     "password": user.password,
-                    "tls": { "enabled": true, "server_name": sni, "insecure": p.allow_insecure }
+                    "tls": tls
                 });
                 if let Some(tr) = transport {
                     obj["transport"] = tr;
@@ -1473,13 +1538,15 @@ pub fn render_singbox_json(
                 {
                     continue;
                 }
+                let mut tls = json!({ "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure });
+                apply_singbox_ech(&mut tls, inbound);
                 let mut obj = json!({
                     "type": "hysteria2",
                     "tag": tag,
                     "server": host,
                     "server_port": port,
                     "password": user.password,
-                    "tls": { "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure }
+                    "tls": tls
                 });
                 if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
                     obj["obfs"] = json!({ "type": "salamander", "password": obfs });
@@ -1498,6 +1565,13 @@ pub fn render_singbox_json(
                 } else {
                     p.tuic_alpn.clone()
                 };
+                let mut tls = json!({
+                    "enabled": true,
+                    "alpn": alpn,
+                    "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                    "insecure": p.allow_insecure
+                });
+                apply_singbox_ech(&mut tls, inbound);
                 let mut obj = json!({
                     "type": "tuic",
                     "tag": tag,
@@ -1507,12 +1581,7 @@ pub fn render_singbox_json(
                     "password": user.password,
                     "congestion_control": non_empty(p.congestion_control.as_deref()).unwrap_or("bbr"),
                     "udp_relay_mode": "native",
-                    "tls": {
-                        "enabled": true,
-                        "alpn": alpn,
-                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
-                        "insecure": p.allow_insecure
-                    }
+                    "tls": tls
                 });
                 if p.zero_rtt_handshake == Some(true) {
                     obj["zero_rtt_handshake"] = json!(true);
@@ -1545,14 +1614,18 @@ pub fn render_singbox_json(
                     "mtu": p.wg_mtu.unwrap_or(1420)
                 })
             }
-            InboundProtocol::AnyTls => json!({
-                "type": "anytls",
-                "tag": tag,
-                "server": host,
-                "server_port": port,
-                "password": user.password,
-                "tls": { "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure }
-            }),
+            InboundProtocol::AnyTls => {
+                let mut tls = json!({ "enabled": true, "server_name": non_empty(p.sni.as_deref()).unwrap_or(host), "insecure": p.allow_insecure });
+                apply_singbox_ech(&mut tls, inbound);
+                json!({
+                    "type": "anytls",
+                    "tag": tag,
+                    "server": host,
+                    "server_port": port,
+                    "password": user.password,
+                    "tls": tls
+                })
+            }
             InboundProtocol::VmessWs => {
                 let Ok(transport) = singbox_transport_value(inbound, host) else {
                     continue;
@@ -1574,11 +1647,13 @@ pub fn render_singbox_json(
                     obj["transport"] = tr;
                 }
                 if has_optional_tls(inbound) {
-                    obj["tls"] = json!({
+                    let mut tls = json!({
                         "enabled": true,
                         "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
                         "insecure": p.allow_insecure
                     });
+                    apply_singbox_ech(&mut tls, inbound);
+                    obj["tls"] = tls;
                 }
                 obj
             }
@@ -1619,6 +1694,12 @@ pub fn render_singbox_json(
                 obj
             }
             InboundProtocol::Naive => {
+                let mut tls = json!({
+                    "enabled": true,
+                    "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
+                    "insecure": p.allow_insecure
+                });
+                apply_singbox_ech(&mut tls, inbound);
                 let mut obj = json!({
                     "type": "naive",
                     "tag": tag,
@@ -1626,11 +1707,7 @@ pub fn render_singbox_json(
                     "server_port": port,
                     "username": user.username,
                     "password": user.password,
-                    "tls": {
-                        "enabled": true,
-                        "server_name": non_empty(p.sni.as_deref()).unwrap_or(host),
-                        "insecure": p.allow_insecure
-                    }
+                    "tls": tls
                 });
                 if p.naive_h3 {
                     obj["quic"] = json!(true);
@@ -2039,10 +2116,11 @@ pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String 
                     u["flow"] =
                         json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
                 }
-                let tls = json!({
+                let mut tls = json!({
                     "serverName": sni,
                     "allowInsecure": p.allow_insecure
                 });
+                apply_xray_ech(&mut tls, inbound);
                 json!({
                     "tag": tag,
                     "protocol": "vless",
@@ -2063,10 +2141,11 @@ pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String 
             }
             InboundProtocol::TrojanTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
-                let tls = json!({
+                let mut tls = json!({
                     "serverName": sni,
                     "allowInsecure": p.allow_insecure
                 });
+                apply_xray_ech(&mut tls, inbound);
                 json!({
                     "tag": tag,
                     "protocol": "trojan",
@@ -2098,13 +2177,9 @@ pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String 
             InboundProtocol::VmessWs => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
                 let (sec_kind, sec_obj) = if has_optional_tls(inbound) {
-                    (
-                        Some("tls"),
-                        Some((
-                            "tlsSettings",
-                            json!({ "serverName": sni, "allowInsecure": p.allow_insecure }),
-                        )),
-                    )
+                    let mut tls = json!({ "serverName": sni, "allowInsecure": p.allow_insecure });
+                    apply_xray_ech(&mut tls, inbound);
+                    (Some("tls"), Some(("tlsSettings", tls)))
                 } else {
                     (None, None)
                 };
@@ -2330,7 +2405,13 @@ pub fn render_anywhere_json(title: &str, user: &User, endpoints: &[(&Node, &Inbo
             | InboundProtocol::Hysteria2
             | InboundProtocol::AnyTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
-                out.insert("security".into(), json!({ "type": "tls", "sni": sni }));
+                let mut tls = json!({ "type": "tls", "sni": sni });
+                if inbound.protocol != InboundProtocol::Hysteria2
+                    && let Some(ech) = inbound_ech_b64(inbound)
+                {
+                    tls["ech"] = json!(ech);
+                }
+                out.insert("security".into(), tls);
             }
             InboundProtocol::Shadowsocks => {}
             _ => {}
@@ -2822,5 +2903,133 @@ mod tests {
                 && p["obfs"]["type"] == "gecko"
                 && p["obfs"]["minPacketSize"] == 64
         }));
+    }
+
+    #[test]
+    fn ech_keygen_compiles_and_renders_for_all_clients() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "us-ech".into(),
+                group_name: "US".into(),
+                public_host: "us.example.com".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/etc/dubhe/config.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let anytls = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "anytls-ech".into(),
+                protocol: InboundProtocol::AnyTls,
+                listen_ip: "::".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/certs/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/certs/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    ech_public_name: Some("cloudflare-ech.com".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let ech_cfg = anytls.params.ech_config.clone().expect("auto ech_config");
+        let ech_priv = anytls
+            .params
+            .ech_private_key
+            .clone()
+            .expect("auto ech_private_key");
+
+        let vless_tls = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-tls-ech".into(),
+                protocol: InboundProtocol::VlessTls,
+                listen_ip: "::".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/certs/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/certs/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    ech_config: Some(ech_cfg.clone()),
+                    ech_private_key: Some(ech_priv.clone()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert_eq!(
+            vless_tls.params.ech_config.as_deref(),
+            Some(ech_cfg.as_str())
+        );
+
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["US".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+
+        // Compiler emits security.ech
+        let compiled = crate::compiler::compile_node_config(&node, &inbounds, &users, 0).unwrap();
+        let comp_inb = compiled.config["inbounds"].as_array().unwrap();
+        assert_eq!(comp_inb[0]["security"]["ech"]["config"], ech_cfg);
+        assert_eq!(comp_inb[0]["security"]["ech"]["private_key"], ech_priv);
+
+        // Subscriptions across all clients
+        let preview = build_user_preview(&AppSettings::default(), &user, &nodes, &inbounds, &users);
+        assert!(
+            preview
+                .uris
+                .iter()
+                .any(|u| u.starts_with("anytls://") && u.contains("&ech="))
+        );
+        assert!(preview.clash_yaml.contains("ech-opts:"));
+        assert!(preview.clash_yaml.contains(&ech_cfg));
+
+        let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
+        let obs = sb["outbounds"].as_array().unwrap();
+        assert!(obs.iter().any(|o| {
+            o["type"] == "anytls"
+                && o["tls"]["ech"]["enabled"] == true
+                && o["tls"]["ech"]["config"][0] == "-----BEGIN ECH CONFIGS-----"
+                && o["tls"]["ech"]["config"][1] == ech_cfg
+        }));
+
+        let xr: Value = serde_json::from_str(&preview.xray_json).unwrap();
+        let xobs = xr["outbounds"].as_array().unwrap();
+        assert!(xobs.iter().any(|o| {
+            o["protocol"] == "vless"
+                && o["streamSettings"]["tlsSettings"]["echConfigList"] == ech_cfg
+        }));
+
+        let aw: Value = serde_json::from_str(&preview.anywhere_json).unwrap();
+        let proxies = aw["proxies"].as_array().unwrap();
+        assert!(
+            proxies
+                .iter()
+                .any(|p| { p["protocol"] == "anytls" && p["security"]["ech"] == ech_cfg })
+        );
     }
 }

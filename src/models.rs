@@ -336,6 +336,15 @@ pub struct InboundParams {
     /// Linux kTLS 内核接收卸载。
     #[serde(default)]
     pub tls_kernel_rx: bool,
+    /// RFC 9849 服务端 TLS ECH（Encrypted Client Hello）`ECHConfigList`（标准 Base64 或 PEM）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_config: Option<String>,
+    /// RFC 9849 服务端 TLS ECH HPKE 私钥（标准 Base64 32 字节 X25519 私钥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_private_key: Option<String>,
+    /// 可选 ECH 外层公开域名（创建/更新入站时若填此项且未提供密钥则自动生成 ECH 密钥对）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_public_name: Option<String>,
 
     // 入站级公共扩展（PROXY protocol / fallbacks）
     /// PROXY protocol v1/v2 受信任前置代理 CIDR 列表（非空即启用）。

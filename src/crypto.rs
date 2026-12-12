@@ -97,6 +97,120 @@ pub fn generate_snell_psk() -> String {
     hex::encode(buf)
 }
 
+/// 生成的 RFC 9849 TLS ECH 密钥对与分发格式。
+#[derive(Clone, Debug)]
+pub struct GeneratedEchKeyPair {
+    pub config_id: u8,
+    pub public_name: String,
+    pub config_base64: String,
+    pub config_pem: String,
+    pub private_key_base64: String,
+}
+
+/// 生成标准 RFC 9849 ECH 密钥对（`DHKEM(X25519, HKDF-SHA256)` + AES-128-GCM / ChaCha20-Poly1305 / AES-256-GCM）。
+pub fn generate_ech_keypair(public_name: &str) -> Result<GeneratedEchKeyPair> {
+    let name = public_name.trim().trim_end_matches('.');
+    if name.is_empty()
+        || name.len() > 253
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        anyhow::bail!("ECH public_name 必须是有效 DNS 域名");
+    }
+    let mut raw = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut raw);
+    let secret = StaticSecret::from(raw);
+    let public = PublicKey::from(&secret);
+
+    let mut cid_buf = [0u8; 1];
+    rand::rngs::OsRng.fill_bytes(&mut cid_buf);
+    let config_id = if cid_buf[0] == 0 { 1 } else { cid_buf[0] };
+
+    // RFC 9849 ECHConfigContents
+    let mut contents = Vec::with_capacity(64 + name.len());
+    contents.push(config_id);
+    contents.extend_from_slice(&0x0020u16.to_be_bytes()); // DHKEM(X25519, HKDF-SHA256)
+    contents.extend_from_slice(&32u16.to_be_bytes());
+    contents.extend_from_slice(public.as_bytes());
+    // cipher_suites: HKDF-SHA256 + {AES-128-GCM, ChaCha20Poly1305, AES-256-GCM}
+    contents.extend_from_slice(&12u16.to_be_bytes());
+    for (kdf, aead) in [(0x0001u16, 0x0001u16), (0x0001, 0x0003), (0x0001, 0x0002)] {
+        contents.extend_from_slice(&kdf.to_be_bytes());
+        contents.extend_from_slice(&aead.to_be_bytes());
+    }
+    contents.push(64); // maximum_name_length
+    contents.push(name.len() as u8);
+    contents.extend_from_slice(name.as_bytes());
+    contents.extend_from_slice(&0u16.to_be_bytes()); // extensions (empty)
+
+    // ECHConfig: version(0xfe0d) + length + contents
+    let mut ech_config = Vec::with_capacity(4 + contents.len());
+    ech_config.extend_from_slice(&0xfe0du16.to_be_bytes());
+    ech_config.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+    ech_config.extend_from_slice(&contents);
+
+    // ECHConfigList: length + ech_config
+    let mut config_list = Vec::with_capacity(2 + ech_config.len());
+    config_list.extend_from_slice(&(ech_config.len() as u16).to_be_bytes());
+    config_list.extend_from_slice(&ech_config);
+
+    let config_base64 = STANDARD.encode(&config_list);
+    let config_pem = format_ech_config_pem(&config_base64);
+    let private_key_base64 = STANDARD.encode(secret.to_bytes());
+    Ok(GeneratedEchKeyPair {
+        config_id,
+        public_name: name.to_owned(),
+        config_base64,
+        config_pem,
+        private_key_base64,
+    })
+}
+
+/// 包装为 sing-box 要求的 `ECH CONFIGS` PEM 格式。
+pub fn format_ech_config_pem(config_base64: &str) -> String {
+    format!("-----BEGIN ECH CONFIGS-----\n{config_base64}\n-----END ECH CONFIGS-----")
+}
+
+/// 提取标准 Base64 形态的 `ECHConfigList`（兼容裸 Base64 与 PEM 块）。
+pub fn normalize_ech_config_base64(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let b64 = if trimmed.contains("-----BEGIN") {
+        let mut body = String::new();
+        let mut in_block = false;
+        for line in trimmed.lines() {
+            let l = line.trim();
+            if l.starts_with("-----BEGIN") {
+                in_block = true;
+                continue;
+            }
+            if l.starts_with("-----END") {
+                in_block = false;
+                continue;
+            }
+            if in_block {
+                body.push_str(l);
+            }
+        }
+        body
+    } else {
+        trimmed.chars().filter(|c| !c.is_whitespace()).collect()
+    };
+    let bytes = STANDARD
+        .decode(&b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&b64))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(&b64))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&b64))
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(STANDARD.encode(bytes))
+}
+
 /// 计算 SHA-256 十六进制摘要（用于比较配置业务内容是否发生变化）。
 pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))

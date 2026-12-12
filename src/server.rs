@@ -848,6 +848,7 @@ async fn api_keygen(
     auth(&headers, &state)?;
     let (r_priv, r_pub) = generate_reality_keypair();
     let (w_priv, w_pub) = generate_wireguard_keypair();
+    let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").map_err(internal_err)?;
     Ok(Json(json!({
         "reality_private_key": r_priv,
         "reality_public_key": r_pub,
@@ -858,6 +859,10 @@ async fn api_keygen(
         "ss2022_psk_32": generate_ss2022_psk(32),
         "nw3_key": generate_nw3_key(),
         "snell_psk": generate_snell_psk(),
+        "ech_config": ech.config_base64,
+        "ech_config_pem": ech.config_pem,
+        "ech_private_key": ech.private_key_base64,
+        "ech_public_name": ech.public_name,
         "uuid": generate_uuid(),
         "password": generate_secret_token(18),
     })))
