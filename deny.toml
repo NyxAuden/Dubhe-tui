@@ -3,25 +3,28 @@
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono 仅用于时间戳格式化、证书有效期与月度账期计算，无安全漏洞；后续独立迁移至 time/jiff。
+    "RUSTSEC-2026-0543",
+    # curve25519-dalek 4.1.3 仅在 nightly 编译器 + AVX-512 后端且做 Edwards/Ristretto 点乘时受影响；
+    # 本项目仅用 stable 工具链且仅通过 x25519-dalek 做 x-only 标量乘（公告明确说明不受影响）。
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 version = 2
 confidence-threshold = 0.9
 allow = [
-    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-1-Clause",
     "BSD-2-Clause",
     "BSD-3-Clause",
     "BSL-1.0",
-    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "GPL-3.0-only",
     "ISC",
     "MIT",
-    "MIT-0",
     "Unicode-3.0",
     "Unlicense",
     "Zlib",
