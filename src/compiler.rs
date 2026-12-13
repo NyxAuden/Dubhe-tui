@@ -286,11 +286,13 @@ fn compile_inbound(
                 }
                 out["obfs"] = obfs;
             }
-            if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
-                out["up_mbps"] = json!(up);
-            }
+            // Dubhe 服务端语义为本机 TX/RX（与客户端下载/上传方向相反）：
+            // 服务端 up_mbps = 客户端下行上限，服务端 down_mbps = 客户端上行上限。
             if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
-                out["down_mbps"] = json!(down);
+                out["up_mbps"] = json!(down);
+            }
+            if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                out["down_mbps"] = json!(up);
             }
             if p.ignore_client_bandwidth {
                 out["ignore_client_bandwidth"] = json!(true);
@@ -1258,6 +1260,27 @@ mod tests {
                 },
             })
             .unwrap();
+        // Hysteria2 带宽方向：客户端 up=100 / down=500 -> 服务端 up_mbps(TX)=500 / down_mbps(RX)=100
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-brutal".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8445,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    up_mbps: Some(100),
+                    down_mbps: Some(500),
+                    congestion_control: Some("bbr".into()),
+                    bbr_profile: Some("aggressive".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
 
         let inbounds = store.list_inbounds(Some(node.id)).unwrap();
         let users = store.list_users().unwrap();
@@ -1296,5 +1319,11 @@ mod tests {
             xhttp["proxy_protocol"]["trusted_proxies"][0],
             "127.0.0.1/32"
         );
+
+        let hy2 = &compiled.config["inbounds"][3];
+        assert_eq!(hy2["type"], "hysteria2");
+        assert_eq!(hy2["up_mbps"], 500);
+        assert_eq!(hy2["down_mbps"], 100);
+        assert_eq!(hy2["bbr_profile"], "aggressive");
     }
 }
