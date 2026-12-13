@@ -115,26 +115,36 @@ impl SubRateLimiter {
         }
     }
 
-    pub fn allow(&self, ip: &str) -> bool {
+    /// 检查并递增计数；返回 `(allowed, first_rejection_in_window)`。
+    /// 首个超限请求会标记 `first_rejection = true` 以便写入单条审计日志，同窗口内后续洪泛直接静默拒绝，避免打满 SQLite。
+    pub fn check(&self, ip: &str) -> (bool, bool) {
         let now = Instant::now();
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() > 4096 {
             map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
         }
-        // 防止分布式肉鸡伪造海量 IP 撑爆内存：满载时直接按新桶限流（fail-closed）。
+        // 防止分布式肉鸡伪造海量 IP 撑爆内存：满载时直接按新桶限流（fail-closed，不写库）。
         if map.len() >= 8192 && !map.contains_key(ip) {
-            return false;
+            return (false, false);
         }
         let entry = map.entry(ip.to_owned()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
             *entry = (now, 1);
-            return true;
+            return (true, false);
         }
         if entry.1 >= self.max_per_window {
-            return false;
+            let first_reject = entry.1 == self.max_per_window;
+            if first_reject {
+                entry.1 = self.max_per_window.saturating_add(1);
+            }
+            return (false, first_reject);
         }
         entry.1 += 1;
-        true
+        (true, false)
+    }
+
+    pub fn allow(&self, ip: &str) -> bool {
+        self.check(ip).0
     }
 
     /// 检查某 IP 是否已超过失败上限（不递增计数，用于管理 API 鉴权前置拦截）。
@@ -542,8 +552,19 @@ async fn handle_subscription(
         .unwrap_or("");
     let fmt = SubFormat::resolve(query.format.as_deref(), Some(ua));
 
-    if !state.sub_limiter.allow(&client_ip) {
-        // 被限流的请求直接快速返回 429，不写 SQLite 防止恶意刷写锁死账本并冲掉正常审计日志。
+    let (allowed, first_reject) = state.sub_limiter.check(&client_ip);
+    if !allowed {
+        // 仅在每个 IP 窗口首次触发限流时记录 1 条 429 审计，后续洪泛静默拒绝以防锁死 SQLite。
+        if first_reject {
+            let _ = state.store.record_sub_access(
+                None,
+                "rate-limited",
+                &client_ip,
+                ua,
+                fmt.as_str(),
+                StatusCode::TOO_MANY_REQUESTS.as_u16(),
+            );
+        }
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
@@ -1252,11 +1273,17 @@ async fn api_keygen(
         .ok()
         .and_then(|ns| {
             ns.into_iter()
-                .find(|n| !n.dubhe_bin.trim().is_empty())
+                .find(|n| {
+                    n.mode == crate::models::NodeMode::Local && !n.dubhe_bin.trim().is_empty()
+                })
                 .map(|n| n.dubhe_bin)
         })
         .unwrap_or_else(|| "dubhe".to_owned());
-    let mldsa = crate::crypto::generate_mldsa65_via_dubhe(&dubhe_bin);
+    let mldsa =
+        tokio::task::spawn_blocking(move || crate::crypto::generate_mldsa65_via_dubhe(&dubhe_bin))
+            .await
+            .ok()
+            .flatten();
     let mut payload = json!({
         "reality_private_key": r_priv,
         "reality_public_key": r_pub,

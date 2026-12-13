@@ -30,17 +30,22 @@ impl DubheAdminClient {
             .no_proxy()
             .build()
             .context("初始化 HTTP 客户端失败")?;
+        Ok(Self::with_client(http, api_addr, token))
+    }
+
+    /// 复用已构建好的无代理 `reqwest::Client` 连接池，避免每次本地 RPC 重建连接池。
+    pub fn with_client(http: Client, api_addr: &str, token: &str) -> Self {
         let trimmed = api_addr.trim().trim_end_matches('/');
         let base_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_owned()
         } else {
             format!("http://{trimmed}")
         };
-        Ok(Self {
+        Self {
             http,
             base_url,
             token: token.to_owned(),
-        })
+        }
     }
 
     pub async fn healthz(&self) -> Result<()> {
@@ -237,12 +242,13 @@ pub async fn apply_local_config(
         if safe_dep.is_empty() { "0" } else { &safe_dep }
     ));
     write_private_atomic(&check_path, rendered.as_bytes())?;
-    let check_out = Command::new(dubhe_bin)
+    let check_out = tokio::process::Command::new(dubhe_bin)
         .arg("check")
         .arg("-c")
         .arg(&check_path)
-        .output();
-    let _ = std::fs::remove_file(&check_path);
+        .output()
+        .await;
+    let _ = tokio::fs::remove_file(&check_path).await;
 
     let output = check_out.with_context(|| format!("调用 `{dubhe_bin} check` 失败"))?;
     if !output.status.success() {
@@ -337,15 +343,32 @@ pub fn resolve_dubhe_pid(pid_file: Option<&Path>, config_path: &Path) -> Option<
     #[cfg(unix)]
     {
         let cfg_str = config_path.to_string_lossy();
-        if let Ok(out) = Command::new("pgrep").args(["-f", &cfg_str]).output()
+        // 使用 `ps -eo pid=,args=` 精确校验可执行文件名为 `dubhe` 且参数包含配置路径，
+        // 避免 `pgrep -f` 正则误匹配编辑器或 `dubhe-tui agent` 等非内核进程。
+        if let Ok(out) = Command::new("ps").args(["-eo", "pid=,args="]).output()
             && out.status.success()
         {
             let me = std::process::id();
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Ok(pid) = line.trim().parse::<u32>()
-                    && pid != me
-                    && is_pid_alive(pid)
-                {
+                let trimmed = line.trim();
+                let Some((pid_str, args)) = trimmed.split_once(char::is_whitespace) else {
+                    continue;
+                };
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == me || !is_pid_alive(pid) {
+                    continue;
+                }
+                let mut parts = args.split_whitespace();
+                let Some(exe) = parts.next() else {
+                    continue;
+                };
+                let exe_name = Path::new(exe)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                if exe_name == "dubhe" && parts.any(|a| a == cfg_str.as_ref()) {
                     return Some(pid);
                 }
             }

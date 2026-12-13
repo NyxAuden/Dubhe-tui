@@ -1033,28 +1033,62 @@ fn format_listen(ip: &str, port: u16) -> String {
     }
 }
 
-/// 确定性为 WireGuard 用户分配 `/32` 隧道内网 IP（服务端占 `.1`，用户从 `.2` 起顺序分配）。
-pub fn wireguard_client_ip(subnet: &str, user_id: i64, all_users: &[User]) -> Result<String> {
-    let mut ids: Vec<i64> = all_users.iter().map(|u| u.id).collect();
-    ids.sort_unstable();
-    let idx = ids
-        .iter()
-        .position(|id| *id == user_id)
-        .ok_or_else(|| anyhow::anyhow!("用户 ID {user_id} 不在用户列表中"))?;
-    let offset = 2u32 + (idx as u32);
-    if offset > 253 {
-        bail!("WireGuard /24 子网超出最大客户端容量（252 人）");
+fn parse_wireguard_subnet(subnet: &str) -> Result<(u32, u32, u32, u32)> {
+    let mut parts = subnet.split('/');
+    let ip_part = parts.next().unwrap_or("10.88.0.1").trim();
+    let prefix: u32 = parts
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .unwrap_or(24);
+    if !(8..=30).contains(&prefix) {
+        bail!("WireGuard 子网前缀长度必须在 /8..=/30 之间: {subnet}");
     }
-    wireguard_ip_at_offset(subnet, offset)
+    let server_ip: Ipv4Addr = ip_part
+        .parse()
+        .map_err(|_| anyhow::anyhow!("WireGuard 子网不是有效 IPv4 CIDR: {subnet}"))?;
+    let host_bits = 32 - prefix;
+    let total_addrs = 1u32 << host_bits;
+    let mask = !0u32 << host_bits;
+    let network = u32::from(server_ip) & mask;
+    let server_host = u32::from(server_ip) & !mask;
+    // 可用主机范围：1 ..= (total_addrs - 2)，排除网络地址 0、广播地址 total_addrs-1 与 server_host。
+    let max_host = total_addrs.saturating_sub(2);
+    Ok((network, server_host, max_host, prefix))
 }
 
 fn wireguard_ip_at_offset(subnet: &str, offset: u32) -> Result<String> {
-    let ip_part = subnet.split('/').next().unwrap_or("10.88.0.1").trim();
-    let base: Ipv4Addr = ip_part
-        .parse()
-        .map_err(|_| anyhow::anyhow!("WireGuard 子网不是有效 IPv4 CIDR: {subnet}"))?;
-    let octets = base.octets();
-    let assigned = Ipv4Addr::new(octets[0], octets[1], octets[2], offset as u8);
+    let (network, server_host, max_host, _prefix) = parse_wireguard_subnet(subnet)?;
+    let mut candidate = offset.clamp(1, max_host);
+    if candidate == server_host {
+        candidate = if candidate > 1 {
+            candidate - 1
+        } else {
+            candidate + 1
+        };
+    }
+    if candidate == 0 || candidate > max_host || candidate == server_host {
+        bail!("WireGuard 子网没有可用占位地址: {subnet}");
+    }
+    Ok(format!("{}/32", Ipv4Addr::from(network | candidate)))
+}
+
+/// 确定性为 WireGuard 用户分配 `/32` 隧道内网 IP：
+/// 基于稳定的 `user_id` 映射（而非列表下标），删除其他用户不会导致存量用户 IP 漂移；
+/// 同时严格遵循子网 CIDR 前缀并自动跳过服务端宿主 IP。
+pub fn wireguard_client_ip(subnet: &str, user_id: i64, _all_users: &[User]) -> Result<String> {
+    if user_id <= 0 {
+        bail!("无效 WireGuard 用户 ID: {user_id}");
+    }
+    let (network, server_host, max_host, prefix) = parse_wireguard_subnet(subnet)?;
+    let mut candidate = u32::try_from(user_id).unwrap_or(u32::MAX);
+    // 若 server_host 为常见 .1，user_id=1 直接落在 .2（与既有惯例保持一致）。
+    if candidate >= server_host {
+        candidate = candidate.saturating_add(1);
+    }
+    if candidate == 0 || candidate > max_host || candidate == server_host {
+        bail!("WireGuard 子网 /{prefix} 可用地址不足，无法为用户 #{user_id} 分配稳定 IP");
+    }
+    let assigned = Ipv4Addr::from(network | candidate);
     Ok(format!("{assigned}/32"))
 }
 
@@ -1335,5 +1369,38 @@ mod tests {
         assert_eq!(hy2["up_mbps"], 500);
         assert_eq!(hy2["down_mbps"], 100);
         assert_eq!(hy2["bbr_profile"], "aggressive");
+    }
+
+    #[test]
+    fn wireguard_client_ip_is_stable_across_user_deletions_and_cidr_bounded() {
+        assert_eq!(
+            wireguard_client_ip("10.88.0.1/24", 1, &[]).unwrap(),
+            "10.88.0.2/32"
+        );
+        assert_eq!(
+            wireguard_client_ip("10.88.0.1/24", 2, &[]).unwrap(),
+            "10.88.0.3/32"
+        );
+        // 即使删除 user #1 后只剩 user #2，其隧道 IP 仍严格保持 .3 不漂移
+        assert_eq!(
+            wireguard_client_ip("10.88.0.1/24", 2, &[]).unwrap(),
+            "10.88.0.3/32"
+        );
+        // 非 .1 服务端地址也正确跳过
+        assert_eq!(
+            wireguard_client_ip("10.88.0.2/29", 1, &[]).unwrap(),
+            "10.88.0.1/32"
+        );
+        assert_eq!(
+            wireguard_client_ip("10.88.0.2/29", 2, &[]).unwrap(),
+            "10.88.0.3/32"
+        );
+        // /29 仅有 6 个主机位（减去 server_host 后剩余 5 个），user_id=6 必须拒绝而非越界
+        assert!(wireguard_client_ip("10.88.0.1/29", 6, &[]).is_err());
+        // 占位哨兵在 /29 子网下应自动收缩到合法最大主机位 .6
+        assert_eq!(
+            wireguard_ip_at_offset("10.88.0.1/29", 254).unwrap(),
+            "10.88.0.6/32"
+        );
     }
 }

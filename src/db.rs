@@ -1697,7 +1697,7 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
         _ => {}
     }
     // 若用户显式填写了 ech_public_name 且未手工提供 ECH 密钥对，自动生成标准 X25519 ECH 密钥对。
-    if protocol != InboundProtocol::Nw3
+    if protocol.supports_ech()
         && let Some(pub_name) = params
             .ech_public_name
             .as_deref()

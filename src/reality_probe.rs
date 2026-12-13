@@ -177,9 +177,8 @@ pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeRep
         }
     }
 
-    // 3. 构造严格 webpki-roots TLS 客户端配置（仅 X25519 + TLS 1.3 + H2/HTTP1.1）与禁止跳转的 HTTPS 客户端
+    // 3. 构造严格 webpki-roots TLS 客户端配置（仅 X25519 + TLS 1.3 + H2/HTTP1.1）
     let strict_tls = Arc::new(build_strict_tls_config());
-    let http_client = build_no_redirect_http_client(timeout);
     let sem = Arc::new(Semaphore::new(16));
     let local_ips = Arc::new(local_ips);
     let allow_shared_cdn = req.allow_shared_cdn;
@@ -188,7 +187,6 @@ pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeRep
     for (domain, source) in domain_sources {
         let sem = Arc::clone(&sem);
         let tls = Arc::clone(&strict_tls);
-        let http = http_client.clone();
         let local_ips = Arc::clone(&local_ips);
         handles.push(tokio::spawn(async move {
             let Ok(_permit) = sem.acquire_owned().await else {
@@ -203,7 +201,6 @@ pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeRep
                 allow_shared_cdn,
                 &local_ips,
                 tls,
-                http,
                 timeout,
             )
             .await
@@ -331,7 +328,6 @@ async fn probe_single_domain(
     allow_shared_cdn: bool,
     local_ips: &HashSet<IpAddr>,
     tls_cfg: Arc<ClientConfig>,
-    http_client: reqwest::Client,
     timeout: Duration,
 ) -> Option<RealityProbeCandidate> {
     let addrs: Vec<SocketAddr> = tokio::time::timeout(timeout, lookup_host((domain, port)))
@@ -380,24 +376,24 @@ async fn probe_single_domain(
     let ipv6_ok = v6_res.is_some();
     let dual_stack_broken = host_has_ipv6 && v6_addr.is_some() && !ipv6_ok;
 
-    // 选择较快且成功的协议族作为主指标
-    let primary = match (&v4_res, &v6_res) {
+    // 选择较快且成功的协议族作为主指标，并记录已通过公网校验的目标 SocketAddr（防 HTTP 探测阶段 DNS rebinding）。
+    let (primary, primary_addr) = match (&v4_res, &v6_res) {
         (Some(a), Some(b)) => {
             if a.tcp_rtt_ms <= b.tcp_rtt_ms {
-                a
+                (a, v4_addr.unwrap())
             } else {
-                b
+                (b, v6_addr.unwrap())
             }
         }
-        (Some(a), None) => a,
-        (None, Some(b)) => b,
+        (Some(a), None) => (a, v4_addr.unwrap()),
+        (None, Some(b)) => (b, v6_addr.unwrap()),
         (None, None) => return None,
     };
 
     detected_cdn = merge_cdn_class(detected_cdn, primary.cert_cdn);
     let is_cloudflare_pre = matches!(detected_cdn, Some(CdnClass::Cloudflare));
 
-    // 对通过 TLS 1.3 + X25519 + H2 且未被前序规则硬淘汰的站点，补发一次 HTTPS HEAD / 检查跳转、WAF 与响应头 CDN 指纹（可识破 BYOIP Cloudflare/Fastly/CloudFront/Netlify）
+    // 对通过 TLS 1.3 + X25519 + H2 且未被前序规则硬淘汰的站点，补发一次钉死公网 IP 的 HTTPS HEAD /
     let (
         http_status,
         redirect_location,
@@ -411,7 +407,7 @@ async fn probe_single_domain(
         && !cn_domestic
         && (!is_cloudflare_pre || allow_shared_cdn)
     {
-        probe_http_head(&http_client, domain, timeout).await
+        probe_http_head(domain, primary_addr, timeout).await
     } else {
         (None, None, false, false, false, None)
     };
@@ -785,19 +781,10 @@ pub fn is_cn_domestic_or_edge_domain(domain: &str) -> bool {
         .any(|&root| d == root || d.ends_with(&format!(".{root}")))
 }
 
-fn build_no_redirect_http_client(timeout: Duration) -> reqwest::Client {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(timeout)
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
-        .build()
-        .expect("构建无跳转 HTTP 探针客户端失败")
-}
-
-/// 发送一次禁用自动跳转的 HTTPS `HEAD /`，检查 30x 跨域跳转、403/429/503 WAF 拦截以及响应头 CDN 指纹（含 BYOIP Cloudflare）。
+/// 发送一次禁用自动跳转且钉死已校验公网 IP 的 HTTPS `HEAD /`（杜绝二次 DNS 解析带来的 DNS rebinding SSRF）。
 async fn probe_http_head(
-    client: &reqwest::Client,
     domain: &str,
+    pinned_addr: SocketAddr,
     timeout: Duration,
 ) -> (
     Option<u16>,
@@ -807,6 +794,15 @@ async fn probe_http_head(
     bool,
     Option<CdnClass>,
 ) {
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .resolve(domain, pinned_addr)
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+        .build()
+    else {
+        return (None, None, false, false, false, None);
+    };
     let url = format!("https://{domain}/");
     let resp = match tokio::time::timeout(timeout, client.head(&url).send()).await {
         Ok(Ok(r)) => r,

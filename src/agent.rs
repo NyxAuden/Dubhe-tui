@@ -229,8 +229,28 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
                             }
                             _ = stop_rx.changed() => {
                                 push_agent_log(&log_buf, "supervisor", "stopping managed dubhe child");
-                                let _ = child.kill().await;
-                                let _ = child.wait().await;
+                                #[cfg(unix)]
+                                if let Some(pid) = child.id() {
+                                    // 先发送 SIGTERM 给 dubhe 排空存量连接，3 秒超时后再 SIGKILL。
+                                    unsafe {
+                                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                                    }
+                                    if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = child.kill().await;
+                                        let _ = child.wait().await;
+                                    }
+                                } else {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = child.kill().await;
+                                    let _ = child.wait().await;
+                                }
                                 *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
                                 break;
                             }

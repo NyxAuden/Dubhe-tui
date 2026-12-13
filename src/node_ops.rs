@@ -22,7 +22,8 @@ use crate::reality_probe::probe_reality_targets;
 #[derive(Clone)]
 pub struct NodeClient {
     http: Client,
-    ca_clients: Arc<Mutex<HashMap<String, Client>>>,
+    local_http: Client,
+    ca_clients: Arc<Mutex<HashMap<(String, u128), Client>>>,
 }
 
 impl Default for NodeClient {
@@ -37,14 +38,29 @@ impl NodeClient {
             .timeout(Duration::from_secs(12))
             .build()
             .expect("HTTP 客户端构建失败");
+        let local_http = Client::builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .expect("回环 HTTP 客户端构建失败");
         Self {
             http,
+            local_http,
             ca_clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// 按节点可选 `agent_ca_cert` 构造或复用带自定义 CA 根信任的 `reqwest::Client`（严格校验证书，绝不跳过验证）。
-    fn client_for_node(&self, node: &Node) -> Result<Client> {
+    fn local_admin(&self, node: &Node) -> DubheAdminClient {
+        DubheAdminClient::with_client(
+            self.local_http.clone(),
+            &node.dubhe_api_addr,
+            &node.dubhe_api_token,
+        )
+    }
+
+    /// 按节点可选 `agent_ca_cert` 构造或复用带自定义 CA 根信任的 `reqwest::Client`
+    /// （按文件路径 + mtime 缓存，磁盘证书轮换后自动刷新；严格校验证书，绝不跳过验证）。
+    async fn client_for_node(&self, node: &Node) -> Result<Client> {
         let Some(ca_spec) = node
             .agent_ca_cert
             .as_deref()
@@ -54,20 +70,34 @@ impl NodeClient {
             return Ok(self.http.clone());
         };
 
+        let is_inline_pem = ca_spec.contains("-----BEGIN CERTIFICATE-----");
+        let mtime_key = if is_inline_pem {
+            0u128
+        } else {
+            tokio::fs::metadata(ca_spec)
+                .await
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        };
+        let cache_key = (ca_spec.to_owned(), mtime_key);
+
         if let Some(cached) = self
             .ca_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(ca_spec)
+            .get(&cache_key)
             .cloned()
         {
             return Ok(cached);
         }
 
-        let pem_bytes = if ca_spec.contains("-----BEGIN CERTIFICATE-----") {
+        let pem_bytes = if is_inline_pem {
             ca_spec.as_bytes().to_vec()
         } else {
-            std::fs::read(ca_spec).with_context(|| {
+            tokio::fs::read(ca_spec).await.with_context(|| {
                 format!("读取节点 {} 自定义 CA 证书文件失败: {ca_spec}", node.name)
             })?
         };
@@ -83,7 +113,8 @@ impl NodeClient {
         if cache.len() > 256 {
             cache.clear();
         }
-        cache.insert(ca_spec.to_owned(), built.clone());
+        cache.retain(|(spec, _), _| spec != ca_spec);
+        cache.insert(cache_key, built.clone());
         Ok(built)
     }
 
@@ -105,14 +136,10 @@ impl NodeClient {
 
     pub async fn healthz(&self, node: &Node) -> Result<()> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .healthz()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).healthz().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/health"))
                     .bearer_auth(token)
@@ -133,14 +160,10 @@ impl NodeClient {
 
     pub async fn status(&self, node: &Node) -> Result<DubheStatus> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .status()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).status().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/status"))
                     .bearer_auth(token)
@@ -156,14 +179,10 @@ impl NodeClient {
 
     pub async fn stats(&self, node: &Node) -> Result<DubheStats> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .stats()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).stats().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/stats"))
                     .bearer_auth(token)
@@ -179,14 +198,10 @@ impl NodeClient {
 
     pub async fn user_stats(&self, node: &Node) -> Result<Vec<DubheUserStat>> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .user_stats()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).user_stats().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/stats/users"))
                     .bearer_auth(token)
@@ -210,14 +225,15 @@ impl NodeClient {
     ) -> Result<()> {
         match node.mode {
             NodeMode::Local => {
-                let _ = DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
+                let _ = self
+                    .local_admin(node)
                     .set_user_limits(inbound, user, quota_bytes, expires_at_ms)
                     .await?;
                 Ok(())
             }
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let mut params = vec![
                     format!("inbound={}", utf8_percent_encode(inbound, NON_ALPHANUMERIC)),
                     format!("user={}", utf8_percent_encode(user, NON_ALPHANUMERIC)),
@@ -246,14 +262,10 @@ impl NodeClient {
 
     pub async fn connections(&self, node: &Node) -> Result<Vec<DubheConnection>> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .connections()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).connections().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/connections"))
                     .bearer_auth(token)
@@ -270,14 +282,10 @@ impl NodeClient {
 
     pub async fn close_connection(&self, node: &Node, conn_id: u64) -> Result<bool> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .close_connection(conn_id)
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).close_connection(conn_id).await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .delete(format!("{url}/agent/connections/{conn_id}"))
                     .bearer_auth(token)
@@ -290,14 +298,10 @@ impl NodeClient {
 
     pub async fn close_all_connections(&self, node: &Node) -> Result<()> {
         match node.mode {
-            NodeMode::Local => {
-                DubheAdminClient::new(&node.dubhe_api_addr, &node.dubhe_api_token)?
-                    .close_all_connections()
-                    .await
-            }
+            NodeMode::Local => self.local_admin(node).close_all_connections().await,
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .delete(format!("{url}/agent/connections"))
                     .bearer_auth(token)
@@ -333,7 +337,7 @@ impl NodeClient {
             }
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .post(format!("{url}/agent/apply"))
                     .bearer_auth(token)
@@ -360,7 +364,7 @@ impl NodeClient {
         match node.mode {
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .get(format!("{url}/agent/logs?tail={tail}"))
                     .bearer_auth(token)
@@ -424,7 +428,7 @@ impl NodeClient {
             NodeMode::Local => Ok(probe_reality_targets(&effective).await),
             NodeMode::Agent => {
                 let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node)?;
+                let http = self.client_for_node(node).await?;
                 let resp = http
                     .post(format!("{url}/agent/probe-reality"))
                     .timeout(Duration::from_secs(30))

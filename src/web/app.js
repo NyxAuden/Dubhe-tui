@@ -56,6 +56,8 @@
     logPollTimer: null,
     isRefreshing: false,
     lastCertResult: null,
+    modalSeq: 0,
+    isComposing: false,
   };
 
   // ============================================================================
@@ -279,6 +281,8 @@
 
   function openModal({ title, bodyHtml, footHtml = "", large = false, onMount = null }) {
     stopLogPolling();
+    state.modalSeq += 1;
+    const seq = state.modalSeq;
     const root = $("#modal-root");
     const dialog = $("#modal-dialog");
     dialog.classList.toggle("modal-lg", Boolean(large));
@@ -296,10 +300,12 @@
     if (typeof onMount === "function") {
       onMount($("#modal-body"), foot);
     }
+    return seq;
   }
 
   function closeModal() {
     stopLogPolling();
+    state.modalSeq += 1;
     $("#modal-root").classList.add("hidden");
     $("#modal-body").innerHTML = "";
     $("#modal-foot").innerHTML = "";
@@ -1158,7 +1164,7 @@
   }
 
   async function openNodeConfigModal(node) {
-    openModal({
+    const seq = openModal({
       title: `编译配置预览 · ${node.name}`,
       large: true,
       bodyHtml: '<div class="empty-state">正在编译 Dubhe Schema v2 配置…</div>',
@@ -1166,6 +1172,7 @@
     });
     try {
       const data = await apiFetch(`/nodes/${node.id}/config`);
+      if (state.modalSeq !== seq) return;
       const pretty = JSON.stringify(data.config, null, 2);
       openModal({
         title: `编译配置预览 · ${data.node_name}`,
@@ -1194,13 +1201,14 @@
         },
       });
     } catch (err) {
+      if (state.modalSeq !== seq) return;
       toast(err.message || "预览配置失败", "err");
       closeModal();
     }
   }
 
   async function openNodeDeploymentsModal(node) {
-    openModal({
+    const seq = openModal({
       title: `历史部署与回滚 · ${node.name}`,
       large: true,
       bodyHtml: '<div class="empty-state">正在加载部署历史…</div>',
@@ -1208,6 +1216,7 @@
     });
     try {
       const list = (await apiFetch(`/nodes/${node.id}/deployments?limit=20`)) || [];
+      if (state.modalSeq !== seq) return;
       openModal({
         title: `历史部署与回滚 · ${node.name}`,
         large: true,
@@ -1276,6 +1285,7 @@
         },
       });
     } catch (err) {
+      if (state.modalSeq !== seq) return;
       toast(err.message || "加载部署记录失败", "err");
       closeModal();
     }
@@ -2541,7 +2551,7 @@
   }
 
   async function openSubscriptionModal(user) {
-    openModal({
+    const seq = openModal({
       title: `订阅与二维码中心 · ${user.username}`,
       large: true,
       bodyHtml: '<div class="empty-state">正在生成多格式订阅与二维码…</div>',
@@ -2549,6 +2559,7 @@
     });
     try {
       const sub = await apiFetch(`/users/${user.id}/subscription`);
+      if (state.modalSeq !== seq) return;
       const formats = [
         { key: "auto", label: "自适应 Auto", url: sub.url_auto, content: (sub.uris || []).join("\n"), ext: "txt" },
         { key: "clash", label: "Clash / Mihomo", url: sub.url_clash, content: sub.clash_yaml || "", ext: "yaml" },
@@ -2688,6 +2699,7 @@
         },
       });
     } catch (err) {
+      if (state.modalSeq !== seq) return;
       toast(err.message || "加载订阅信息失败", "err");
       closeModal();
     }
@@ -3064,6 +3076,12 @@
   }
 
   async function openMetricsModal() {
+    const seq = openModal({
+      title: "Prometheus Metrics (/metrics)",
+      large: true,
+      bodyHtml: '<div class="empty-state">正在拉取监控指标…</div>',
+      footHtml: `<button type="button" class="btn btn-ghost" data-modal-cancel>关闭</button>`,
+    });
     try {
       const resp = await fetch("./metrics", {
         credentials: "same-origin",
@@ -3075,6 +3093,7 @@
       }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const text = await resp.text();
+      if (state.modalSeq !== seq) return;
       openModal({
         title: "Prometheus Metrics (/metrics)",
         large: true,
@@ -3088,7 +3107,9 @@
         },
       });
     } catch (err) {
+      if (state.modalSeq !== seq) return;
       toast(err.message || "读取指标失败", "err");
+      closeModal();
     }
   }
 
@@ -3133,15 +3154,22 @@
         }
         case "node-sync":
           target.disabled = true;
-          await apiFetch(`/nodes/${id}/sync`, { method: "POST" });
-          toast("节点配置已同步", "ok");
-          await refreshActiveTab(true);
+          try {
+            await apiFetch(`/nodes/${id}/sync`, { method: "POST" });
+            toast("节点配置已同步", "ok");
+            await refreshActiveTab(true);
+          } finally {
+            target.disabled = false;
+          }
           break;
         case "node-test": {
           target.disabled = true;
-          const res = await apiFetch(`/nodes/${id}/test`, { method: "POST" });
-          toast(res.online ? "节点健康检查通过" : `节点离线: ${res.error || "不可达"}`, res.online ? "ok" : "err");
-          target.disabled = false;
+          try {
+            const res = await apiFetch(`/nodes/${id}/test`, { method: "POST" });
+            toast(res.online ? "节点健康检查通过" : `节点离线: ${res.error || "不可达"}`, res.online ? "ok" : "err");
+          } finally {
+            target.disabled = false;
+          }
           break;
         }
         case "node-logs": {
@@ -3191,9 +3219,13 @@
         }
         case "inbound-toggle":
           target.disabled = true;
-          await apiFetch(`/inbounds/${id}/toggle`, { method: "POST" });
-          toast("入站状态已切换", "ok");
-          await refreshActiveTab(true);
+          try {
+            await apiFetch(`/inbounds/${id}/toggle`, { method: "POST" });
+            toast("入站状态已切换", "ok");
+            await refreshActiveTab(true);
+          } finally {
+            target.disabled = false;
+          }
           break;
         case "inbound-rotate-ech": {
           const ib = findInbound(id);
@@ -3332,9 +3364,13 @@
         // Connections
         case "conn-close":
           target.disabled = true;
-          await apiFetch(`/connections/${target.dataset.node}/${target.dataset.cid}`, { method: "DELETE" });
-          toast(`连接 #${target.dataset.cid} 已断开`, "ok");
-          await refreshActiveTab(true);
+          try {
+            await apiFetch(`/connections/${target.dataset.node}/${target.dataset.cid}`, { method: "DELETE" });
+            toast(`连接 #${target.dataset.cid} 已断开`, "ok");
+            await refreshActiveTab(true);
+          } finally {
+            target.disabled = false;
+          }
           break;
         case "conn-close-all": {
           const sel = $("#conn-close-node-sel");
@@ -3368,22 +3404,27 @@
   }
 
   function handleMainInput(ev) {
+    if (state.isComposing || ev.isComposing) return;
     const t = ev.target;
     if (t.id === "user-search-input") {
+      const pos = typeof t.selectionStart === "number" ? t.selectionStart : t.value.length;
       state.userSearch = t.value;
       renderCurrentTab();
       const el = $("#user-search-input");
       if (el) {
         el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
+        const clamped = Math.min(pos, el.value.length);
+        el.setSelectionRange(clamped, clamped);
       }
     } else if (t.id === "conn-search-input") {
+      const pos = typeof t.selectionStart === "number" ? t.selectionStart : t.value.length;
       state.connSearch = t.value;
       renderCurrentTab();
       const el = $("#conn-search-input");
       if (el) {
         el.focus();
-        el.setSelectionRange(el.value.length, el.value.length);
+        const clamped = Math.min(pos, el.value.length);
+        el.setSelectionRange(clamped, clamped);
       }
     }
   }
@@ -3471,6 +3512,13 @@
 
     const main = $("#main-content");
     main.addEventListener("click", handleMainClick);
+    main.addEventListener("compositionstart", () => {
+      state.isComposing = true;
+    });
+    main.addEventListener("compositionend", (ev) => {
+      state.isComposing = false;
+      handleMainInput(ev);
+    });
     main.addEventListener("input", handleMainInput);
     main.addEventListener("change", handleMainChange);
   }

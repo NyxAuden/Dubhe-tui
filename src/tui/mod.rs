@@ -873,9 +873,7 @@ fn handle_tab_action(disp: &Dispatcher, app: &mut AppState, code: KeyCode) {
                         .unwrap_or_else(|| format!("#{}", inb.node_id));
                     app.set_toast(
                         false,
-                        format!(
-                            "正在节点 [{node_name}] 实测最近 REALITY 伪装目标（含同段邻居扫描）..."
-                        ),
+                        format!("正在节点 [{node_name}] 实测最近 REALITY 伪装目标..."),
                     );
                     disp.send(
                         app,

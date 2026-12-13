@@ -1485,7 +1485,10 @@ impl AppState {
             InboundProtocol::Hysteria2 => inb.params.obfs_password.clone().unwrap_or_default(),
             InboundProtocol::Shadowsocks => inb.params.ss_method.clone().unwrap_or_default(),
             InboundProtocol::Wireguard => inb.params.wg_subnet.clone().unwrap_or_default(),
-            InboundProtocol::VmessWs | InboundProtocol::VlessTls => inb
+            InboundProtocol::VmessWs
+            | InboundProtocol::VlessTls
+            | InboundProtocol::VlessReality
+            | InboundProtocol::TrojanTls => inb
                 .params
                 .ws_path
                 .clone()
@@ -1501,7 +1504,7 @@ impl AppState {
                 _ => String::new(),
             },
             InboundProtocol::Snell => {
-                let v = inb.params.snell_version.unwrap_or(5);
+                let v = inb.params.snell_version.unwrap_or(6);
                 let tail = inb
                     .params
                     .snell_mode

@@ -605,7 +605,7 @@ fn draw_help_modal(f: &mut Frame, app: &AppState) {
             Style::default().fg(theme.warn).add_modifier(Modifier::BOLD),
         )),
         Line::from(
-            "    入站: a 新增(11协议自动填默认端口与密钥) | e 编辑 | t 启停 | g 生成自签TLS证书 | d 删除",
+            "    入站: a 新增(16协议/17模板自动填默认端口与密钥) | e 编辑 | t 启停 | p/P REALITY探测 | E 轮换ECH | K kTLS | A AWG | g 证书 | d 删除",
         ),
         Line::from(
             "    用户: Space 多选 | Ctrl+A 全选 | B 批量运维弹窗 | I 展开/折叠右侧审查侧栏(含订阅拉取审计)",

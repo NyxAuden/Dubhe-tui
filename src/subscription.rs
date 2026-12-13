@@ -755,8 +755,19 @@ pub fn render_clash_yaml(
     all_users: &[User],
 ) -> String {
     let is_global = route_mode.eq_ignore_ascii_case("global");
-    let select_group = format!("{title}-选择");
-    let auto_group = format!("{title}-自动");
+    // 清理可能破坏 Clash 规则逗号分隔或 DNS `#策略组` 语法的控制字符
+    let safe_title: String = title
+        .chars()
+        .filter(|c| !matches!(c, ',' | '#' | '\r' | '\n'))
+        .collect();
+    let safe_title = safe_title.trim();
+    let safe_title = if safe_title.is_empty() {
+        "Dubhe"
+    } else {
+        safe_title
+    };
+    let select_group = format!("{safe_title}-选择");
+    let auto_group = format!("{safe_title}-自动");
     let mut y = String::new();
     y.push_str("mixed-port: 7890\n");
     y.push_str("allow-lan: false\n");
@@ -1156,8 +1167,8 @@ pub fn render_clash_yaml(
                 true
             }
             InboundProtocol::Snell => {
-                // Mihomo v1.19 实测仅支持 Snell 最高 v5；v6 会导致整个配置加载被拒，改由 sing-box 订阅承接。
-                let ver = p.snell_version.unwrap_or(5);
+                // Mihomo v1.19 实测仅支持 Snell 最高 v5；默认与编译器保持一致为 v6，v6 跳过改由 sing-box 订阅承接。
+                let ver = p.snell_version.unwrap_or(6);
                 if ver > 5 {
                     false
                 } else {
@@ -1490,6 +1501,10 @@ pub fn render_singbox_json(
         let p = &inbound.params;
 
         if inbound.protocol == InboundProtocol::Wireguard && !legacy_wg {
+            // 原生 sing-box 不支持 AmneziaWG 报文头混淆参数，跳过避免客户端静默握手失败（由 Mihomo / .wg 导出承接）。
+            if p.wg_amnezia.is_some() {
+                continue;
+            }
             // sing-box 1.11 / 1.12+ 规范：WireGuard 作为顶层 endpoints[] 声明，由 selector/urltest 通过 tag 引用。
             let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
             let ip = wireguard_client_ip(subnet, user.id, all_users)
@@ -1682,6 +1697,9 @@ pub fn render_singbox_json(
                 })
             }
             InboundProtocol::Wireguard => {
+                if p.wg_amnezia.is_some() {
+                    continue;
+                }
                 let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
                 let ip = wireguard_client_ip(subnet, user.id, all_users)
                     .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
@@ -1852,7 +1870,7 @@ pub fn render_singbox_json(
                 continue;
             }
             InboundProtocol::Snell => {
-                let ver = p.snell_version.unwrap_or(5);
+                let ver = p.snell_version.unwrap_or(6);
                 let wire = if (4..=5).contains(&ver) { 4 } else { 6 };
                 let obfs = non_empty(p.snell_obfs_mode.as_deref());
                 if wire == 4 && obfs.is_some_and(|m| m.eq_ignore_ascii_case("tls")) {
@@ -1911,7 +1929,16 @@ pub fn render_singbox_json(
     outbounds.push(json!({ "type": "direct", "tag": "direct" }));
 
     let route = if is_global {
-        json!({ "final": title })
+        json!({
+            "auto_detect_interface": true,
+            "default_domain_resolver": "dns-local",
+            "rules": [
+                { "ip_is_private": true, "outbound": "direct" },
+                { "action": "sniff" },
+                { "protocol": "dns", "action": "hijack-dns" }
+            ],
+            "final": title
+        })
     } else {
         json!({
             "auto_detect_interface": true,
@@ -2009,9 +2036,17 @@ pub fn render_singbox_json(
     };
 
     let mut root = Map::new();
-    if !is_global {
-        root.insert(
-            "dns".to_owned(),
+    root.insert(
+        "dns".to_owned(),
+        if is_global {
+            json!({
+                "servers": [
+                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": title },
+                    { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
+                ],
+                "final": "dns-remote"
+            })
+        } else {
             json!({
                 "servers": [
                     { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": title },
@@ -2021,9 +2056,9 @@ pub fn render_singbox_json(
                     { "rule_set": ["geosite-private", "geosite-apple-cn", "geosite-microsoft-cn", "geosite-cn"], "server": "dns-local" }
                 ],
                 "final": "dns-remote"
-            }),
-        );
-    }
+            })
+        },
+    );
     if !wg_endpoints.is_empty() {
         root.insert("endpoints".to_owned(), json!(wg_endpoints));
     }
@@ -2515,68 +2550,78 @@ pub fn render_wireguard_conf(
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
 ) -> String {
+    let wg_endpoints: Vec<(&Node, &Inbound)> = endpoints
+        .iter()
+        .copied()
+        .filter(|(_, inbound)| inbound.protocol == InboundProtocol::Wireguard)
+        .collect();
+    let Some((node, inbound)) = wg_endpoints.first().copied() else {
+        return "# 当前用户未分配 WireGuard 入站节点\n".to_owned();
+    };
     let mut out = String::new();
-    for (node, inbound) in endpoints {
-        if inbound.protocol != InboundProtocol::Wireguard {
-            continue;
-        }
-        let p = &inbound.params;
-        let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
-        let ip = wireguard_client_ip(subnet, user.id, all_users)
-            .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
-        out.push_str(&format!("# Node: {} ({})\n", node.name, inbound.tag));
-        out.push_str("[Interface]\n");
-        out.push_str(&format!("PrivateKey = {}\n", user.wg_private_key));
-        out.push_str(&format!("Address = {ip}\n"));
-        out.push_str("DNS = 1.1.1.1, 8.8.8.8\n");
-        out.push_str(&format!("MTU = {}\n", p.wg_mtu.unwrap_or(1420)));
-        if let Some(awg) = &p.wg_amnezia {
-            out.push_str(&format!("Jc = {}\n", awg.jc));
-            out.push_str(&format!("Jmin = {}\n", awg.jmin));
-            out.push_str(&format!("Jmax = {}\n", awg.jmax));
-            out.push_str(&format!("S1 = {}\n", awg.s1));
-            out.push_str(&format!("S2 = {}\n", awg.s2));
-            if awg.s3 > 0 {
-                out.push_str(&format!("S3 = {}\n", awg.s3));
-            }
-            if awg.s4 > 0 {
-                out.push_str(&format!("S4 = {}\n", awg.s4));
-            }
-            out.push_str(&format!("H1 = {}\n", awg.h1.as_conf_value()));
-            out.push_str(&format!("H2 = {}\n", awg.h2.as_conf_value()));
-            out.push_str(&format!("H3 = {}\n", awg.h3.as_conf_value()));
-            out.push_str(&format!("H4 = {}\n", awg.h4.as_conf_value()));
-            for (k, v) in [
-                ("I1", &awg.i1),
-                ("I2", &awg.i2),
-                ("I3", &awg.i3),
-                ("I4", &awg.i4),
-                ("I5", &awg.i5),
-            ] {
-                if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.push_str(&format!("{k} = {s}\n"));
-                }
-            }
-        }
-        out.push('\n');
-        out.push_str("[Peer]\n");
+    let p = &inbound.params;
+    let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+    let ip = wireguard_client_ip(subnet, user.id, all_users)
+        .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+    out.push_str(&format!("# Node: {} ({})\n", node.name, inbound.tag));
+    if wg_endpoints.len() > 1 {
+        let others: Vec<String> = wg_endpoints[1..]
+            .iter()
+            .map(|(n, ib)| format!("{} ({})", n.name, ib.tag))
+            .collect();
         out.push_str(&format!(
-            "PublicKey = {}\n",
-            p.wg_public_key.as_deref().unwrap_or("")
+            "# Note: WireGuard .conf supports a single [Interface]; skipped {} additional WG inbound(s): {}\n",
+            others.len(),
+            others.join(", ")
         ));
-        out.push_str(&format!(
-            "Endpoint = {}:{}\n",
-            host_port_bracket(&node.public_host),
-            inbound.client_port()
-        ));
-        out.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
-        out.push_str("PersistentKeepalive = 25\n\n");
     }
-    if out.is_empty() {
-        "# 当前用户未分配 WireGuard 入站节点\n".to_owned()
-    } else {
-        out
+    out.push_str("[Interface]\n");
+    out.push_str(&format!("PrivateKey = {}\n", user.wg_private_key));
+    out.push_str(&format!("Address = {ip}\n"));
+    out.push_str("DNS = 1.1.1.1, 8.8.8.8\n");
+    out.push_str(&format!("MTU = {}\n", p.wg_mtu.unwrap_or(1420)));
+    if let Some(awg) = &p.wg_amnezia {
+        out.push_str(&format!("Jc = {}\n", awg.jc));
+        out.push_str(&format!("Jmin = {}\n", awg.jmin));
+        out.push_str(&format!("Jmax = {}\n", awg.jmax));
+        out.push_str(&format!("S1 = {}\n", awg.s1));
+        out.push_str(&format!("S2 = {}\n", awg.s2));
+        if awg.s3 > 0 {
+            out.push_str(&format!("S3 = {}\n", awg.s3));
+        }
+        if awg.s4 > 0 {
+            out.push_str(&format!("S4 = {}\n", awg.s4));
+        }
+        out.push_str(&format!("H1 = {}\n", awg.h1.as_conf_value()));
+        out.push_str(&format!("H2 = {}\n", awg.h2.as_conf_value()));
+        out.push_str(&format!("H3 = {}\n", awg.h3.as_conf_value()));
+        out.push_str(&format!("H4 = {}\n", awg.h4.as_conf_value()));
+        for (k, v) in [
+            ("I1", &awg.i1),
+            ("I2", &awg.i2),
+            ("I3", &awg.i3),
+            ("I4", &awg.i4),
+            ("I5", &awg.i5),
+        ] {
+            if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push_str(&format!("{k} = {s}\n"));
+            }
+        }
     }
+    out.push('\n');
+    out.push_str("[Peer]\n");
+    out.push_str(&format!(
+        "PublicKey = {}\n",
+        p.wg_public_key.as_deref().unwrap_or("")
+    ));
+    out.push_str(&format!(
+        "Endpoint = {}:{}\n",
+        host_port_bracket(&node.public_host),
+        inbound.client_port()
+    ));
+    out.push_str("AllowedIPs = 0.0.0.0/0, ::/0\n");
+    out.push_str("PersistentKeepalive = 25\n");
+    out
 }
 
 #[cfg(test)]
@@ -3290,16 +3335,44 @@ mod tests {
         assert!(preview.wg_conf.contains(&format!("S4 = {}", awg.s4)));
         assert!(preview.uris.iter().any(|u| u.contains("mport=20000")));
 
-        // sing-box 1.14+ typed DNS servers & Hy2 server_ports
+        // sing-box 1.14+ typed DNS servers & Hy2 server_ports，且 AmneziaWG 不应误输出到原生 sing-box
         let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
         assert_eq!(sb["dns"]["servers"][0]["type"], "https");
         assert_eq!(sb["dns"]["servers"][1]["type"], "udp");
         assert!(sb["dns"].get("independent_cache").is_none());
+        assert!(sb.get("endpoints").is_none());
         let obs = sb["outbounds"].as_array().unwrap();
         assert!(obs.iter().any(|o| {
             o["type"] == "hysteria2"
                 && o["server_ports"] == json!(["20000:25000"])
                 && o["hop_interval"] == "30s"
         }));
+
+        // sing-box global 模式仍包含 dns 与 default_domain_resolver
+        let endpoints: Vec<(&Node, &Inbound)> = inbounds.iter().map(|ib| (&nodes[0], ib)).collect();
+        let sb_global: Value = serde_json::from_str(&render_singbox_json(
+            "Dubhe", "global", false, &user, &endpoints, &users,
+        ))
+        .unwrap();
+        assert_eq!(sb_global["route"]["default_domain_resolver"], "dns-local");
+        assert_eq!(sb_global["dns"]["final"], "dns-remote");
+
+        // Clash title 中的逗号/# 字符必须净化，防止破坏 rules / DNS 策略语法
+        let clash_dirty =
+            render_clash_yaml("My,Title#1\nInject", "rule", &user, &endpoints, &users);
+        assert!(clash_dirty.contains("MyTitle1Inject-选择"));
+        assert!(!clash_dirty.contains("My,Title#1"));
+
+        // 多个 WireGuard 入站时 .conf 仅允许输出一个 [Interface] 区块
+        let wg_pair = vec![(&nodes[0], &inbounds[1]), (&nodes[0], &inbounds[1])];
+        let wg_conf = render_wireguard_conf(&user, &wg_pair, &users);
+        assert_eq!(
+            wg_conf
+                .lines()
+                .filter(|line| line.trim() == "[Interface]")
+                .count(),
+            1
+        );
+        assert!(wg_conf.contains("skipped 1 additional WG inbound(s)"));
     }
 }

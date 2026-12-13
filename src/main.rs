@@ -500,11 +500,16 @@ fn build_client(
     }
 }
 
-/// 单进程直启模式：自动初始化/打开本地 SQLite，在进程内拉起控制面 API + 订阅服务，返回直连客户端。
+/// 单进程直启模式：自动初始化/打开本地 SQLite，在进程内拉起控制面 API + 订阅服务，返回直连客户端与优雅清理句柄。
 async fn start_standalone_embedded(
     cfg_path: &Path,
     sub_listen: SocketAddr,
-) -> Result<(PanelClient, tokio::task::JoinHandle<()>)> {
+) -> Result<(
+    PanelClient,
+    Store,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let file_cfg = load_panel_config(cfg_path).ok();
     let db_path = file_cfg
         .as_ref()
@@ -514,6 +519,7 @@ async fn start_standalone_embedded(
         .as_ref()
         .map(|c| c.admin_token.clone())
         .unwrap_or_else(|| generate_secret_token(24));
+    let web_secret_path = file_cfg.as_ref().and_then(|c| c.web_secret_path.clone());
     let sub_tls = file_cfg
         .as_ref()
         .map(|c| {
@@ -528,9 +534,9 @@ async fn start_standalone_embedded(
 
     let store = Store::open(&db_path)?;
     let sync = dubhe_tui::sync::SyncEngine::new(store.clone());
-    let _sync_bg = sync.clone().spawn_background();
+    let sync_bg = sync.clone().spawn_background();
 
-    let state = dubhe_tui::server::ControlState::new(store, sync, admin_token.clone());
+    let state = dubhe_tui::server::ControlState::new(store.clone(), sync, admin_token.clone());
 
     let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let api_addr = api_listener.local_addr()?;
@@ -539,7 +545,11 @@ async fn start_standalone_embedded(
         .with_context(|| format!("standalone 订阅监听绑定失败: {sub_listen}"))?;
 
     let api_router = dubhe_tui::server::build_admin_router(state.clone());
-    let sub_router = dubhe_tui::server::build_subscription_router(state);
+    let sub_router = dubhe_tui::server::build_subscription_router_with_web(
+        state,
+        web_secret_path.as_deref(),
+        sub_tls.is_some(),
+    );
 
     let bg = tokio::spawn(async move {
         let _ = tokio::join!(
@@ -562,7 +572,7 @@ async fn start_standalone_embedded(
     });
 
     let client = PanelClient::new(&format!("http://{api_addr}"), &admin_token)?;
-    Ok((client, bg))
+    Ok((client, store, sync_bg, bg))
 }
 
 #[tokio::main]
@@ -714,8 +724,13 @@ async fn main() -> Result<()> {
             theme,
         }) => {
             if standalone {
-                let (client, _bg) = start_standalone_embedded(&cfg_path, sub_listen).await?;
-                run_tui(client, theme.as_deref()).await?;
+                let (client, store, sync_bg, bg) =
+                    start_standalone_embedded(&cfg_path, sub_listen).await?;
+                let ui_res = run_tui(client, theme.as_deref()).await;
+                sync_bg.abort();
+                bg.abort();
+                store.checkpoint_wal();
+                ui_res?;
             } else {
                 let client = build_client(&cfg_path, server, token)?;
                 run_tui(client, theme.as_deref()).await?;

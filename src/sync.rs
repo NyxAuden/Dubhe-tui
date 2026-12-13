@@ -22,12 +22,15 @@ use crate::models::{
 };
 use crate::node_ops::NodeClient;
 
+type LimitCacheKey = (i64, String, String);
+
 #[derive(Clone)]
 pub struct SyncEngine {
     pub store: Store,
     pub client: NodeClient,
     pub wake: Arc<Notify>,
     node_locks: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
+    pushed_limits: Arc<Mutex<HashMap<LimitCacheKey, (u64, u64)>>>,
 }
 
 impl SyncEngine {
@@ -37,7 +40,15 @@ impl SyncEngine {
             client: NodeClient::new(),
             wake: Arc::new(Notify::new()),
             node_locks: Arc::new(Mutex::new(HashMap::new())),
+            pushed_limits: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn invalidate_node_limits(&self, node_id: i64) {
+        self.pushed_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(nid, _, _), _| *nid != node_id);
     }
 
     fn node_lock(&self, node_id: i64) -> Arc<AsyncMutex<()>> {
@@ -81,6 +92,15 @@ impl SyncEngine {
         let _ = self.store.run_ech_auto_rotations(now.timestamp_millis())?;
 
         let nodes = self.store.list_nodes()?;
+        let live_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
+        self.node_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| live_ids.contains(id));
+        self.pushed_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _, _), _| live_ids.contains(id));
         let mut handles = Vec::new();
         for node in nodes {
             if !node.enabled {
@@ -112,6 +132,7 @@ impl SyncEngine {
 
         // 1. 探测节点健康与运行态统计。
         if let Err(err) = self.client.healthz(&node).await {
+            self.invalidate_node_limits(node.id);
             let msg = err.to_string();
             let _ = self.store.update_node_runtime(
                 node.id,
@@ -206,6 +227,7 @@ impl SyncEngine {
         );
 
         if resp.applied {
+            self.invalidate_node_limits(node.id);
             self.store.set_node_applied_hash(
                 node.id,
                 &compiled.business_hash,
@@ -227,7 +249,7 @@ impl SyncEngine {
         } else {
             let _ = self.store.update_node_runtime(
                 node.id,
-                true,
+                node.online,
                 Some(&resp.message),
                 resp.active_deployment_id.as_deref(),
                 Some(resp.active_revision as i64),
@@ -291,6 +313,7 @@ impl SyncEngine {
         );
 
         if resp.applied {
+            self.invalidate_node_limits(node.id);
             // 将 last_business_hash 钉住为当前数据库编译态哈希（若当前态无法编译则回退快照哈希），
             // 确保后续 10s 后台巡检不会立即覆盖回滚版本，直到管理员显式修改配置或触发手动强同步。
             let pinned_hash = (|| -> Result<String> {
@@ -341,22 +364,56 @@ impl SyncEngine {
             return;
         };
         let now_ms = Utc::now().timestamp_millis();
-        for inbound in inbounds.iter().filter(|i| i.enabled) {
-            for user in users
-                .iter()
-                .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
-            {
-                let quota = user.remaining_bytes().unwrap_or(0);
-                let exp = user
-                    .expires_at_ms
-                    .filter(|v| *v > 0)
-                    .map(|v| v as u64)
-                    .unwrap_or(0);
-                let _ = self
-                    .client
-                    .set_user_limits(node, &inbound.tag, &user.username, Some(quota), Some(exp))
-                    .await;
+        let mut dirty = Vec::new();
+        {
+            let cache = self.pushed_limits.lock().unwrap_or_else(|e| e.into_inner());
+            for inbound in inbounds.iter().filter(|i| i.enabled) {
+                for user in users
+                    .iter()
+                    .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
+                {
+                    let quota = user.remaining_bytes().unwrap_or(0);
+                    let exp = user
+                        .expires_at_ms
+                        .filter(|v| *v > 0)
+                        .map(|v| v as u64)
+                        .unwrap_or(0);
+                    let key = (node.id, inbound.tag.clone(), user.username.clone());
+                    if cache.get(&key) != Some(&(quota, exp)) {
+                        dirty.push((key, quota, exp));
+                    }
+                }
             }
+        }
+        if dirty.is_empty() {
+            return;
+        }
+        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+        let mut handles = Vec::with_capacity(dirty.len());
+        for (key, quota, exp) in dirty {
+            let permit = match sem.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => break,
+            };
+            let client = self.client.clone();
+            let node = node.clone();
+            let cache = Arc::clone(&self.pushed_limits);
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                if client
+                    .set_user_limits(&node, &key.1, &key.2, Some(quota), Some(exp))
+                    .await
+                    .is_ok()
+                {
+                    cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, (quota, exp));
+                }
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
         }
     }
 
@@ -451,41 +508,63 @@ impl SyncEngine {
         Ok(BatchActionResult { affected, errors })
     }
 
-    /// 聚合全集群全部在线节点的活跃连接列表。
+    /// 并发聚合全集群全部在线节点的活跃连接列表（避免单台离线节点串联放大超时）。
     pub async fn list_cluster_connections(&self) -> Result<Vec<ClusterConnection>> {
         let nodes = self.store.list_nodes()?;
-        let mut out = Vec::new();
+        let mut handles = Vec::new();
         for node in nodes.into_iter().filter(|n| n.enabled) {
-            if let Ok(conns) = self.client.connections(&node).await {
-                for conn in conns {
-                    out.push(ClusterConnection {
-                        node_id: node.id,
-                        node_name: node.name.clone(),
-                        conn,
-                    });
+            let client = self.client.clone();
+            handles.push(tokio::spawn(async move {
+                let mut rows = Vec::new();
+                if let Ok(conns) = client.connections(&node).await {
+                    for conn in conns {
+                        rows.push(ClusterConnection {
+                            node_id: node.id,
+                            node_name: node.name.clone(),
+                            conn,
+                        });
+                    }
                 }
+                rows
+            }));
+        }
+        let mut out = Vec::new();
+        for h in handles {
+            if let Ok(rows) = h.await {
+                out.extend(rows);
             }
         }
         Ok(out)
     }
 
-    /// 跨全集群强制踢出某个用户当前所有活跃连接。
+    /// 跨全集群并发强制踢出某个用户当前所有活跃连接。
     pub async fn kick_user(&self, username: &str) -> Result<usize> {
         let nodes = self.store.list_nodes()?;
-        let mut kicked = 0usize;
+        let mut handles = Vec::new();
         for node in nodes.into_iter().filter(|n| n.enabled) {
-            if let Ok(conns) = self.client.connections(&node).await {
-                for conn in conns {
-                    if conn.user.as_deref() == Some(username)
-                        && self
-                            .client
-                            .close_connection(&node, conn.id)
-                            .await
-                            .unwrap_or(false)
-                    {
-                        kicked += 1;
+            let client = self.client.clone();
+            let target_user = username.to_owned();
+            handles.push(tokio::spawn(async move {
+                let mut count = 0usize;
+                if let Ok(conns) = client.connections(&node).await {
+                    for conn in conns {
+                        if conn.user.as_deref() == Some(target_user.as_str())
+                            && client
+                                .close_connection(&node, conn.id)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            count += 1;
+                        }
                     }
                 }
+                count
+            }));
+        }
+        let mut kicked = 0usize;
+        for h in handles {
+            if let Ok(n) = h.await {
+                kicked += n;
             }
         }
         let _ = self.store.record_event(
