@@ -145,6 +145,42 @@ pub fn render_terminal_qr(content: &str) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// 将任意 URL / 文本渲染为矢量 SVG 二维码（带白色安静区，深浅主题下皆可清晰扫码）。
+pub fn render_svg_qr(content: &str) -> Result<String> {
+    if content.is_empty() || content.len() > 2048 {
+        bail!("二维码内容长度必须在 1..=2048 字节之间");
+    }
+    let code =
+        QrCode::new(content.as_bytes()).map_err(|e| anyhow::anyhow!("二维码编码失败: {e}"))?;
+    let width = code.width();
+    let colors = code.to_colors();
+    let pad = 2usize;
+    let total = width + pad * 2;
+
+    let mut path = String::with_capacity(width * width * 6);
+    for y in 0..width {
+        let mut x = 0;
+        while x < width {
+            if colors[y * width + x] == Color::Dark {
+                let start = x;
+                while x < width && colors[y * width + x] == Color::Dark {
+                    x += 1;
+                }
+                let run = x - start;
+                let px = start + pad;
+                let py = y + pad;
+                path.push_str(&format!("M{px},{py}h{run}v1h-{run}z"));
+            } else {
+                x += 1;
+            }
+        }
+    }
+
+    Ok(format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {total} {total}\" shape-rendering=\"crispEdges\" role=\"img\" aria-label=\"QR Code\"><rect width=\"{total}\" height=\"{total}\" fill=\"#ffffff\"/><path d=\"{path}\" fill=\"#0f172a\"/></svg>"
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +203,10 @@ mod tests {
         let lines = render_terminal_qr("https://sub.example.com/sub/test-token").unwrap();
         assert!(lines.len() >= 10);
         assert!(lines.iter().all(|l| !l.is_empty()));
+        let svg = render_svg_qr("https://sub.example.com/sub/test-token").unwrap();
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.contains("<path d=\"M"));
+        assert!(svg.ends_with("</svg>"));
+        assert!(render_svg_qr("").is_err());
     }
 }

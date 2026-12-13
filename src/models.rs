@@ -864,6 +864,14 @@ pub struct CreateUserRequest {
     pub reset_day: Option<u8>,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct UpdateUserRequest {
     pub note: Option<String>,
@@ -871,7 +879,9 @@ pub struct UpdateUserRequest {
     pub allowed_groups: Option<Vec<String>>,
     pub quota_bytes: Option<i64>,
     /// `Some(Some(ms))` 设置到期时间；`Some(None)` 设为永不过期；`None` 不变。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub expires_at_ms: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub reset_day: Option<Option<u8>>,
 }
 

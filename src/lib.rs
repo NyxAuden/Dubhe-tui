@@ -17,3 +17,4 @@ pub mod subscription;
 pub mod sync;
 pub mod tls;
 pub mod tui;
+pub mod web;

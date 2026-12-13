@@ -43,6 +43,9 @@ struct PanelConfigFile {
     sub_tls_cert: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sub_tls_key: Option<PathBuf>,
+    /// 可选：在对外订阅 HTTPS 端口挂载 WebUI 的随机隐藏路径（如 `p/K9x...`，留空则仅挂管理口）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    web_secret_path: Option<String>,
 }
 
 fn default_sub_base() -> String {
@@ -121,6 +124,9 @@ enum Commands {
         db: Option<PathBuf>,
         #[arg(long, env = "DUBHE_TUI_TOKEN")]
         token: Option<String>,
+        /// 可选：在订阅 HTTPS 端口启用 WebUI 的随机隐藏路径（至少 8 字符，如 `p/K9x...`）
+        #[arg(long, env = "DUBHE_TUI_WEB_SECRET_PATH")]
+        web_secret_path: Option<String>,
     },
     /// 在远端 dubhe VPS 上启动轻量节点代理（安全桥接回环 Admin API 与 SIGHUP 原子部署）
     Agent {
@@ -598,6 +604,7 @@ async fn main() -> Result<()> {
                 sub_base_url: sub_base_url.clone(),
                 sub_tls_cert: None,
                 sub_tls_key: None,
+                web_secret_path: None,
             };
             let store = Store::open(&db_path)?;
             store.save_settings(&AppSettings {
@@ -626,6 +633,7 @@ async fn main() -> Result<()> {
             sub_tls_key,
             db,
             token,
+            web_secret_path,
         }) => {
             let file_cfg = load_panel_config(&cfg_path).ok();
             let api_addr: SocketAddr = match api_listen {
@@ -658,8 +666,10 @@ async fn main() -> Result<()> {
                 .ok_or_else(|| {
                     anyhow::anyhow!("缺少 admin_token（请先执行 dubhe-tui init 或传 --token）")
                 })?;
+            let web_path = web_secret_path
+                .or_else(|| file_cfg.as_ref().and_then(|c| c.web_secret_path.clone()));
             let store = Store::open(&db_path)?;
-            run_server(api_addr, sub_addr, sub_tls, admin_token, store).await?;
+            run_server(api_addr, sub_addr, sub_tls, admin_token, store, web_path).await?;
         }
         Some(Commands::Agent {
             listen,

@@ -8,9 +8,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use axum::extract::{ConnectInfo, FromRequestParts, Path as AxumPath, Query, State};
+use axum::extract::{ConnectInfo, Extension, FromRequestParts, Path as AxumPath, Query, State};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
@@ -39,6 +39,64 @@ use crate::subscription::{
 };
 use crate::sync::SyncEngine;
 use crate::tls::{TlsIdentity, serve_router_maybe_tls_with_shutdown, shutdown_signal};
+use crate::web::{self, normalize_web_secret_path};
+
+const SESSION_COOKIE_NAME: &str = "dubhe_session";
+const SESSION_TTL: Duration = Duration::from_secs(24 * 3600);
+const MAX_WEB_SESSIONS: usize = 256;
+
+/// WebUI 内存会话存储（256-bit 随机令牌 + 24 小时滑动过期 + 上限淘汰）。
+#[derive(Clone, Default)]
+pub struct WebSessionStore {
+    sessions: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl WebSessionStore {
+    pub fn create(&self) -> String {
+        let now = Instant::now();
+        let sid = generate_secret_token(32);
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, ts| now.duration_since(*ts) < SESSION_TTL);
+        if guard.len() >= MAX_WEB_SESSIONS
+            && let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+        {
+            guard.remove(&oldest_key);
+        }
+        guard.insert(sid.clone(), now);
+        sid
+    }
+
+    pub fn validate_and_touch(&self, sid: &str) -> bool {
+        if sid.is_empty() || sid.len() > 128 {
+            return false;
+        }
+        let now = Instant::now();
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = guard.get_mut(sid) {
+            if now.duration_since(*ts) < SESSION_TTL {
+                *ts = now;
+                return true;
+            }
+            guard.remove(sid);
+        }
+        false
+    }
+
+    pub fn revoke(&self, sid: &str) {
+        let mut guard = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(sid);
+    }
+}
+
+/// WebUI 挂载上下文（区分管理口根路径 `/` 与公网订阅口隐藏路径 `/<secret>/` 的 Cookie 作用域与 Secure 标志）。
+#[derive(Clone, Debug)]
+pub struct WebMountContext {
+    pub cookie_path: String,
+    pub cookie_secure: bool,
+}
 
 /// 订阅接口每 IP 固定时间窗限流器（防止恶意枚举 Token 或高频刷爆 CPU）。
 #[derive(Clone)]
@@ -101,6 +159,7 @@ pub struct ControlState {
     pub admin_token: Arc<String>,
     pub sub_limiter: SubRateLimiter,
     pub admin_auth_limiter: SubRateLimiter,
+    pub sessions: WebSessionStore,
 }
 
 impl ControlState {
@@ -111,6 +170,7 @@ impl ControlState {
             admin_token: Arc::new(admin_token),
             sub_limiter: SubRateLimiter::new(60, Duration::from_secs(60)),
             admin_auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
+            sessions: WebSessionStore::default(),
         }
     }
 
@@ -166,9 +226,27 @@ impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
     }
 }
 
-/// 构造控制平面管理 API 路由（仅暴露 `/api/v1/*` 与 `/metrics`，全部需 Bearer token）。
+/// 构造控制平面管理 API + WebUI 路由（默认挂载于管理监听口 `/`）。
 pub fn build_admin_router(state: ControlState) -> Router {
+    build_admin_router_with_mount(
+        state,
+        WebMountContext {
+            cookie_path: "/".to_owned(),
+            cookie_secure: false,
+        },
+    )
+}
+
+/// 构造带挂载上下文的控制平面管理 API + WebUI 路由（同时复用于管理口 `/` 与公网隐藏路径 `/<secret>/`）。
+pub fn build_admin_router_with_mount(state: ControlState, mount: WebMountContext) -> Router {
     Router::new()
+        .route("/", get(web::serve_index))
+        .route("/assets/app.css", get(web::serve_css))
+        .route("/assets/app.js", get(web::serve_js))
+        .route("/api/v1/auth/login", post(api_auth_login))
+        .route("/api/v1/auth/logout", post(api_auth_logout))
+        .route("/api/v1/auth/session", get(api_auth_session))
+        .route("/api/v1/qr.svg", get(api_qr_svg))
         .route("/metrics", get(api_metrics))
         .route("/api/v1/health", get(api_health))
         .route("/api/v1/overview", get(api_overview))
@@ -239,6 +317,7 @@ pub fn build_admin_router(state: ControlState) -> Router {
         .route("/api/v1/events", get(api_list_events))
         .route("/api/v1/certs/self-signed", post(api_cert_self_signed))
         .route("/api/v1/certs/status", get(api_cert_status))
+        .layer(Extension(mount))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             admin_auth_rate_limit,
@@ -266,6 +345,35 @@ async fn admin_auth_rate_limit(
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
         return resp;
     }
+
+    // CSRF 防护：非 Bearer（即浏览器 Cookie 会话或登录）的状态变更请求必须携带自定义头 `X-Requested-With: dubhe-web`。
+    let is_mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+    );
+    if is_mutating && req.uri().path().starts_with("/api/v1/") {
+        let has_bearer = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| extract_bearer(Some(raw)))
+            .is_some();
+        if !has_bearer {
+            let xrw = req
+                .headers()
+                .get("x-requested-with")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !xrw.eq_ignore_ascii_case("dubhe-web") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "missing X-Requested-With header" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let resp = next.run(req).await;
     if resp.status() == StatusCode::UNAUTHORIZED {
         state.admin_auth_limiter.record_failure(&ip);
@@ -275,10 +383,34 @@ async fn admin_auth_rate_limit(
 
 /// 构造对外 HTTP 订阅路由（独立监听端口，仅暴露 `/sub/{token}`，其他路径与无效令牌统一返回中性 404，防主动探测识别）。
 pub fn build_subscription_router(state: ControlState) -> Router {
-    Router::new()
+    build_subscription_router_with_web(state, None, false)
+}
+
+/// 构造对外订阅路由，并在显式配置 `web_secret_path` 时于 `/<web_secret_path>/` 挂载隐蔽 WebUI。
+///
+/// 未配置或访问任意非匹配路径（含 `/`、`/admin`、`/api/v1/*`）均统一返回中性 404，不泄露面板指纹。
+pub fn build_subscription_router_with_web(
+    state: ControlState,
+    web_secret_path: Option<&str>,
+    sub_https: bool,
+) -> Router {
+    let mut router: Router<()> = Router::new()
         .route("/sub/{token}", get(handle_subscription))
         .fallback(handle_sub_not_found)
-        .with_state(state)
+        .with_state(state.clone());
+    if let Some(prefix) = web_secret_path
+        && let Ok(clean) = normalize_web_secret_path(prefix)
+    {
+        let mount = WebMountContext {
+            cookie_path: format!("/{clean}/"),
+            cookie_secure: sub_https,
+        };
+        let nested = build_admin_router_with_mount(state, mount);
+        router = router
+            .route(&format!("/{clean}/"), get(web::serve_index))
+            .nest(&format!("/{clean}"), nested);
+    }
+    router
 }
 
 async fn handle_sub_not_found() -> Response {
@@ -290,14 +422,24 @@ async fn handle_sub_not_found() -> Response {
     resp
 }
 
-/// 同时启动控制平面 API、订阅 HTTP/HTTPS 服务与后台同步引擎，支持 SIGTERM/SIGINT 优雅停机与 SQLite WAL checkpoint。
+/// 同时启动控制平面 API/WebUI、订阅 HTTP/HTTPS 服务与后台同步引擎，支持 SIGTERM/SIGINT 优雅停机与 SQLite WAL checkpoint。
 pub async fn run_server(
     api_listen: SocketAddr,
     sub_listen: SocketAddr,
     sub_tls: Option<TlsIdentity>,
     admin_token: String,
     store: Store,
+    web_secret_path: Option<String>,
 ) -> Result<()> {
+    let normalized_web_path = match web_secret_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => Some(normalize_web_secret_path(raw)?),
+        None => None,
+    };
+
     let sync = SyncEngine::new(store.clone());
     let bg = sync.clone().spawn_background();
 
@@ -314,11 +456,16 @@ pub async fn run_server(
         %api_listen,
         %sub_listen,
         sub_https = sub_tls.is_some(),
-        "dubhe-tui 控制面与订阅服务已启动"
+        web_hidden_mount = normalized_web_path.is_some(),
+        "dubhe-tui 控制面、WebUI 与订阅服务已启动"
     );
 
     let api_router = build_admin_router(state.clone());
-    let sub_router = build_subscription_router(state);
+    let sub_router = build_subscription_router_with_web(
+        state,
+        normalized_web_path.as_deref(),
+        sub_tls.is_some(),
+    );
 
     let (stop_tx, stop_rx_api) = tokio::sync::watch::channel(false);
     let stop_rx_sub = stop_tx.subscribe();
@@ -494,18 +641,133 @@ async fn handle_subscription(
 
 type ApiErr = (StatusCode, Json<Value>);
 
+fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.trim() == SESSION_COOKIE_NAME
+            {
+                let sid = v.trim();
+                if !sid.is_empty() {
+                    return Some(sid.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 fn auth(headers: &HeaderMap, state: &ControlState) -> Result<(), ApiErr> {
     let raw = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
     if extract_bearer(raw).is_some_and(|t| constant_time_eq(t, &state.admin_token)) {
-        Ok(())
-    } else {
-        Err((
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "error": "unauthorized" })),
-        ))
+        return Ok(());
     }
+    if let Some(sid) = extract_session_cookie(headers)
+        && state.sessions.validate_and_touch(&sid)
+    {
+        return Ok(());
+    }
+    Err((
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "unauthorized" })),
+    ))
+}
+
+#[derive(Deserialize)]
+struct LoginReq {
+    token: String,
+}
+
+fn build_session_cookie(
+    value: &str,
+    max_age: u64,
+    mount: &WebMountContext,
+    headers: &HeaderMap,
+) -> String {
+    let forwarded_https = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let secure_attr = if mount.cookie_secure || forwarded_https {
+        "; Secure"
+    } else {
+        ""
+    };
+    format!(
+        "{SESSION_COOKIE_NAME}={value}; Path={}; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure_attr}",
+        mount.cookie_path
+    )
+}
+
+async fn api_auth_login(
+    State(state): State<ControlState>,
+    Extension(mount): Extension<WebMountContext>,
+    headers: HeaderMap,
+    Json(req): Json<LoginReq>,
+) -> Result<Response, ApiErr> {
+    if !constant_time_eq(req.token.trim(), &state.admin_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid admin token" })),
+        ));
+    }
+    let sid = state.sessions.create();
+    let cookie = build_session_cookie(&sid, SESSION_TTL.as_secs(), &mount, &headers);
+    let mut resp = (StatusCode::OK, Json(json!({ "authenticated": true }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
+}
+
+async fn api_auth_logout(
+    State(state): State<ControlState>,
+    Extension(mount): Extension<WebMountContext>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sid) = extract_session_cookie(&headers) {
+        state.sessions.revoke(&sid);
+    }
+    let cookie = build_session_cookie("", 0, &mount, &headers);
+    let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&cookie) {
+        resp.headers_mut().insert(header::SET_COOKIE, hv);
+    }
+    resp
+}
+
+async fn api_auth_session(State(state): State<ControlState>, headers: HeaderMap) -> Json<Value> {
+    let authenticated = auth(&headers, &state).is_ok();
+    Json(json!({ "authenticated": authenticated }))
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    text: String,
+}
+
+async fn api_qr_svg(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(q): Query<QrQuery>,
+) -> Result<Response, ApiErr> {
+    auth(&headers, &state)?;
+    let svg = crate::format::render_svg_qr(&q.text).map_err(bad_req)?;
+    let mut resp = (StatusCode::OK, svg).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(resp)
 }
 
 fn bad_req(err: anyhow::Error) -> ApiErr {
@@ -1475,5 +1737,251 @@ mod tests {
         assert!(!limiter.is_blocked("198.51.100.2"));
         limiter.record_failure("198.51.100.2");
         assert!(limiter.is_blocked("198.51.100.2"));
+    }
+
+    #[test]
+    fn web_session_store_lifecycle_and_revocation() {
+        let store = WebSessionStore::default();
+        assert!(!store.validate_and_touch(""));
+        assert!(!store.validate_and_touch("nonexistent"));
+        let sid = store.create();
+        assert!(sid.len() >= 32);
+        assert!(store.validate_and_touch(&sid));
+        store.revoke(&sid);
+        assert!(!store.validate_and_touch(&sid));
+    }
+
+    #[test]
+    fn update_user_request_distinguishes_null_vs_omitted_double_option() {
+        let omitted: UpdateUserRequest = serde_json::from_str(r#"{"note":"hi"}"#).unwrap();
+        assert!(omitted.expires_at_ms.is_none());
+        assert!(omitted.reset_day.is_none());
+
+        let cleared: UpdateUserRequest =
+            serde_json::from_str(r#"{"expires_at_ms":null,"reset_day":null}"#).unwrap();
+        assert_eq!(cleared.expires_at_ms, Some(None));
+        assert_eq!(cleared.reset_day, Some(None));
+
+        let set_val: UpdateUserRequest =
+            serde_json::from_str(r#"{"expires_at_ms":1799999999000,"reset_day":22}"#).unwrap();
+        assert_eq!(set_val.expires_at_ms, Some(Some(1_799_999_999_000)));
+        assert_eq!(set_val.reset_day, Some(Some(22)));
+    }
+
+    async fn send_in_memory_http(
+        router: Router,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, HashMap<String, String>, String) {
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto::Builder as HyperBuilder;
+        use hyper_util::service::TowerToHyperService;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (mut client_io, server_io) = tokio::io::duplex(65_536);
+        let peer: SocketAddr = "203.0.113.42:40000".parse().unwrap();
+        let conn_router = router.layer(axum::middleware::from_fn(
+            move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                req.extensions_mut().insert(ConnectInfo(peer));
+                next.run(req).await
+            },
+        ));
+        let srv = tokio::spawn(async move {
+            let service = TowerToHyperService::new(conn_router);
+            let _ = HyperBuilder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+
+        let payload = body.unwrap_or("");
+        let mut raw_req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: {}\r\n",
+            payload.len()
+        );
+        for (k, v) in extra_headers {
+            raw_req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw_req.push_str("\r\n");
+        raw_req.push_str(payload);
+
+        client_io.write_all(raw_req.as_bytes()).await.unwrap();
+        client_io.flush().await.unwrap();
+
+        let mut raw_resp = Vec::new();
+        client_io.read_to_end(&mut raw_resp).await.unwrap();
+        let _ = srv.await;
+
+        let text = String::from_utf8_lossy(&raw_resp).into_owned();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().unwrap_or("");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+            }
+        }
+        (status, headers, resp_body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn hidden_web_mount_preserves_stealth_404_and_enforces_csrf_and_cookie_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("test.db")).unwrap();
+        let sync = SyncEngine::new(store.clone());
+        let token = "SuperSecretAdminToken123456";
+        let state = ControlState::new(store, sync, token.to_owned());
+
+        let router = build_subscription_router_with_web(state, Some("p/x9k2m7p4q8"), true);
+
+        // 1. 隐身校验：非隐藏路径统一中性 404
+        for p in [
+            "/",
+            "/admin",
+            "/login",
+            "/api/v1/health",
+            "/p/wrongpath999/",
+        ] {
+            let (status, _, body) = send_in_memory_http(router.clone(), "GET", p, &[], None).await;
+            assert_eq!(status, 404, "path {p} must 404");
+            assert_eq!(body, "404 page not found\n");
+        }
+
+        // 2. 隐藏路径无尾斜杠自动 308 补齐
+        let (status, headers, _) =
+            send_in_memory_http(router.clone(), "GET", "/p/x9k2m7p4q8", &[], None).await;
+        assert_eq!(status, 308);
+        assert_eq!(
+            headers.get("location").map(String::as_str),
+            Some("/p/x9k2m7p4q8/")
+        );
+
+        // 3. 隐藏路径入口与静态资源返回 200 且附带严格安全响应头
+        let (status, headers, body) =
+            send_in_memory_http(router.clone(), "GET", "/p/x9k2m7p4q8/", &[], None).await;
+        assert_eq!(status, 200);
+        assert!(headers.contains_key("content-security-policy"));
+        assert!(body.contains("Dubhe Console"));
+
+        let (status, _, body) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/assets/app.js",
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("dubhe-web"));
+
+        // 4. CSRF 拦截：不带 X-Requested-With 的非 Bearer 变更请求返回 403
+        let login_json = serde_json::to_string(&json!({ "token": token })).unwrap();
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/p/x9k2m7p4q8/api/v1/auth/login",
+            &[("Content-Type", "application/json")],
+            Some(&login_json),
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 5. 错误 Token 返回 401
+        let bad_json = serde_json::to_string(&json!({ "token": "wrong-token" })).unwrap();
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/p/x9k2m7p4q8/api/v1/auth/login",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Requested-With", "dubhe-web"),
+            ],
+            Some(&bad_json),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // 6. 正确登录下发 HttpOnly + SameSite=Strict + Secure + 隔离 Path Cookie
+        let (status, headers, _) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/p/x9k2m7p4q8/api/v1/auth/login",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Requested-With", "dubhe-web"),
+            ],
+            Some(&login_json),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let set_cookie = headers.get("set-cookie").unwrap().clone();
+        assert!(set_cookie.contains("dubhe_session="));
+        assert!(set_cookie.contains("Path=/p/x9k2m7p4q8/"));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("Secure"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
+
+        // 7. Cookie 可访问管理接口与 SVG 二维码接口
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/api/v1/health",
+            &[("Cookie", &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let (status, _, qr_body) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/api/v1/qr.svg?text=https://example.com",
+            &[("Cookie", &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(qr_body.contains("<svg") && qr_body.contains("<path"));
+
+        // 8. Bearer 模式保持向后兼容（TUI/CLI 无需 X-Requested-With）
+        let bearer = format!("Bearer {token}");
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/p/x9k2m7p4q8/api/v1/inbounds/keygen",
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 9. 登出后 Cookie 立即失效
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/p/x9k2m7p4q8/api/v1/auth/logout",
+            &[("X-Requested-With", "dubhe-web"), ("Cookie", &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/api/v1/health",
+            &[("Cookie", &cookie_pair)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
     }
 }

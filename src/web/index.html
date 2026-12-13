@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Dubhe Control Plane</title>
+  <link rel="stylesheet" href="./assets/app.css">
+</head>
+<body>
+  <!-- 登录视图 -->
+  <div id="login-view" class="login-shell hidden">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+        </div>
+        <div>
+          <h1>Dubhe Console</h1>
+          <p class="muted">多节点代理控制平面与订阅中心</p>
+        </div>
+      </div>
+
+      <form id="login-form" class="stack-md" autocomplete="off">
+        <label class="field">
+          <span>管理员 Token</span>
+          <div class="input-group">
+            <input id="login-token" type="password" placeholder="输入 panel.toml 中的 admin_token" required autofocus>
+            <button type="button" id="toggle-token-vis" class="btn btn-ghost btn-sm" aria-label="切换显示">显示</button>
+          </div>
+        </label>
+        <div id="login-error" class="alert alert-danger hidden" role="alert"></div>
+        <button type="submit" id="login-submit" class="btn btn-primary btn-block">登录控制台</button>
+      </form>
+
+      <div class="login-footer">
+        <span>HttpOnly 会话认证 · 防爆破保护</span>
+        <button type="button" class="btn btn-ghost btn-sm theme-toggle" aria-label="切换主题">切换主题</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 主控制台布局 -->
+  <div id="app-shell" class="app-shell hidden">
+    <div id="sidebar-backdrop" class="sidebar-backdrop hidden"></div>
+
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-head">
+        <div class="brand-inline">
+          <div class="brand-mark brand-mark-sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
+              <polygon points="12 2 22 8.5 22 15.5 12 22 2 15.5 2 8.5 12 2"></polygon>
+              <circle cx="12" cy="12" r="3"></circle>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">Dubhe</div>
+            <div id="sidebar-subtitle" class="brand-sub">Control Plane</div>
+          </div>
+        </div>
+        <button type="button" id="sidebar-close" class="btn btn-icon mobile-only" aria-label="关闭导航">✕</button>
+      </div>
+
+      <nav class="nav-list" aria-label="主导航">
+        <button type="button" class="nav-item active" data-tab="dashboard">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="9" rx="1.5"></rect><rect x="14" y="3" width="7" height="5" rx="1.5"></rect><rect x="14" y="12" width="7" height="9" rx="1.5"></rect><rect x="3" y="16" width="7" height="5" rx="1.5"></rect></svg>
+          <span>总览仪表盘</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="nodes">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="2" y="3" width="20" height="7" rx="2"></rect><rect x="2" y="14" width="20" height="7" rx="2"></rect><circle cx="6" cy="6.5" r="1"></circle><circle cx="6" cy="17.5" r="1"></circle></svg>
+          <span>节点管理</span>
+          <span id="nav-badge-nodes" class="nav-badge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="inbounds">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 12h16"></path><path d="m14 6 6 6-6 6"></path><circle cx="6" cy="6" r="2"></circle><circle cx="6" cy="18" r="2"></circle></svg>
+          <span>入站协议</span>
+          <span id="nav-badge-inbounds" class="nav-badge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="users">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"></path><circle cx="9" cy="7" r="4"></circle><path d="M22 21v-2a4 4 0 0 0-3-3.87"></path><path d="M16 3.13a4 4 0 0 1 0 7.75"></path></svg>
+          <span>用户与订阅</span>
+          <span id="nav-badge-users" class="nav-badge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="connections">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M22 12h-4l-3 9L9 3l-3 9H2"></path></svg>
+          <span>实时连接</span>
+          <span id="nav-badge-conns" class="nav-badge">0</span>
+        </button>
+        <button type="button" class="nav-item" data-tab="settings">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"></path></svg>
+          <span>系统与审计</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <div class="live-status">
+          <span id="live-dot" class="dot dot-ok"></span>
+          <span id="live-label">自动刷新: 10s</span>
+        </div>
+        <div class="sidebar-actions">
+          <button type="button" class="btn btn-ghost btn-sm theme-toggle" title="切换深/浅主题">主题</button>
+          <button type="button" id="btn-logout" class="btn btn-ghost btn-sm">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="sidebar-open" class="btn btn-icon mobile-only" aria-label="打开导航">☰</button>
+          <div>
+            <h2 id="page-title">总览仪表盘</h2>
+            <p id="page-desc" class="muted">实时运行态、流量趋势与安全审计</p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <label class="auto-refresh-toggle" title="每 10 秒自动轮询刷新">
+            <input type="checkbox" id="chk-auto-refresh" checked>
+            <span>自动刷新</span>
+          </label>
+          <button type="button" id="btn-sync-all" class="btn btn-secondary btn-sm">全量同步</button>
+          <button type="button" id="btn-refresh" class="btn btn-primary btn-sm">刷新</button>
+        </div>
+      </header>
+
+      <main id="main-content" class="content">
+        <!-- 动态渲染当前页面 -->
+      </main>
+    </div>
+  </div>
+
+  <!-- 通用弹窗容器 -->
+  <div id="modal-root" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div id="modal-dialog" class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-title">对话框</h3>
+        <button type="button" id="modal-close" class="btn btn-icon" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-foot" class="modal-foot hidden"></div>
+    </div>
+  </div>
+
+  <!-- Toast 通知栈 -->
+  <div id="toast-root" class="toast-stack" aria-live="polite"></div>
+
+  <script src="./assets/app.js" defer></script>
+</body>
+</html>

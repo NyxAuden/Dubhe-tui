@@ -2,7 +2,7 @@
 
 # dubhe-tui
 
-**面向 [`Dubhe`](https://github.com/NyxAuden/Dubhe) 代理内核的多节点控制面、HTTPS 订阅服务、远端 Agent 与全异步终端 TUI**
+**面向 [`Dubhe`](https://github.com/NyxAuden/Dubhe) 代理内核的多节点控制面、单二进制内嵌 WebUI、HTTPS 订阅服务、远端 Agent 与全异步终端 TUI**
 
 *Single Rust binary · Embedded SQLite WAL · Zero external database · Full Dubhe Schema v2 parity.*
 
@@ -39,7 +39,12 @@
   - 其他共享 CDN（Fastly / CloudFront / Akamai / Netlify / Imperva 等）**自动降权**保留作为偏远地区兜底。
 - **服务端原生防偷流量**：编译 REALITY 入站时自动开启 Dubhe 的 `strict_fallback_sni: true`，拒绝非白名单 SNI 的盲转回落；创建入站填 `auto` 即自动避重优选当前节点实测最近的目标。
 
-### 4. 多格式现代客户端 URL 订阅引擎 (`/sub/{token}`)
+### 4. 单二进制内嵌零构建 WebUI（双模式隐身挂载）
+- **零外部前端依赖**：`include_str!` 将深/浅双主题响应式控制台直接编译进单二进制，内置 7/30 天 SVG 流量趋势图、矢量 SVG 二维码（`/api/v1/qr.svg`）、实时节点日志终端、部署回滚、REALITY 探测、17 种协议入站表单 + 一键密钥生成与用户批量运维。
+- **双模式隐身入口**：默认挂载于管理口（`127.0.0.1:9190/`）；配置 `web_secret_path`（`panel.toml` 或 `--web-secret-path`）后可在公网 HTTPS 订阅口 `/<secret>/` 隐身开放，其余任意路径（含 `/`、`/admin`、`/login`、`/api/v1/*`）仍统一返回中性 `404 page not found`。
+- **生产级浏览器安全加固**：沿用 `admin_token` 登录换取 256-bit `HttpOnly; SameSite=Strict; Secure`（HTTPS）路径隔离 Cookie，内置严格 CSP、防爆破限流与 `X-Requested-With: dubhe-web` CSRF 拦截，同时保持 `Authorization: Bearer` 100% 向后兼容。
+
+### 5. 多格式现代客户端 URL 订阅引擎 (`/sub/{token}`)
 - 根据 `User-Agent` 或 `?format=` 自动输出 **Clash / Mihomo (FlClash / Clash Verge Rev)**、**sing-box 1.12+**、**Anywhere AJSON**、**Xray JSON**、**Base64 / Raw URI** 与 **WireGuard `.conf`**。
 - 吸收活跃开源分流与防泄露最佳实践：Clash/Mihomo 内置 `fake-ip` + 代理 DNS 隔离（`#{select_group}` / `#DIRECT`）+ MetaCubeX 二进制 `.mrs` 规则集；sing-box 1.12+ 原生顶层 `endpoints[]` WireGuard + `default_domain_resolver` + `.srs` 规则集。
 - 标准 `Subscription-Userinfo`、`Profile-Title: base64:...`、`Profile-Update-Interval` 响应头，内置每 IP 限流（`429`）与拉取审计日志。
@@ -123,11 +128,12 @@ cargo build --locked --release --bin dubhe-tui
 ```bash
 dubhe-tui init --sub-base-url https://sub.example.com:8443
 
-# 原生 Rustls HTTPS 订阅（无需额外部署反代；也支持纯 HTTP 配合 Caddy/Nginx）
+# 原生 Rustls HTTPS 订阅 + 公网隐藏路径 WebUI（可选 --web-secret-path）
 dubhe-tui serve \
   --sub-listen [::]:8443 \
   --sub-tls-cert /etc/dubhe/certs/fullchain.pem \
-  --sub-tls-key /etc/dubhe/certs/privkey.pem
+  --sub-tls-key /etc/dubhe/certs/privkey.pem \
+  --web-secret-path p/your-random-secret-path
 ```
 
 ### 3. 启动交互式终端 TUI
