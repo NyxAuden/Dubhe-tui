@@ -543,14 +543,7 @@ async fn handle_subscription(
     let fmt = SubFormat::resolve(query.format.as_deref(), Some(ua));
 
     if !state.sub_limiter.allow(&client_ip) {
-        let _ = state.store.record_sub_access(
-            None,
-            "rate_limited",
-            &client_ip,
-            ua,
-            fmt.as_str(),
-            StatusCode::TOO_MANY_REQUESTS.as_u16(),
-        );
+        // 被限流的请求直接快速返回 429，不写 SQLite 防止恶意刷写锁死账本并冲掉正常审计日志。
         let mut resp = (StatusCode::TOO_MANY_REQUESTS, "rate limit exceeded").into_response();
         resp.headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
@@ -661,11 +654,21 @@ fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
 }
 
 fn auth(headers: &HeaderMap, state: &ControlState) -> Result<(), ApiErr> {
-    let raw = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    if extract_bearer(raw).is_some_and(|t| constant_time_eq(t, &state.admin_token)) {
-        return Ok(());
+    // 若显式携带 Authorization 头，则严格按 Bearer 令牌鉴权，禁止降级回退到 Cookie 会话。
+    if let Some(raw_hdr) = headers.get(header::AUTHORIZATION) {
+        let ok = raw_hdr
+            .to_str()
+            .ok()
+            .and_then(|s| extract_bearer(Some(s)))
+            .is_some_and(|t| constant_time_eq(t, &state.admin_token));
+        return if ok {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "unauthorized" })),
+            ))
+        };
     }
     if let Some(sid) = extract_session_cookie(headers)
         && state.sessions.validate_and_touch(&sid)
@@ -688,11 +691,13 @@ fn build_session_cookie(
     max_age: u64,
     mount: &WebMountContext,
     headers: &HeaderMap,
+    trust_forwarded: bool,
 ) -> String {
-    let forwarded_https = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("https"));
+    let forwarded_https = trust_forwarded
+        && headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("https"));
     let secure_attr = if mount.cookie_secure || forwarded_https {
         "; Secure"
     } else {
@@ -707,6 +712,7 @@ fn build_session_cookie(
 async fn api_auth_login(
     State(state): State<ControlState>,
     Extension(mount): Extension<WebMountContext>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<LoginReq>,
 ) -> Result<Response, ApiErr> {
@@ -716,8 +722,15 @@ async fn api_auth_login(
             Json(json!({ "error": "invalid admin token" })),
         ));
     }
+    let trust_forwarded = peer.is_some_and(|Extension(c)| c.0.ip().to_canonical().is_loopback());
     let sid = state.sessions.create();
-    let cookie = build_session_cookie(&sid, SESSION_TTL.as_secs(), &mount, &headers);
+    let cookie = build_session_cookie(
+        &sid,
+        SESSION_TTL.as_secs(),
+        &mount,
+        &headers,
+        trust_forwarded,
+    );
     let mut resp = (StatusCode::OK, Json(json!({ "authenticated": true }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -730,12 +743,14 @@ async fn api_auth_login(
 async fn api_auth_logout(
     State(state): State<ControlState>,
     Extension(mount): Extension<WebMountContext>,
+    peer: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
 ) -> Response {
     if let Some(sid) = extract_session_cookie(&headers) {
         state.sessions.revoke(&sid);
     }
-    let cookie = build_session_cookie("", 0, &mount, &headers);
+    let trust_forwarded = peer.is_some_and(|Extension(c)| c.0.ip().to_canonical().is_loopback());
+    let cookie = build_session_cookie("", 0, &mount, &headers, trust_forwarded);
     let mut resp = (StatusCode::OK, Json(json!({ "authenticated": false }))).into_response();
     if let Ok(hv) = HeaderValue::from_str(&cookie) {
         resp.headers_mut().insert(header::SET_COOKIE, hv);
@@ -743,8 +758,22 @@ async fn api_auth_logout(
     resp
 }
 
-async fn api_auth_session(State(state): State<ControlState>, headers: HeaderMap) -> Json<Value> {
-    let authenticated = auth(&headers, &state).is_ok();
+async fn api_auth_session(
+    State(state): State<ControlState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+) -> Json<Value> {
+    // 仅校验浏览器会话 Cookie（不接受 Bearer 令牌，防止无状态 GET 探测绕过防爆破限流）。
+    let authenticated = if let Some(sid) = extract_session_cookie(&headers) {
+        if state.sessions.validate_and_touch(&sid) {
+            true
+        } else {
+            state.admin_auth_limiter.record_failure(&client_ip);
+            false
+        }
+    } else {
+        false
+    };
     Json(json!({ "authenticated": authenticated }))
 }
 
@@ -764,6 +793,14 @@ async fn api_qr_svg(
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
     );
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1929,7 +1966,7 @@ mod tests {
         assert!(set_cookie.contains("Secure"));
         let cookie_pair = set_cookie.split(';').next().unwrap().to_owned();
 
-        // 7. Cookie 可访问管理接口与 SVG 二维码接口
+        // 7. Cookie 可访问管理接口与 SVG 二维码接口（含 nosniff 与 sandbox CSP）
         let (status, _, _) = send_in_memory_http(
             router.clone(),
             "GET",
@@ -1940,7 +1977,33 @@ mod tests {
         .await;
         assert_eq!(status, 200);
 
-        let (status, _, qr_body) = send_in_memory_http(
+        // 显式携带错误 Bearer 时不得降级回退到 Cookie 会话
+        let (status, _, _) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/api/v1/health",
+            &[
+                ("Authorization", "Bearer wrong-token"),
+                ("Cookie", &cookie_pair),
+            ],
+            None,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // /auth/session 仅校验浏览器会话 Cookie，不接受 Bearer（防无状态 GET 爆破）
+        let (status, _, sess_bearer_body) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/p/x9k2m7p4q8/api/v1/auth/session",
+            &[("Authorization", &format!("Bearer {token}"))],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(sess_bearer_body.contains("false"));
+
+        let (status, qr_headers, qr_body) = send_in_memory_http(
             router.clone(),
             "GET",
             "/p/x9k2m7p4q8/api/v1/qr.svg?text=https://example.com",
@@ -1949,6 +2012,16 @@ mod tests {
         )
         .await;
         assert_eq!(status, 200);
+        assert_eq!(
+            qr_headers.get("x-content-type-options").map(String::as_str),
+            Some("nosniff")
+        );
+        assert_eq!(
+            qr_headers
+                .get("content-security-policy")
+                .map(String::as_str),
+            Some("default-src 'none'; sandbox")
+        );
         assert!(qr_body.contains("<svg") && qr_body.contains("<path"));
 
         // 8. Bearer 模式保持向后兼容（TUI/CLI 无需 X-Requested-With）

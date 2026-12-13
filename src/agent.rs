@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::Utc;
@@ -27,6 +28,7 @@ use crate::models::{
     RealityProbeRequest,
 };
 use crate::reality_probe::probe_reality_targets;
+use crate::server::SubRateLimiter;
 use crate::tls::{TlsIdentity, serve_router_maybe_tls_with_shutdown, shutdown_signal};
 
 const LOG_RING_CAPACITY: usize = 1000;
@@ -62,6 +64,8 @@ struct AgentState {
     admin: DubheAdminClient,
     managed_pid: Arc<Mutex<Option<u32>>>,
     logs: AgentLogBuffer,
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
+    auth_limiter: SubRateLimiter,
 }
 
 /// 构造 Agent Axum 路由（抽离为独立函数，便于端到端集成测试直接绑定 `:0` 运行）。
@@ -93,6 +97,8 @@ pub fn build_agent_router_with_logs(
         admin,
         managed_pid,
         logs,
+        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+        auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
     };
 
     Ok(Router::new()
@@ -111,7 +117,38 @@ pub fn build_agent_router_with_logs(
         .route("/agent/connections/{id}", delete(handle_close_connection))
         .route("/agent/apply", post(handle_apply))
         .route("/agent/probe-reality", post(handle_probe_reality))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            agent_auth_rate_limit,
+        ))
         .with_state(state))
+}
+
+async fn agent_auth_rate_limit(
+    State(state): State<AgentState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let ip = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| c.0.ip().to_canonical().to_string())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if state.auth_limiter.is_blocked(&ip) {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many failed auth attempts" })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return resp;
+    }
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::UNAUTHORIZED {
+        state.auth_limiter.record_failure(&ip);
+    }
+    resp
 }
 
 /// 启动远端节点 Agent HTTP/HTTPS 服务（可选托管 `dubhe run` 子进程并实时采集日志）。
@@ -431,6 +468,7 @@ async fn handle_apply(
     Json(req): Json<AgentApplyRequest>,
 ) -> Result<Json<AgentApplyResponse>, (StatusCode, Json<Value>)> {
     check_auth(&headers, &state.cfg.agent_token)?;
+    let _apply_guard = state.apply_lock.lock().await;
     let managed = *state.managed_pid.lock().unwrap_or_else(|e| e.into_inner());
     let resp = apply_local_config(
         &state.cfg.dubhe_bin,

@@ -291,13 +291,18 @@ impl SyncEngine {
         );
 
         if resp.applied {
-            // 同步更新 last_business_hash 为回滚快照的哈希，避免下一轮巡检立刻覆盖掉回滚配置。
-            self.store.set_node_applied_hash(
-                node.id,
-                &snapshot.business_hash,
-                &new_dep_id,
-                &resp.result,
-            )?;
+            // 将 last_business_hash 钉住为当前数据库编译态哈希（若当前态无法编译则回退快照哈希），
+            // 确保后续 10s 后台巡检不会立即覆盖回滚版本，直到管理员显式修改配置或触发手动强同步。
+            let pinned_hash = (|| -> Result<String> {
+                let inbounds = self.store.list_inbounds(Some(node.id))?;
+                let users = self.store.list_users()?;
+                let compiled =
+                    compile_node_config(&node, &inbounds, &users, Utc::now().timestamp_millis())?;
+                Ok(compiled.business_hash)
+            })()
+            .unwrap_or_else(|_| snapshot.business_hash.clone());
+            self.store
+                .set_node_applied_hash(node.id, &pinned_hash, &new_dep_id, &resp.result)?;
             let _ = self.store.record_event(
                 "warn",
                 "rollback",

@@ -165,8 +165,18 @@ pub fn inspect_certificate(cert_path: &Path) -> Result<CertStatus> {
 /// 并在提供运行中的 `dubhe` 进程时自动发 `SIGHUP` 触发零停机证书轮换。
 pub fn issue_acme_certificate(req: &AcmeIssueRequest) -> Result<AcmeIssueOutcome> {
     let domain = req.domain.trim();
-    if domain.is_empty() || domain.contains(char::is_whitespace) {
-        bail!("ACME 域名非法: {domain}");
+    if domain.is_empty()
+        || domain.len() > 253
+        || domain.starts_with('-')
+        || domain.contains("..")
+        || !domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        || domain
+            .split('.')
+            .any(|lbl| lbl.is_empty() || lbl.starts_with('-') || lbl.ends_with('-'))
+    {
+        bail!("ACME 域名非法（必须为合法 DNS 主机名）: {domain}");
     }
     std::fs::create_dir_all(&req.out_dir)
         .with_context(|| format!("创建输出目录失败: {}", req.out_dir.display()))?;

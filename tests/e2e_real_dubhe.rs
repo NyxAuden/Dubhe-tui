@@ -58,7 +58,6 @@ fn find_dubhe_binary() -> Option<PathBuf> {
     let candidates = [
         PathBuf::from("../Dubhe/target/debug/dubhe"),
         PathBuf::from("../Dubhe/target/release/dubhe"),
-        PathBuf::from("/Users/ice/WorkSpace/dubhe/target/debug/dubhe"),
         PathBuf::from("../dubhe/target/debug/dubhe"),
         PathBuf::from("../dubhe/target/release/dubhe"),
     ];

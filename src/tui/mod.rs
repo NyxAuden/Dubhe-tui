@@ -1736,7 +1736,17 @@ fn redact_config_secrets(val: &Value) -> Value {
             for (k, v) in map {
                 let sensitive = matches!(
                     k.as_str(),
-                    "token" | "password" | "private_key" | "preshared_key" | "uuid" | "key"
+                    "token"
+                        | "password"
+                        | "private_key"
+                        | "preshared_key"
+                        | "uuid"
+                        | "key"
+                        | "decryption"
+                        | "mldsa65_seed"
+                        | "psk"
+                        | "userkey"
+                        | "seed"
                 );
                 if sensitive && v.is_string() {
                     out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));

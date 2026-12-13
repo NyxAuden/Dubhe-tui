@@ -473,6 +473,7 @@ pub enum FormKind {
     EditNode {
         node_id: i64,
         enabled: bool,
+        dubhe_pid_file: Option<String>,
     },
     AddInbound {
         node_ids: Vec<i64>,
@@ -1316,6 +1317,7 @@ impl AppState {
             kind: FormKind::EditNode {
                 node_id: node.id,
                 enabled: node.enabled,
+                dubhe_pid_file: node.dubhe_pid_file.clone(),
             },
             title: format!("编辑节点 [{}]", node.name),
             selectors: vec![FormSelector {

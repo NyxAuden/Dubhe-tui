@@ -225,8 +225,17 @@ pub async fn apply_local_config(
 ) -> Result<AgentApplyResponse> {
     let rendered = serde_json::to_string_pretty(config)? + "\n";
 
-    // 1. 写入同目录临时文件并用 `dubhe check` 做严格语法/端口/证书校验。
-    let check_path = config_path.with_extension("check.tmp.json");
+    // 1. 写入同目录唯一临时文件并用 `dubhe check` 做严格语法/端口/证书校验。
+    let safe_dep: String = deployment_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(16)
+        .collect();
+    let check_path = config_path.with_extension(format!(
+        "check.{}.{}.tmp.json",
+        std::process::id(),
+        if safe_dep.is_empty() { "0" } else { &safe_dep }
+    ));
     write_private_atomic(&check_path, rendered.as_bytes())?;
     let check_out = Command::new(dubhe_bin)
         .arg("check")

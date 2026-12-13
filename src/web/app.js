@@ -74,11 +74,19 @@
       .replace(/'/g, "&#39;");
   }
 
+  function safeDecodeURIComponent(s) {
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
+  }
+
   function formatBytes(bytes) {
     const n = Number(bytes) || 0;
     if (n <= 0) return "0 B";
     const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
-    const exp = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+    const exp = Math.max(0, Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1));
     const val = n / Math.pow(1024, exp);
     return `${val >= 100 || exp === 0 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[exp]}`;
   }
@@ -645,7 +653,7 @@
         <div class="kpi-card">
           <span class="kpi-label">在线节点</span>
           <span class="kpi-value">${ov.online_nodes} <span class="muted" style="font-size:15px;font-weight:500;">/ ${ov.total_nodes}</span></span>
-          <span class="kpi-sub">启用入站 ${ov.total_inbounds} 个</span>
+          <span class="kpi-sub">已配置入站 ${ov.total_inbounds} 个</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">活跃用户</span>
@@ -655,7 +663,7 @@
         <div class="kpi-card">
           <span class="kpi-label">活跃连接</span>
           <span class="kpi-value">${ov.active_connections}</span>
-          <span class="kpi-sub">同步间隔 ${ov.settings?.sync_interval_secs || 10}s · 分流 ${(ov.settings?.sub_route_mode || "rule").toUpperCase()}</span>
+          <span class="kpi-sub">同步间隔 ${ov.settings?.sync_interval_secs || 10}s · 分流 ${esc((ov.settings?.sub_route_mode || "rule").toUpperCase())}</span>
         </div>
         <div class="kpi-card">
           <span class="kpi-label">累计计费流量</span>
@@ -931,8 +939,8 @@
               </select>
             </label>
             <label class="field">
-              <span>流量计费倍率</span>
-              <input type="number" name="traffic_multiplier" step="0.1" min="0.01" max="100" value="${esc(n.traffic_multiplier ?? 1)}">
+              <span>流量计费倍率（0 = 免计费）</span>
+              <input type="number" name="traffic_multiplier" step="any" min="0" max="100" value="${esc(n.traffic_multiplier ?? 1)}">
             </label>
           </div>
 
@@ -1027,13 +1035,18 @@
               }
             }
 
+            const rawMult = String(fd.get("traffic_multiplier") ?? "").trim();
+            const parsedMult = rawMult === "" ? 1.0 : Number(rawMult);
+            if (!Number.isFinite(parsedMult) || parsedMult < 0 || parsedMult > 100) {
+              throw new Error("流量计费倍率必须在 0..100 之间");
+            }
             const payload = {
               name: String(fd.get("name") || "").trim(),
               public_host: String(fd.get("public_host") || "").trim(),
               group_name: String(fd.get("group_name") || "default").trim() || "default",
               mode: String(fd.get("mode") || "local"),
               enabled: fd.get("enabled") === "on",
-              traffic_multiplier: Number(fd.get("traffic_multiplier")) || 1.0,
+              traffic_multiplier: parsedMult,
               dubhe_bin: String(fd.get("dubhe_bin") || "dubhe").trim(),
               dubhe_config_path: String(fd.get("dubhe_config_path") || "/etc/dubhe/config.json").trim(),
               dubhe_api_addr: String(fd.get("dubhe_api_addr") || "127.0.0.1:9090").trim(),
@@ -1605,8 +1618,8 @@
             </div>
             <div class="toolbar-group">
               <label class="check-line"><input type="checkbox" name="allow_insecure" ${p.allow_insecure ? "checked" : ""}><span>客户端允许自签证书 (skip-cert-verify)</span></label>
-              <label class="check-line"><input type="checkbox" name="tls_kernel_tx" ${p.tls_kernel_tx ? "checked" : ""}><span>kTLS TX</span></label>
-              <label class="check-line"><input type="checkbox" name="tls_kernel_rx" ${p.tls_kernel_rx ? "checked" : ""}><span>kTLS RX</span></label>
+              <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_tx" ${p.tls_kernel_tx ? "checked" : ""}><span>kTLS TX</span></label>
+              <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_rx" ${p.tls_kernel_rx ? "checked" : ""}><span>kTLS RX</span></label>
             </div>
             <div class="field-row">
               <label class="field"><span>ECH 外层公开域名（留空禁用 ECH）</span><input type="text" name="ech_public_name" value="${esc(p.ech_public_name || "")}" placeholder="例如 cloudflare-ech.com"></label>
@@ -1667,8 +1680,8 @@
               </label>
             </div>
             <div class="field-row-3">
-              <label class="field"><span>客户端下载 / 服务端TX (Mbps)</span><input type="number" name="up_mbps" value="${p.up_mbps ?? ""}" placeholder="例如 500"></label>
-              <label class="field"><span>客户端上传 / 服务端RX (Mbps)</span><input type="number" name="down_mbps" value="${p.down_mbps ?? ""}" placeholder="例如 100"></label>
+              <label class="field"><span>客户端上传 / 服务端RX (Mbps)</span><input type="number" name="up_mbps" value="${p.up_mbps ?? ""}" placeholder="例如 100"></label>
+              <label class="field"><span>客户端下载 / 服务端TX (Mbps)</span><input type="number" name="down_mbps" value="${p.down_mbps ?? ""}" placeholder="例如 500"></label>
               <label class="field"><span>UDP 端口跳跃范围</span><input type="text" name="hy2_ports" value="${esc(p.hy2_ports || "")}" placeholder="20000-25000"></label>
             </div>
             <div class="field-row">
@@ -1713,8 +1726,8 @@
               <label class="field"><span>WG Public Key</span><input type="text" name="wg_public_key" value="${esc(p.wg_public_key || "")}"></label>
             </div>
             <div class="field-row">
-              <label class="field"><span>内网子网</span><input type="text" name="wg_subnet" value="${esc(p.wg_subnet || "10.66.0.1/24")}"></label>
-              <label class="field"><span>MTU</span><input type="number" name="wg_mtu" value="${p.wg_mtu ?? 1280}"></label>
+              <label class="field"><span>内网子网</span><input type="text" name="wg_subnet" value="${esc(p.wg_subnet || "10.88.0.1/24")}"></label>
+              <label class="field"><span>MTU</span><input type="number" name="wg_mtu" value="${p.wg_mtu ?? 1420}"></label>
             </div>
             <label class="field"><span>AmneziaWG 混淆参数 JSON（可选）</span><textarea name="wg_amnezia" rows="3">${esc(p.wg_amnezia ? JSON.stringify(p.wg_amnezia) : "")}</textarea></label>
           </div>
@@ -1727,15 +1740,15 @@
               <label class="field">
                 <span>Morph Grade</span>
                 <select name="nw3_grade">
-                  <option value="core" ${(p.nw3_grade || "core") === "core" ? "selected" : ""}>core</option>
-                  <option value="full" ${p.nw3_grade === "full" ? "selected" : ""}>full</option>
+                  <option value="full" ${(p.nw3_grade || "full") === "full" ? "selected" : ""}>full</option>
+                  <option value="core" ${p.nw3_grade === "core" ? "selected" : ""}>core</option>
                 </select>
               </label>
               <label class="field">
                 <span>Cipher</span>
                 <select name="nw3_cipher">
-                  <option value="aes" ${(p.nw3_cipher || "aes") === "aes" ? "selected" : ""}>aes</option>
-                  <option value="chacha" ${p.nw3_cipher === "chacha" ? "selected" : ""}>chacha</option>
+                  <option value="chacha" ${(p.nw3_cipher || "chacha") === "chacha" ? "selected" : ""}>chacha</option>
+                  <option value="aes" ${p.nw3_cipher === "aes" ? "selected" : ""}>aes</option>
                 </select>
               </label>
             </div>
@@ -1751,8 +1764,16 @@
             <div class="field-row-3">
               <label class="field"><span>版本 (4/5/6)</span><input type="number" name="snell_version" min="4" max="6" value="${p.snell_version ?? 6}"></label>
               <label class="field"><span>共享 PSK</span><input type="text" name="snell_psk" value="${esc(p.snell_psk || "")}"></label>
-              <label class="field"><span>v6 Mode / 混淆</span><input type="text" name="snell_mode" value="${esc(p.snell_mode || "default")}"></label>
+              <label class="field"><span>v6 记录模式 (default/unshaped/unsafe-raw)</span><input type="text" name="snell_mode" value="${esc(p.snell_mode || "default")}"></label>
             </div>
+            <label class="field">
+              <span>v4/v5 混淆模式 (obfs)</span>
+              <select name="snell_obfs_mode">
+                <option value="" ${!p.snell_obfs_mode ? "selected" : ""}>无混淆</option>
+                <option value="http" ${p.snell_obfs_mode === "http" ? "selected" : ""}>http</option>
+                <option value="tls" ${p.snell_obfs_mode === "tls" ? "selected" : ""}>tls</option>
+              </select>
+            </label>
           </div>
 
           <!-- Naive -->
@@ -1806,6 +1827,8 @@
             const allowed = (sec.dataset.protos || "").split(",");
             sec.classList.toggle("hidden", !allowed.includes(proto));
           });
+          const allowKtls = Boolean(PROTO_MAP[proto]?.ktls);
+          $$(".ktls-opt", body).forEach((el) => el.classList.toggle("hidden", !allowKtls));
         };
         protoSel.addEventListener("change", syncSections);
         syncSections();
@@ -1836,7 +1859,7 @@
               if (keys.amnezia_wg) setVal("wg_amnezia", JSON.stringify(keys.amnezia_wg));
             } else if (proto === "shadowsocks") {
               const m = (form.elements.ss_method.value || "").toLowerCase();
-              setVal("ss_server_password", m.includes("256") ? keys.ss2022_psk_32 : keys.ss2022_psk_16);
+              setVal("ss_server_password", m.includes("256") || m.includes("chacha20") ? keys.ss2022_psk_32 : keys.ss2022_psk_16);
             } else if (proto === "nw3") {
               setVal("nw3_key", keys.nw3_key);
             } else if (proto === "snell") {
@@ -1846,10 +1869,17 @@
               setVal("ech_public_name", keys.ech_public_name);
               setVal("ech_config", keys.ech_config);
               setVal("ech_private_key", keys.ech_private_key);
-            } else {
+            } else if (PROTO_MAP[proto]?.ech) {
+              if (proto === "vless_tls") {
+                setVal("vless_decryption", keys.vless_decryption);
+                setVal("vless_encryption", keys.vless_encryption);
+              }
               setVal("ech_public_name", keys.ech_public_name);
               setVal("ech_config", keys.ech_config);
               setVal("ech_private_key", keys.ech_private_key);
+            } else {
+              toast("当前协议无需预生成服务端密钥", "info");
+              return;
             }
             toast("已自动生成并填入协议密钥", "ok");
           } catch (err) {
@@ -1909,12 +1939,25 @@
               setOrDel("tls_key_path", strOpt("tls_key_path"));
               setOrDel("sni", strOpt("sni"));
               params.allow_insecure = fd.get("allow_insecure") === "on";
-              params.tls_kernel_tx = fd.get("tls_kernel_tx") === "on";
-              params.tls_kernel_rx = fd.get("tls_kernel_rx") === "on";
-              setOrDel("ech_public_name", strOpt("ech_public_name"));
+              if (PROTO_MAP[proto]?.ktls) {
+                params.tls_kernel_tx = fd.get("tls_kernel_tx") === "on";
+                params.tls_kernel_rx = fd.get("tls_kernel_rx") === "on";
+              } else {
+                params.tls_kernel_tx = false;
+                params.tls_kernel_rx = false;
+              }
+              const echPub = strOpt("ech_public_name");
+              const echCfg = strOpt("ech_config");
+              const echPriv = strOpt("ech_private_key");
+              setOrDel("ech_public_name", echPub);
               setOrDel("ech_rotate_days", numOpt("ech_rotate_days"));
-              setOrDel("ech_config", strOpt("ech_config"));
-              setOrDel("ech_private_key", strOpt("ech_private_key"));
+              setOrDel("ech_config", echCfg);
+              setOrDel("ech_private_key", echPriv);
+              if (!echPub && !echCfg && !echPriv) {
+                delete params.ech_previous_config;
+                delete params.ech_previous_private_key;
+                delete params.ech_rotated_at_ms;
+              }
             }
 
             if (["vless_reality", "vless_tls", "trojan_tls", "vmess_ws"].includes(proto)) {
@@ -1930,14 +1973,37 @@
               if (tt === "xhttp") {
                 setOrDel("xhttp_path", tPath);
                 setOrDel("xhttp_host", tHost);
+                delete params.ws_path;
+                delete params.ws_host;
+                delete params.httpupgrade_path;
+                delete params.httpupgrade_host;
+                delete params.http_path;
               } else if (tt === "httpupgrade") {
                 setOrDel("httpupgrade_path", tPath);
                 setOrDel("httpupgrade_host", tHost);
+                delete params.ws_path;
+                delete params.ws_host;
+                delete params.xhttp_path;
+                delete params.xhttp_host;
+                delete params.http_path;
               } else if (tt === "http") {
                 setOrDel("http_path", tPath);
-              } else {
+                if (tHost) params.http_hosts = tHost.split(",").map((s) => s.trim()).filter(Boolean);
+                else delete params.http_hosts;
+                delete params.ws_path;
+                delete params.ws_host;
+                delete params.xhttp_path;
+                delete params.xhttp_host;
+                delete params.httpupgrade_path;
+                delete params.httpupgrade_host;
+              } else if (tt === "ws" || (!tt && proto === "vmess_ws")) {
                 setOrDel("ws_path", tPath);
                 setOrDel("ws_host", tHost);
+                delete params.xhttp_path;
+                delete params.xhttp_host;
+                delete params.httpupgrade_path;
+                delete params.httpupgrade_host;
+                delete params.http_path;
               }
             }
 
@@ -1996,9 +2062,16 @@
               setOrDel("nw3_out", strOpt("nw3_out"));
               setOrDel("nw3_dial", strOpt("nw3_dial"));
             } else if (proto === "snell") {
-              setOrDel("snell_version", numOpt("snell_version"));
+              const ver = numOpt("snell_version") ?? 6;
+              setOrDel("snell_version", ver);
               setOrDel("snell_psk", strOpt("snell_psk"));
-              setOrDel("snell_mode", strOpt("snell_mode"));
+              if (ver >= 6) {
+                setOrDel("snell_mode", strOpt("snell_mode"));
+                delete params.snell_obfs_mode;
+              } else {
+                delete params.snell_mode;
+                setOrDel("snell_obfs_mode", strOpt("snell_obfs_mode"));
+              }
             } else if (proto === "naive") {
               params.naive_h3 = fd.get("naive_h3") === "on";
               params.naive_h1_padding = fd.get("naive_h1_padding") === "on";
@@ -2249,7 +2322,7 @@
       reset_day: null,
     };
 
-    // Represent quota cleanly in GiB or TiB
+    // Represent quota cleanly in MiB / GiB / TiB
     let quotaVal = 0;
     let quotaUnit = "GB";
     if (u.quota_bytes > 0) {
@@ -2257,6 +2330,9 @@
       if (tb >= 1 && Math.abs(tb * 10 - Math.round(tb * 10)) < 0.01) {
         quotaVal = Number(tb.toFixed(2));
         quotaUnit = "TB";
+      } else if (u.quota_bytes < 1073741824) {
+        quotaVal = Number((u.quota_bytes / 1048576).toFixed(2));
+        quotaUnit = "MB";
       } else {
         quotaVal = Number((u.quota_bytes / 1073741824).toFixed(2));
         quotaUnit = "GB";
@@ -2282,11 +2358,11 @@
             <label class="field">
               <span>月度流量配额（0 表示无限）</span>
               <div class="input-group">
-                <input type="number" name="quota_val" step="0.1" min="0" value="${quotaVal}">
+                <input type="number" name="quota_val" step="any" min="0" value="${quotaVal}">
                 <select name="quota_unit" style="width:92px;">
                   <option value="GB" ${quotaUnit === "GB" ? "selected" : ""}>GiB</option>
                   <option value="TB" ${quotaUnit === "TB" ? "selected" : ""}>TiB</option>
-                  <option value="MB">MiB</option>
+                  <option value="MB" ${quotaUnit === "MB" ? "selected" : ""}>MiB</option>
                 </select>
               </div>
             </label>
@@ -2540,7 +2616,7 @@
                   ${sub.uris
                     .map((u, idx) => {
                       const hashIdx = u.lastIndexOf("#");
-                      const label = hashIdx >= 0 ? decodeURIComponent(u.slice(hashIdx + 1)) : `节点 #${idx + 1}`;
+                      const label = hashIdx >= 0 ? safeDecodeURIComponent(u.slice(hashIdx + 1)) : `节点 #${idx + 1}`;
                       return `
                       <div class="sub-uri-item">
                         <div class="truncate">
@@ -2605,7 +2681,7 @@
             b.addEventListener("click", () => {
               const uri = sub.uris[Number(b.dataset.uriQr)];
               const hashIdx = uri.lastIndexOf("#");
-              const lbl = hashIdx >= 0 ? decodeURIComponent(uri.slice(hashIdx + 1)) : "单节点";
+              const lbl = hashIdx >= 0 ? safeDecodeURIComponent(uri.slice(hashIdx + 1)) : "单节点";
               updateQr(uri, `单节点 · ${lbl}`);
             });
           });
@@ -2993,6 +3069,10 @@
         credentials: "same-origin",
         headers: { "X-Requested-With": "dubhe-web" },
       });
+      if (resp.status === 401) {
+        handleLoggedOut("会话已失效，请重新登录");
+        return;
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const text = await resp.text();
       openModal({
@@ -3230,7 +3310,8 @@
               method: "POST",
               body: { user_ids: ids, action: bAct },
             });
-            toast(`批量操作完成，影响 ${res.affected} 位用户`, "ok");
+            const errSuffix = res.errors && res.errors.length ? `（${res.errors.length} 项失败）` : "";
+            toast(`批量操作完成，影响 ${res.affected} 位用户${errSuffix}`, errSuffix ? "warn" : "ok");
             state.selectedUserIds.clear();
             await refreshActiveTab(true);
           };

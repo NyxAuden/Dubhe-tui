@@ -952,11 +952,21 @@ fn tls_security(inbound: &Inbound) -> Result<Value> {
         "certificate": cert,
         "private_key": key
     });
-    if inbound.params.tls_kernel_tx {
-        obj["kernel_tx"] = json!(true);
-    }
-    if inbound.params.tls_kernel_rx {
-        obj["kernel_rx"] = json!(true);
+    let raw_vless = inbound.protocol == InboundProtocol::VlessTls
+        && inbound
+            .params
+            .transport_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("raw"))
+            .is_none();
+    if inbound.protocol.supports_ktls() && !raw_vless {
+        if inbound.params.tls_kernel_tx {
+            obj["kernel_tx"] = json!(true);
+        }
+        if inbound.params.tls_kernel_rx {
+            obj["kernel_rx"] = json!(true);
+        }
     }
     if inbound.protocol != InboundProtocol::Nw3
         && let (Some(ech_cfg), Some(ech_priv)) = (

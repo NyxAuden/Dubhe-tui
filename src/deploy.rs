@@ -142,10 +142,6 @@ pub fn render_caddyfile(sub_domain: &str, sub_upstream: &str) -> String {
         reverse_proxy {sub_upstream}
     }}
 
-    handle /healthz {{
-        reverse_proxy {sub_upstream}
-    }}
-
     handle {{
         respond \"Not Found\" 404
     }}
@@ -161,6 +157,10 @@ pub fn render_nginx_conf(
     cert_path: &str,
     key_path: &str,
 ) -> String {
+    let upstream = sub_upstream
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
     format!(
         "\
 server {{
@@ -176,7 +176,7 @@ server {{
     add_header X-Content-Type-Options \"nosniff\" always;
 
     location /sub/ {{
-        proxy_pass http://{sub_upstream};
+        proxy_pass http://{upstream};
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

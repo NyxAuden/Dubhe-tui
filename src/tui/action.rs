@@ -759,7 +759,11 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                 node.name, node.traffic_multiplier
             ))
         }
-        FormKind::EditNode { node_id, enabled } => {
+        FormKind::EditNode {
+            node_id,
+            enabled,
+            dubhe_pid_file,
+        } => {
             let mode = if sel_idx(0) == 1 {
                 NodeMode::Agent
             } else {
@@ -786,7 +790,7 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                         dubhe_api_token: val(5).to_owned(),
                         dubhe_config_path: val(6).to_owned(),
                         dubhe_bin: val(7).to_owned(),
-                        dubhe_pid_file: None,
+                        dubhe_pid_file: dubhe_pid_file.clone(),
                         agent_url: (!val(8).is_empty()).then(|| val(8).to_owned()),
                         agent_token: (!val(9).is_empty()).then(|| val(9).to_owned()),
                         agent_ca_cert: (!val(10).is_empty()).then(|| val(10).to_owned()),

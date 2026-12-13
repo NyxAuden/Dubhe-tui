@@ -656,7 +656,18 @@ pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> 
 }
 
 fn yaml_quote(s: &str) -> String {
-    let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut escaped = String::with_capacity(s.len() + 2);
+    for ch in s.chars() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if c.is_control() => escaped.push(' '),
+            c => escaped.push(c),
+        }
+    }
     format!("\"{escaped}\"")
 }
 
@@ -987,7 +998,8 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    port: {port}\n"));
                 block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
                 block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
-                block.push_str(&format!("    alpn: [{}]\n", alpn_list.join(", ")));
+                let alpn_quoted: Vec<String> = alpn_list.iter().map(|a| yaml_quote(a)).collect();
+                block.push_str(&format!("    alpn: [{}]\n", alpn_quoted.join(", ")));
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    congestion-controller: {}\n", yaml_quote(cc)));
                 block.push_str("    udp-relay-mode: native\n");

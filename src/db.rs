@@ -5,7 +5,7 @@
 //! - 订阅拉取审计日志、7/30 天每日流量分析与 `VACUUM INTO` 在线热备份。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -28,6 +28,7 @@ const CURRENT_SCHEMA_VERSION: i64 = 3;
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
+    db_path: Option<PathBuf>,
 }
 
 impl Store {
@@ -41,16 +42,17 @@ impl Store {
         }
         let conn = Connection::open(path)
             .with_context(|| format!("打开 SQLite 数据库失败: {}", path.display()))?;
-        Self::init_conn(conn)
+        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Self::init_conn(conn, Some(canonical))
     }
 
     /// 内存数据库（供单测与集成测试使用）。
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        Self::init_conn(conn)
+        Self::init_conn(conn, None)
     }
 
-    fn init_conn(mut conn: Connection) -> Result<Self> {
+    fn init_conn(mut conn: Connection, db_path: Option<PathBuf>) -> Result<Self> {
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -234,6 +236,7 @@ impl Store {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            db_path,
         })
     }
 
@@ -243,28 +246,62 @@ impl Store {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// 执行 SQLite 在线一致性热备份（`VACUUM INTO`，不阻塞读请求）。
+    /// 执行 SQLite 在线一致性热备份（`VACUUM INTO` 写入私有临时目录后原子替换，避免覆盖活跃库或产生权限竞态）。
     pub fn backup_to(&self, dest: &Path) -> Result<()> {
-        if let Some(parent) = dest.parent()
-            && !parent.as_os_str().is_empty()
+        let parent = match dest.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let file_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("备份目标缺少有效文件名"))?;
+        std::fs::create_dir_all(parent)?;
+        let canon_parent = std::fs::canonicalize(parent)?;
+        let resolved_dest = canon_parent.join(file_name);
+        if let Some(active) = &self.db_path
+            && *active == resolved_dest
         {
-            std::fs::create_dir_all(parent)?;
+            bail!("禁止将备份目标指向当前活跃数据库文件");
         }
-        if dest.exists() {
-            std::fs::remove_file(dest)?;
-        }
-        let path_str = dest
-            .to_str()
-            .ok_or_else(|| anyhow::anyhow!("备份路径必须为有效 UTF-8"))?;
-        self.lock()
-            .execute("VACUUM INTO ?1", params![path_str])
-            .with_context(|| format!("SQLite 在线备份失败: {}", dest.display()))?;
+
+        // 先在 0700 临时子目录中执行 VACUUM INTO，设置 0600 后再原子替换目标文件，
+        // 避免先删旧备份导致失败损毁，也消除 0644 -> 0600 的权限暴露窗口。
+        let stage_dir = canon_parent.join(format!(
+            ".dubhe-backup-{}-{}",
+            std::process::id(),
+            generate_secret_token(8)
+        ));
+        std::fs::create_dir(&stage_dir)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(())
+        let stage_file = stage_dir.join(file_name);
+        let stage_str = stage_file
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("备份路径必须为有效 UTF-8"))?;
+
+        let vacuum_res = self
+            .lock()
+            .execute("VACUUM INTO ?1", params![stage_str])
+            .with_context(|| format!("SQLite 在线备份失败: {}", dest.display()));
+        if let Err(err) = vacuum_res {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&stage_file, std::fs::Permissions::from_mode(0o600));
+        }
+        let rename_res = std::fs::rename(&stage_file, &resolved_dest)
+            .with_context(|| format!("原子替换备份文件失败: {}", dest.display()));
+        let _ = std::fs::remove_dir_all(&stage_dir);
+        rename_res
     }
 
     /// 优雅退出前刷新 WAL 日志回主库，确保零未落盘事务。
@@ -563,6 +600,19 @@ impl Store {
         let existing = self
             .get_node(id)?
             .ok_or_else(|| anyhow::anyhow!("节点不存在: {id}"))?;
+        let name = req.name.trim();
+        let host = req.public_host.trim();
+        if name.is_empty() || host.is_empty() {
+            bail!("节点名称与公网地址不能为空");
+        }
+        let agent_url = req
+            .agent_url
+            .as_deref()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty());
+        if req.mode == NodeMode::Agent && agent_url.is_none() {
+            bail!("Agent 模式必须填写 agent_url");
+        }
         let api_token = if req.dubhe_api_token.trim().is_empty() {
             existing.dubhe_api_token
         } else {
@@ -571,6 +621,15 @@ impl Store {
         if api_token.len() < 16 {
             bail!("dubhe Admin API token 长度不得少于 16 字节");
         }
+        let agent_token = match req
+            .agent_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tok) => Some(tok.to_owned()),
+            None => existing.agent_token,
+        };
         let multiplier = normalize_multiplier(req.traffic_multiplier)?;
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
@@ -590,8 +649,8 @@ impl Store {
                     extra_config_json = ?15
                  WHERE id = ?16",
                 params![
-                    req.name.trim(),
-                    req.public_host.trim(),
+                    name,
+                    host,
                     group,
                     req.mode.as_str(),
                     i64::from(req.enabled),
@@ -604,14 +663,8 @@ impl Store {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
-                    req.agent_url
-                        .as_deref()
-                        .map(|s| s.trim().trim_end_matches('/'))
-                        .filter(|s| !s.is_empty()),
-                    req.agent_token
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty()),
+                    agent_url,
+                    agent_token,
                     req.agent_ca_cert
                         .as_deref()
                         .map(str::trim)
@@ -870,6 +923,13 @@ impl Store {
     }
 
     pub fn update_inbound(&self, id: i64, mut req: CreateInboundRequest) -> Result<Inbound> {
+        let tag = req.tag.trim();
+        if tag.is_empty() {
+            bail!("入站 tag 不能为空");
+        }
+        if req.listen_port == 0 {
+            bail!("监听端口不能为 0");
+        }
         autofill_inbound_params(req.protocol, &mut req.params)?;
         let params_json = serde_json::to_string(&req.params)?;
         {
@@ -880,7 +940,7 @@ impl Store {
                  WHERE id = ?9",
                 params![
                     req.node_id,
-                    req.tag.trim(),
+                    tag,
                     req.protocol.as_str(),
                     req.listen_ip.trim(),
                     i64::from(req.listen_port),

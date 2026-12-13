@@ -149,7 +149,7 @@ pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeRep
     for &d in DEFAULT_REALITY_CANDIDATES {
         domain_sources.insert(d.to_ascii_lowercase(), "curated".to_owned());
     }
-    for d in &req.extra_domains {
+    for d in req.extra_domains.iter().take(32) {
         let clean = normalize_domain(d);
         if is_valid_candidate_domain(&clean) {
             domain_sources.insert(clean, "custom".to_owned());
@@ -1338,12 +1338,18 @@ fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.is_unspecified()
         || ip.is_broadcast()
         || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 198 && (18..=19).contains(&o[1]))
+        || o[0] >= 240
 }
 
 fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_non_public_ipv4(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_ipv4(v4);
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
