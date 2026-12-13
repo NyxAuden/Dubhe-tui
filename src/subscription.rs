@@ -1198,6 +1198,9 @@ pub fn render_clash_yaml(
         };
 
         if included {
+            if host.trim().parse::<std::net::IpAddr>().is_err() {
+                block.push_str("    ip-version: ipv4-prefer\n");
+            }
             names.push(name);
             y.push_str(&block);
         }
@@ -2943,6 +2946,7 @@ mod tests {
         assert!(preview.clash_yaml.contains("plugin: shadow-tls"));
         assert!(preview.clash_yaml.contains("\"rule-set:apple-cn\":"));
         assert!(preview.clash_yaml.contains("\"rule-set:games-cn\":"));
+        assert!(preview.clash_yaml.contains("ip-version: ipv4-prefer"));
 
         // sing-box: default_domain_resolver + Naive + ShadowTLS + Snell v5(wire 4)/v6
         let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
