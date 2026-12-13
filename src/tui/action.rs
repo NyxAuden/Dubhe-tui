@@ -812,6 +812,7 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                 node_id,
                 protocol,
                 transport_choice,
+                "::",
                 true,
                 InboundParams::default(),
                 val,
@@ -826,6 +827,7 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
         FormKind::EditInbound {
             inbound_id,
             node_ids,
+            listen_ip,
             enabled,
             original_params,
         } => {
@@ -844,6 +846,7 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                 node_id,
                 protocol,
                 transport_choice,
+                listen_ip,
                 *enabled,
                 (**original_params).clone(),
                 val,
@@ -976,6 +979,7 @@ fn build_inbound_request<'a>(
     node_id: i64,
     protocol: InboundProtocol,
     transport_choice: Option<&str>,
+    listen_ip: &str,
     enabled: bool,
     mut params: InboundParams,
     val: impl Fn(usize) -> &'a str,
@@ -1069,11 +1073,108 @@ fn build_inbound_request<'a>(
         _ => {}
     }
 
+    // 字段 7: ECH 自动平滑轮换天数
+    let ech_rot_raw = val(7);
+    if !ech_rot_raw.is_empty() {
+        let days: u32 = ech_rot_raw
+            .parse()
+            .map_err(|_| anyhow::anyhow!("ECH 轮换天数必须为非负整数"))?;
+        params.ech_rotate_days = if days > 0 { Some(days) } else { None };
+        if days > 0
+            && protocol.supports_ech()
+            && params
+                .ech_public_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            params.ech_public_name = Some("cloudflare-ech.com".to_owned());
+        }
+    } else {
+        params.ech_rotate_days = None;
+    }
+
+    // 字段 8: Hysteria2 端口跳跃（支持 "20000-25000" 或 "20000-25000@30"）
+    let hy2_hop_raw = val(8);
+    if protocol == InboundProtocol::Hysteria2 {
+        if hy2_hop_raw.is_empty() {
+            params.hy2_ports = None;
+            params.hy2_hop_interval = None;
+        } else if let Some((ports, sec)) = hy2_hop_raw.rsplit_once('@') {
+            let interval: u32 = sec
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("Hy2 跳跃间隔必须为正整数秒"))?;
+            params.hy2_ports = Some(ports.trim().to_owned());
+            params.hy2_hop_interval = Some(interval.max(5));
+        } else {
+            params.hy2_ports = Some(hy2_hop_raw.to_owned());
+            if params.hy2_hop_interval.is_none() {
+                params.hy2_hop_interval = Some(30);
+            }
+        }
+    }
+
+    // 字段 9: 回落 / 反代伪装
+    let masq_raw = val(9);
+    if protocol == InboundProtocol::Hysteria2 {
+        if masq_raw.is_empty() {
+            params.masquerade = None;
+        } else if masq_raw.starts_with("http://") || masq_raw.starts_with("https://") {
+            let mut m = serde_json::json!({
+                "type": "proxy",
+                "url": masq_raw,
+                "rewrite_host": true,
+            });
+            if masq_raw.starts_with("https://") {
+                m["ca_file"] = serde_json::json!("/etc/ssl/certs/ca-certificates.crt");
+            }
+            params.masquerade = Some(m);
+        }
+    } else if matches!(
+        protocol,
+        InboundProtocol::AnyTls | InboundProtocol::VlessTls | InboundProtocol::TrojanTls
+    ) {
+        if masq_raw.is_empty() {
+            params.fallbacks.clear();
+        } else {
+            params.fallbacks = vec![serde_json::json!({ "dest": masq_raw })];
+        }
+    }
+
+    // 字段 10: VLESS 后量子加密 (PQ)
+    let pq_raw = val(10);
+    if matches!(
+        protocol,
+        InboundProtocol::VlessReality | InboundProtocol::VlessTls
+    ) {
+        match pq_raw.to_ascii_lowercase().as_str() {
+            "" | "off" | "none" => {
+                params.vless_decryption = None;
+                params.vless_encryption = None;
+            }
+            "auto" => {
+                let (dec, enc) = crate::crypto::generate_vless_encryption_pair();
+                params.vless_decryption = Some(dec);
+                params.vless_encryption = Some(enc);
+            }
+            "enabled" => {
+                // 保持原密钥不变
+            }
+            _ => {}
+        }
+    }
+
     Ok(CreateInboundRequest {
         node_id,
         tag: val(0).to_owned(),
         protocol,
-        listen_ip: "0.0.0.0".to_owned(),
+        listen_ip: if listen_ip.trim().is_empty() {
+            "::".to_owned()
+        } else {
+            listen_ip.trim().to_owned()
+        },
         listen_port,
         public_port,
         enabled,

@@ -480,6 +480,7 @@ pub enum FormKind {
     EditInbound {
         inbound_id: i64,
         node_ids: Vec<i64>,
+        listen_ip: String,
         enabled: bool,
         original_params: Box<InboundParams>,
     },
@@ -1419,6 +1420,14 @@ impl AppState {
                 ),
                 FormField::new("TLS 私钥路径", "", "TLS/HY2/TUIC/Trojan 必填"),
                 FormField::new("扩展参数", "", "REALITY 密钥与 ShortID 留空自动生成"),
+                FormField::new("ECH 轮换天数", "", "如 14（填>0 自动启用并定期轮换 ECH）"),
+                FormField::new("Hy2 端口跳跃", "", "如 20000-25000 或 20000-25000@30"),
+                FormField::new(
+                    "回落 / 反代伪装",
+                    "",
+                    "Hy2 填 https://... 反代；AnyTLS/VLESS 填 host:port 回落",
+                ),
+                FormField::new("后量子加密(PQ)", "", "VLESS 填 auto 自动生成，填 off 清除"),
             ],
         };
         modal.sync_inbound_protocol_defaults();
@@ -1520,11 +1529,48 @@ impl AppState {
             _ => String::new(),
         };
         let (_, _, _, extra_hint) = protocol_defaults(inb.protocol);
+        let ech_rot_val = inb
+            .params
+            .ech_rotate_days
+            .filter(|d| *d > 0)
+            .map(|d| d.to_string())
+            .unwrap_or_default();
+        let hy2_hop_val = match (&inb.params.hy2_ports, inb.params.hy2_hop_interval) {
+            (Some(ports), Some(sec)) if !ports.trim().is_empty() && sec > 0 => {
+                format!("{ports}@{sec}")
+            }
+            (Some(ports), _) if !ports.trim().is_empty() => ports.clone(),
+            _ => String::new(),
+        };
+        let masq_val = if let Some(m) = &inb.params.masquerade {
+            m.get("url")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        } else if let Some(fb) = inb.params.fallbacks.first() {
+            fb.get("dest")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let pq_val = if inb
+            .params
+            .vless_decryption
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
+        {
+            "enabled".to_owned()
+        } else {
+            String::new()
+        };
 
         self.modal = Some(Modal::Form(FormModal {
             kind: FormKind::EditInbound {
                 inbound_id: inb.id,
                 node_ids,
+                listen_ip: inb.listen_ip.clone(),
                 enabled: inb.enabled,
                 original_params: Box::new(inb.params.clone()),
             },
@@ -1570,6 +1616,26 @@ impl AppState {
                     "TLS/HY2/TUIC/Trojan 必填",
                 ),
                 FormField::new("扩展参数", extra_val, extra_hint),
+                FormField::new(
+                    "ECH 轮换天数",
+                    ech_rot_val,
+                    "如 14（填>0 自动启用并定期轮换 ECH，留空/0 仅手动）",
+                ),
+                FormField::new(
+                    "Hy2 端口跳跃",
+                    hy2_hop_val,
+                    "如 20000-25000 或 20000-25000@30（留空关闭）",
+                ),
+                FormField::new(
+                    "回落 / 反代伪装",
+                    masq_val,
+                    "Hy2 填 https://... 反代；AnyTLS/VLESS 填 host:port 回落",
+                ),
+                FormField::new(
+                    "后量子加密(PQ)",
+                    pq_val,
+                    "VLESS 填 auto 自动生成，填 off 清除，保持 enabled 不变",
+                ),
             ],
         }));
         self.dirty = true;

@@ -947,7 +947,18 @@ async fn api_keygen(
     let awg = crate::crypto::generate_amnezia_wg_params();
     let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").map_err(internal_err)?;
     let ech_https_rr = crate::crypto::format_ech_https_rr("example.com", &ech.config_base64);
-    Ok(Json(json!({
+    let dubhe_bin = state
+        .store
+        .list_nodes()
+        .ok()
+        .and_then(|ns| {
+            ns.into_iter()
+                .find(|n| !n.dubhe_bin.trim().is_empty())
+                .map(|n| n.dubhe_bin)
+        })
+        .unwrap_or_else(|| "dubhe".to_owned());
+    let mldsa = crate::crypto::generate_mldsa65_via_dubhe(&dubhe_bin);
+    let mut payload = json!({
         "reality_private_key": r_priv,
         "reality_public_key": r_pub,
         "reality_short_id": generate_short_id(8),
@@ -967,7 +978,12 @@ async fn api_keygen(
         "ech_https_rr": ech_https_rr,
         "uuid": generate_uuid(),
         "password": generate_secret_token(18),
-    })))
+    });
+    if let Some((seed, verify)) = mldsa {
+        payload["reality_mldsa65_seed"] = json!(seed);
+        payload["reality_mldsa65_verify"] = json!(verify);
+    }
+    Ok(Json(payload))
 }
 
 async fn api_list_users(

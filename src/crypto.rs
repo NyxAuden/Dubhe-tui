@@ -187,6 +187,29 @@ pub fn generate_vless_encryption_pair() -> (String, String) {
     )
 }
 
+/// 若本机存在 `dubhe` 可执行文件且支持 `mldsa65-keygen`，则直接调用其 FIPS 204 ML-DSA-65 密钥生成。
+pub fn generate_mldsa65_via_dubhe(dubhe_bin: &str) -> Option<(String, String)> {
+    let bin = if dubhe_bin.trim().is_empty() {
+        "dubhe"
+    } else {
+        dubhe_bin.trim()
+    };
+    let out = std::process::Command::new(bin)
+        .arg("mldsa65-keygen")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let seed = val.get("mldsa65_seed")?.as_str()?.trim().to_owned();
+    let verify = val.get("mldsa65_verify")?.as_str()?.trim().to_owned();
+    if seed.is_empty() || verify.is_empty() {
+        return None;
+    }
+    Some((seed, verify))
+}
+
 /// 提取标准 Base64 形态的 `ECHConfigList`（兼容裸 Base64 与 PEM 块）。
 pub fn normalize_ech_config_base64(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
