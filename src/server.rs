@@ -14,7 +14,7 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
-use chrono::Utc;
+use jiff::Timestamp;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -586,7 +586,7 @@ async fn handle_subscription(
         }
     };
 
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
     let status = user.effective_status(now_ms);
     if status != UserStatus::Active {
         let msg = match status {
@@ -855,7 +855,7 @@ async fn api_overview(
     headers: HeaderMap,
 ) -> Result<Json<OverviewResponse>, ApiErr> {
     auth(&headers, &state)?;
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
     let settings = state.store.get_settings().map_err(internal_err)?;
     let nodes = state.store.list_nodes().map_err(internal_err)?;
     let inbounds = state.store.list_inbounds(None).map_err(internal_err)?;
@@ -1033,7 +1033,7 @@ async fn api_preview_node_config(
         &node,
         &inbounds,
         &users,
-        Utc::now().timestamp_millis(),
+        Timestamp::now().as_millisecond(),
     )
     .map_err(bad_req)?;
     Ok(Json(json!({
@@ -1230,7 +1230,7 @@ async fn api_rotate_inbound_ech(
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
     let pub_name = body.and_then(|Json(b)| b.public_name);
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
     let item = state
         .store
         .rotate_inbound_ech(id, pub_name.as_deref(), now_ms)
@@ -1567,7 +1567,7 @@ async fn api_metrics(
     headers: HeaderMap,
 ) -> Result<Response, ApiErr> {
     auth(&headers, &state)?;
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
     let nodes = state.store.list_nodes().map_err(internal_err)?;
     let users = state.store.list_users().map_err(internal_err)?;
 

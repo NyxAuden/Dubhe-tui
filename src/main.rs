@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
 use clap::{Parser, Subcommand};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use dubhe_tui::agent::{AgentConfig, run_agent};
@@ -577,6 +577,7 @@ async fn start_standalone_embedded(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    dubhe_tui::tls::ensure_crypto_provider();
     let cli = Cli::parse();
     let cfg_path = cli.config.unwrap_or_else(default_config_path);
 
@@ -1081,7 +1082,7 @@ async fn main() -> Result<()> {
                     let expires_at_ms = if let Some(d) = expires {
                         Some(parse_date_end_ms(&d)?)
                     } else if days > 0 {
-                        Some(Utc::now().timestamp_millis() + days * 86_400_000)
+                        Some(Timestamp::now().as_millisecond() + days * 86_400_000)
                     } else {
                         None
                     };
@@ -1122,7 +1123,7 @@ async fn main() -> Result<()> {
                     println!(
                         "用户 {} 已续期 -> {}",
                         u.username,
-                        format_expiry(u.expires_at_ms, Utc::now().timestamp_millis())
+                        format_expiry(u.expires_at_ms, Timestamp::now().as_millisecond())
                     );
                 }
                 UserCmd::ResetTraffic { id } => {

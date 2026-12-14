@@ -25,6 +25,12 @@ use tokio_rustls::TlsAcceptor;
 /// 单个 HTTPS 监听允许的最大并发连接数（防扫描器慢连接耗尽 FD/内存）。
 const MAX_TLS_CONNECTIONS: usize = 512;
 
+/// 确保当前进程已安装 Rustls `ring` 密码提供者（供 `reqwest` 与原生 Rustls 监听共用）。
+#[allow(deprecated)]
+pub fn ensure_crypto_provider() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+}
+
 /// TLS 服务端证书与私钥文件路径对。
 #[derive(Clone, Debug)]
 pub struct TlsIdentity {

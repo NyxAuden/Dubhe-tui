@@ -1,6 +1,6 @@
 //! 核心领域模型、数据库实体、节点/入站/用户协议定义、审计与分析 DTO。
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -831,15 +831,16 @@ impl User {
     }
 
     /// 是否到达本月自动流量重置日。
-    pub fn should_auto_reset(&self, now: DateTime<Utc>) -> Option<String> {
+    pub fn should_auto_reset(&self, now: Timestamp) -> Option<String> {
         let reset_day = self.reset_day?;
         if !(1..=28).contains(&reset_day) {
             return None;
         }
-        if now.day() < u32::from(reset_day) {
+        let dt = now.to_zoned(TimeZone::UTC);
+        if dt.day() < reset_day as i8 {
             return None;
         }
-        let ym = format!("{:04}-{:02}", now.year(), now.month());
+        let ym = format!("{:04}-{:02}", dt.year(), dt.month());
         if self.last_reset_ym.as_deref() == Some(ym.as_str()) {
             return None;
         }
@@ -1238,21 +1239,22 @@ pub fn compute_renewed_expiry_ms(
 /// 解析 `YYYY-MM-DD` 为当日 23:59:59 UTC 毫秒时间戳。
 pub fn parse_date_end_ms(text: &str) -> anyhow::Result<i64> {
     let trimmed = text.trim();
-    let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
+    let date: Date = trimmed
+        .parse()
         .map_err(|_| anyhow::anyhow!("日期格式应为 YYYY-MM-DD，收到: {trimmed}"))?;
-    let dt = Utc
-        .with_ymd_and_hms(date.year(), date.month(), date.day(), 23, 59, 59)
-        .single()
-        .ok_or_else(|| anyhow::anyhow!("无效日期: {trimmed}"))?;
-    Ok(dt.timestamp_millis())
+    let dt = date
+        .at(23, 59, 59, 0)
+        .to_zoned(TimeZone::UTC)
+        .map_err(|_| anyhow::anyhow!("无效日期: {trimmed}"))?;
+    Ok(dt.timestamp().as_millisecond())
 }
 
 /// 计算距离到期剩余天数（负数表示已过期天数）。
 pub fn days_until_expiry(expires_at_ms: i64, now_ms: i64) -> i64 {
-    let diff = Duration::milliseconds(expires_at_ms - now_ms);
-    if diff.num_seconds() >= 0 {
-        (diff.num_seconds() + 86_399) / 86_400
+    let diff_secs = (expires_at_ms - now_ms) / 1000;
+    if diff_secs >= 0 {
+        (diff_secs + 86_399) / 86_400
     } else {
-        diff.num_seconds() / 86_400
+        diff_secs / 86_400
     }
 }

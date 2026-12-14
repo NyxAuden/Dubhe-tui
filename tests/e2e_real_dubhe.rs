@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use chrono::Utc;
 use dubhe_tui::agent::{AgentConfig, build_agent_router};
 use dubhe_tui::api_client::PanelClient;
 use dubhe_tui::cert::{generate_self_signed, inspect_certificate};
@@ -29,7 +28,8 @@ use dubhe_tui::models::{
 };
 use dubhe_tui::server::{ControlState, build_admin_router, build_subscription_router};
 use dubhe_tui::sync::SyncEngine;
-use dubhe_tui::tls::{TlsIdentity, serve_router_maybe_tls};
+use dubhe_tui::tls::{TlsIdentity, ensure_crypto_provider, serve_router_maybe_tls};
+use jiff::Timestamp;
 use reqwest::Client;
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -65,6 +65,7 @@ fn find_dubhe_binary() -> Option<PathBuf> {
 }
 
 async fn wait_health(url: &str, token: &str) {
+    ensure_crypto_provider();
     let http = Client::builder().no_proxy().build().unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
@@ -261,7 +262,7 @@ async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
         .await
         .unwrap();
 
-    let exp_ms = Utc::now().timestamp_millis() + 30 * 86_400_000;
+    let exp_ms = Timestamp::now().as_millisecond() + 30 * 86_400_000;
     let alice = panel
         .create_user(&CreateUserRequest {
             username: "alice".into(),
@@ -278,7 +279,7 @@ async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
     // 3. 编译两台节点的初始配置并拉起两个真实 `dubhe` 内核进程。
     let all_inbounds = store.list_inbounds(None).unwrap();
     let all_users = store.list_users().unwrap();
-    let now_ms = Utc::now().timestamp_millis();
+    let now_ms = Timestamp::now().as_millisecond();
 
     let init1 = compile_node_config(&node1, &all_inbounds, &all_users, now_ms).unwrap();
     let init2 = compile_node_config(&node2, &all_inbounds, &all_users, now_ms).unwrap();
@@ -348,6 +349,7 @@ async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
     );
 
     // 5. 验证 HTTP URL 订阅服务：多格式（含 sing-box 1.12+ endpoints[]）+ Profile-Title + 拉取审计。
+    ensure_crypto_provider();
     let http = Client::builder().no_proxy().build().unwrap();
     let sub_url = format!("{sub_base}/sub/{}", alice.sub_token);
 
@@ -488,7 +490,7 @@ async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
     assert!(!deps_before.is_empty());
     let dep_with_alice = deps_before[0].deployment_id.clone();
 
-    let past_ms = Utc::now().timestamp_millis() - 60_000;
+    let past_ms = Timestamp::now().as_millisecond() - 60_000;
     panel
         .update_user(
             alice.id,
@@ -670,7 +672,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
             enabled: true,
             allowed_groups: vec![],
             quota_bytes: 50 * 1024 * 1024 * 1024,
-            expires_at_ms: Some(Utc::now().timestamp_millis() + 10 * 86_400_000),
+            expires_at_ms: Some(Timestamp::now().as_millisecond() + 10 * 86_400_000),
             reset_day: None,
         })
         .unwrap();
@@ -693,6 +695,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
         let _ = serve_router_maybe_tls(listener, router, Some(&identity)).await;
     });
 
+    ensure_crypto_provider();
     let cert_pem = std::fs::read(&generated.cert_path).unwrap();
     let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem).unwrap();
     let https_client = Client::builder()
@@ -1154,7 +1157,7 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
 
     let inbounds = store.list_inbounds(Some(node.id)).unwrap();
     let users = store.list_users().unwrap();
-    let compiled = compile_node_config(&node, &inbounds, &users, Utc::now().timestamp_millis())
+    let compiled = compile_node_config(&node, &inbounds, &users, Timestamp::now().as_millisecond())
         .expect("编译全协议 Dubhe v2 配置成功");
 
     let rendered_json = serde_json::to_string_pretty(&compiled.config).unwrap();

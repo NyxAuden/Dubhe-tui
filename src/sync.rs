@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -87,9 +87,9 @@ impl SyncEngine {
 
     /// 对全部启用节点执行一次完整对账、月度重置和自动配置同步。
     pub async fn sync_all_nodes(&self, force_apply: bool) -> Result<()> {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let _ = self.store.run_billing_resets(now)?;
-        let _ = self.store.run_ech_auto_rotations(now.timestamp_millis())?;
+        let _ = self.store.run_ech_auto_rotations(now.as_millisecond())?;
 
         let nodes = self.store.list_nodes()?;
         let live_ids: HashSet<i64> = nodes.iter().map(|n| n.id).collect();
@@ -199,7 +199,7 @@ impl SyncEngine {
             return Ok(None);
         }
         let all_users = self.store.list_users()?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let compiled = compile_node_config(node, &inbounds, &all_users, now_ms)?;
 
         if !force_apply
@@ -319,8 +319,12 @@ impl SyncEngine {
             let pinned_hash = (|| -> Result<String> {
                 let inbounds = self.store.list_inbounds(Some(node.id))?;
                 let users = self.store.list_users()?;
-                let compiled =
-                    compile_node_config(&node, &inbounds, &users, Utc::now().timestamp_millis())?;
+                let compiled = compile_node_config(
+                    &node,
+                    &inbounds,
+                    &users,
+                    Timestamp::now().as_millisecond(),
+                )?;
                 Ok(compiled.business_hash)
             })()
             .unwrap_or_else(|_| snapshot.business_hash.clone());
@@ -363,7 +367,7 @@ impl SyncEngine {
         let Ok(users) = self.store.list_users() else {
             return;
         };
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let mut dirty = Vec::new();
         {
             let cache = self.pushed_limits.lock().unwrap_or_else(|e| e.into_inner());

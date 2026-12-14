@@ -3,7 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 
 use crate::models::{
     ClusterConnection, Inbound, InboundParams, InboundProtocol, Node, NodeDeployment, NodeMode,
@@ -1704,8 +1704,8 @@ impl AppState {
         let exp_str = user
             .expires_at_ms
             .filter(|v| *v > 0)
-            .and_then(DateTime::<Utc>::from_timestamp_millis)
-            .map(|dt| dt.format("%Y-%m-%d").to_string())
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+            .map(|ts| ts.to_zoned(TimeZone::UTC).date().to_string())
             .unwrap_or_default();
         let reset_str = user.reset_day.map(|d| d.to_string()).unwrap_or_default();
         let groups_str = if user.allowed_groups.is_empty() {

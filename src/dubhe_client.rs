@@ -25,6 +25,7 @@ pub struct DubheAdminClient {
 
 impl DubheAdminClient {
     pub fn new(api_addr: &str, token: &str) -> Result<Self> {
+        crate::tls::ensure_crypto_provider();
         let http = Client::builder()
             .timeout(Duration::from_secs(5))
             .no_proxy()

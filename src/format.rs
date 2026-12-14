@@ -1,7 +1,7 @@
 //! 人类可读字节、日期、速率格式化/解析，以及终端半块 Unicode 二维码渲染器。
 
 use anyhow::{Result, bail};
-use chrono::{DateTime, Local, Utc};
+use jiff::{Timestamp, tz::TimeZone};
 use qrcode::{Color, QrCode};
 
 /// 格式化字节数为人类可读字符串（如 `1.25 GiB`、`512.0 MiB`、`0 B`）。
@@ -69,10 +69,13 @@ pub fn format_expiry(expires_at_ms: Option<i64>, now_ms: i64) -> String {
     let Some(ms) = expires_at_ms.filter(|v| *v > 0) else {
         return "永不过期".to_owned();
     };
-    let Some(dt) = DateTime::<Utc>::from_timestamp_millis(ms) else {
+    let Ok(ts) = Timestamp::from_millisecond(ms) else {
         return "无效日期".to_owned();
     };
-    let date_str = dt.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    let date_str = ts
+        .to_zoned(TimeZone::system())
+        .strftime("%Y-%m-%d")
+        .to_string();
     let days = crate::models::days_until_expiry(ms, now_ms);
     if days < 0 {
         format!("{date_str} (过期{}天)", -days)
@@ -85,9 +88,13 @@ pub fn format_expiry(expires_at_ms: Option<i64>, now_ms: i64) -> String {
 
 /// 格式化时间戳为本地 `HH:MM:SS`。
 pub fn format_time_hms(ts_ms: i64) -> String {
-    DateTime::<Utc>::from_timestamp_millis(ts_ms)
-        .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S").to_string())
-        .unwrap_or_else(|| "--:--:--".to_owned())
+    Timestamp::from_millisecond(ts_ms)
+        .map(|ts| {
+            ts.to_zoned(TimeZone::system())
+                .strftime("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|_| "--:--:--".to_owned())
 }
 
 /// 格式化持续时长（毫秒）。

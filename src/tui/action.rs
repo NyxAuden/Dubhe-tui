@@ -3,7 +3,7 @@
 //! 并通过 `UiMsg` 将结果回传给状态机触发按需重绘。
 
 use anyhow::Result;
-use chrono::Utc;
+use jiff::Timestamp;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
@@ -884,7 +884,7 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                     .map_err(|_| anyhow::anyhow!("有效天数必须为整数"))?
             };
             let expires_at_ms = if days > 0 {
-                Some(Utc::now().timestamp_millis() + days * 86_400_000)
+                Some(Timestamp::now().as_millisecond() + days * 86_400_000)
             } else {
                 None
             };

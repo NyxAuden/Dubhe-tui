@@ -13,8 +13,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use rand::Rng;
+use jiff::Timestamp;
+use rand::RngExt as _;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
@@ -130,8 +130,8 @@ pub fn fallback_diverse_target(exclude_domains: &[String]) -> String {
     } else {
         &pool
     };
-    let mut rng = rand::thread_rng();
-    candidates[rng.gen_range(0..candidates.len())].to_owned()
+    let mut rng = rand::rng();
+    candidates[rng.random_range(0..candidates.len())].to_owned()
 }
 
 /// 在本机执行 REALITY / ShadowTLS 伪装目标并发探测与动态优选。
@@ -308,7 +308,7 @@ pub fn pick_recommended_target(
         .map(|c| 1.0 / (1.0 + (c.score - best_score).max(0.0) * 0.25))
         .collect();
     let total_w: f64 = weights.iter().sum();
-    let mut pick = rand::thread_rng().gen_range(0.0..total_w);
+    let mut pick = rand::rng().random_range(0.0..total_w);
     for (cand, w) in tier.iter().zip(weights.iter()) {
         pick -= *w;
         if pick <= 0.0 {
@@ -711,7 +711,7 @@ fn extract_valid_dns_sans(cert_der: &[u8]) -> Vec<String> {
 fn cert_remaining_days(cert_der: &[u8]) -> Option<i64> {
     let (_, cert) = X509Certificate::from_der(cert_der).ok()?;
     let not_after = cert.validity().not_after.timestamp();
-    let now = Utc::now().timestamp();
+    let now = Timestamp::now().as_second();
     Some((not_after - now) / 86_400)
 }
 
@@ -794,6 +794,7 @@ async fn probe_http_head(
     bool,
     Option<CdnClass>,
 ) {
+    crate::tls::ensure_crypto_provider();
     let Ok(client) = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(timeout)

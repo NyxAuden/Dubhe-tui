@@ -23,6 +23,7 @@ pub struct PanelClient {
 
 impl PanelClient {
     pub fn new(base_url: &str, token: &str) -> Result<Self> {
+        crate::tls::ensure_crypto_provider();
         let http = Client::builder()
             .timeout(Duration::from_secs(15))
             .build()

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{Span, Timestamp, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::crypto::{
@@ -381,7 +381,7 @@ impl Store {
 
     pub fn record_event(&self, level: &str, category: &str, message: &str) -> Result<()> {
         let conn = self.lock();
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         conn.execute(
             "INSERT INTO events(ts_ms, level, category, message) VALUES (?1, ?2, ?3, ?4)",
             params![now_ms, level, category, message],
@@ -420,7 +420,7 @@ impl Store {
         format: &str,
         status_code: u16,
     ) -> Result<()> {
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let ua_trimmed: String = user_agent.chars().take(160).collect();
         let conn = self.lock();
         conn.execute(
@@ -538,7 +538,7 @@ impl Store {
             bail!("Agent 模式节点必须填写 agent_url");
         }
         let multiplier = normalize_multiplier(req.traffic_multiplier)?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
         } else {
@@ -729,7 +729,7 @@ impl Store {
         total_uplink: Option<i64>,
         total_downlink: Option<i64>,
     ) -> Result<()> {
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let conn = self.lock();
         conn.execute(
             "UPDATE nodes SET
@@ -786,7 +786,7 @@ impl Store {
         config_json: &str,
         message: &str,
     ) -> Result<()> {
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let conn = self.lock();
         conn.execute(
             "INSERT INTO node_deployments (
@@ -888,7 +888,7 @@ impl Store {
         }
         autofill_inbound_params(req.protocol, &mut req.params)?;
         let params_json = serde_json::to_string(&req.params)?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let id = {
             let conn = self.lock();
             conn.execute(
@@ -1179,7 +1179,7 @@ impl Store {
         {
             bail!("自动重置日必须在 1..=28 之间");
         }
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let uuid = generate_uuid();
         let password = generate_secret_token(18);
         let ss16 = generate_ss2022_psk(16);
@@ -1251,7 +1251,7 @@ impl Store {
             }
             user.reset_day = day;
         }
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let groups_json = serde_json::to_string(&user.allowed_groups)?;
         {
             let conn = self.lock();
@@ -1279,7 +1279,7 @@ impl Store {
         let user = self
             .get_user(id)?
             .ok_or_else(|| anyhow::anyhow!("用户不存在: {id}"))?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let next_exp = compute_renewed_expiry_ms(user.expires_at_ms, now_ms, req.days);
         {
             let conn = self.lock();
@@ -1309,7 +1309,7 @@ impl Store {
         let user = self
             .get_user(id)?
             .ok_or_else(|| anyhow::anyhow!("用户不存在: {id}"))?;
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         self.lock().execute(
             "UPDATE users SET used_uplink = 0, used_downlink = 0, updated_at_ms = ?1 WHERE id = ?2",
             params![now_ms, id],
@@ -1328,7 +1328,7 @@ impl Store {
             .get_user(id)?
             .ok_or_else(|| anyhow::anyhow!("用户不存在: {id}"))?;
         let token = generate_secret_token(24);
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         self.lock().execute(
             "UPDATE users SET sub_token = ?1, updated_at_ms = ?2 WHERE id = ?3",
             params![token, now_ms, id],
@@ -1361,9 +1361,9 @@ impl Store {
 
     /// 摄取某个节点的 `GET /stats/users` 快照，按节点 `traffic_multiplier` 计算计费增量并入账。
     pub fn ingest_user_stats(&self, node_id: i64, stats: &[DubheUserStat]) -> Result<(i64, i64)> {
-        let now = Utc::now();
-        let now_ms = now.timestamp_millis();
-        let day = now.format("%Y-%m-%d").to_string();
+        let now = Timestamp::now();
+        let now_ms = now.as_millisecond();
+        let day = now.to_zoned(TimeZone::UTC).date().to_string();
         let mut conn = self.lock();
         let tx = conn.transaction()?;
 
@@ -1466,9 +1466,11 @@ impl Store {
         user_id: Option<i64>,
     ) -> Result<Vec<DailyTrafficPoint>> {
         let count = days.clamp(1, 90);
-        let today = Utc::now().date_naive();
-        let start = today - Duration::days((count - 1) as i64);
-        let start_str = start.format("%Y-%m-%d").to_string();
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        let start = today
+            .checked_sub(Span::new().days((count - 1) as i64))
+            .unwrap_or(today);
+        let start_str = start.to_string();
 
         let conn = self.lock();
         let mut by_day: HashMap<String, (i64, i64)> = HashMap::new();
@@ -1508,8 +1510,9 @@ impl Store {
 
         let mut out = Vec::with_capacity(count);
         for offset in 0..count {
-            let d = (start + Duration::days(offset as i64))
-                .format("%Y-%m-%d")
+            let d = start
+                .checked_add(Span::new().days(offset as i64))
+                .unwrap_or(start)
                 .to_string();
             let (up, dn) = by_day.get(&d).copied().unwrap_or((0, 0));
             out.push(DailyTrafficPoint {
@@ -1522,10 +1525,10 @@ impl Store {
     }
 
     /// 检查所有配置了 `reset_day` 的用户，若已到达本月重置日则自动归零已用流量。
-    pub fn run_billing_resets(&self, now: DateTime<Utc>) -> Result<usize> {
+    pub fn run_billing_resets(&self, now: Timestamp) -> Result<usize> {
         let users = self.list_users()?;
         let mut reset_names = Vec::new();
-        let now_ms = now.timestamp_millis();
+        let now_ms = now.as_millisecond();
         {
             let mut conn = self.lock();
             let tx = conn.transaction()?;
@@ -1715,7 +1718,7 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
         params.ech_config = Some(kp.config_base64);
         params.ech_private_key = Some(kp.private_key_base64);
         if params.ech_rotated_at_ms.is_none() {
-            params.ech_rotated_at_ms = Some(Utc::now().timestamp_millis());
+            params.ech_rotated_at_ms = Some(Timestamp::now().as_millisecond());
         }
     }
     Ok(())
@@ -1838,7 +1841,7 @@ fn map_sub_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubAccessLog> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
+    use jiff::civil::date;
     use tempfile::TempDir;
 
     #[test]
@@ -1948,9 +1951,17 @@ mod tests {
         );
 
         // 月度自动重置幂等性。
-        let d14 = Utc.with_ymd_and_hms(2026, 12, 14, 12, 0, 0).unwrap();
+        let d14 = date(2026, 12, 14)
+            .at(12, 0, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp();
         assert_eq!(store.run_billing_resets(d14).unwrap(), 0);
-        let d15 = Utc.with_ymd_and_hms(2026, 12, 15, 0, 5, 0).unwrap();
+        let d15 = date(2026, 12, 15)
+            .at(0, 5, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp();
         assert_eq!(store.run_billing_resets(d15).unwrap(), 1);
         assert_eq!(store.get_user(alice.id).unwrap().unwrap().used_total(), 0);
         assert_eq!(store.run_billing_resets(d15).unwrap(), 0);

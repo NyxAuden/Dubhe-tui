@@ -1172,7 +1172,7 @@ mod tests {
             })
             .unwrap();
         let inbounds = store.list_inbounds(Some(node.id)).unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
+        let now = jiff::Timestamp::now().as_millisecond();
 
         let c1 = compile_node_config(&node, &inbounds, &[], now).unwrap();
         let c2 = compile_node_config(&node, &inbounds, &[], now).unwrap();
@@ -1332,7 +1332,7 @@ mod tests {
             &node,
             &inbounds,
             &users,
-            chrono::Utc::now().timestamp_millis(),
+            jiff::Timestamp::now().as_millisecond(),
         )
         .unwrap();
 

@@ -1768,7 +1768,7 @@ mod tests {
         NodeDeployment, NodeMode, OverviewResponse,
     };
     use crate::subscription::build_user_preview;
-    use chrono::Utc;
+    use jiff::Timestamp;
     use ratatui::backend::TestBackend;
     use state::{CommandPaletteModal, FormField, NodeSort, UserFilter, UserSort};
 
@@ -1805,7 +1805,7 @@ mod tests {
                 params: InboundParams::default(),
             })
             .unwrap();
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = Timestamp::now().as_millisecond();
         let alice = store
             .create_user(CreateUserRequest {
                 username: "alice".into(),
@@ -2021,7 +2021,7 @@ mod tests {
                         active_users: 2,
                         config_json: "{\"version\":2}".into(),
                         message: "applied".into(),
-                        created_at_ms: Utc::now().timestamp_millis(),
+                        created_at_ms: Timestamp::now().as_millisecond(),
                     }],
                     selected: 0,
                 }));

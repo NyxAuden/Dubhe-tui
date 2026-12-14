@@ -34,6 +34,7 @@ impl Default for NodeClient {
 
 impl NodeClient {
     pub fn new() -> Self {
+        crate::tls::ensure_crypto_provider();
         let http = Client::builder()
             .timeout(Duration::from_secs(12))
             .build()

@@ -7,8 +7,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Duration, Utc};
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use jiff::{Span, Timestamp, tz::TimeZone};
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    KeyPair, KeyUsagePurpose,
+};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use serde::{Deserialize, Serialize};
@@ -80,17 +83,28 @@ pub fn generate_self_signed(
     dn.push(DnType::CommonName, clean_domains[0].clone());
     dn.push(DnType::OrganizationName, "Dubhe Self-Signed");
     params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+        KeyUsagePurpose::KeyCertSign,
+    ];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
 
+    let now_z = Timestamp::now().to_zoned(TimeZone::UTC);
     let now = rcgen::date_time_ymd(
-        Utc::now().format("%Y").to_string().parse().unwrap_or(2026),
-        Utc::now().format("%m").to_string().parse().unwrap_or(1),
-        Utc::now().format("%d").to_string().parse().unwrap_or(1),
+        i32::from(now_z.year()),
+        now_z.month() as u8,
+        now_z.day() as u8,
     );
-    let until_dt = Utc::now() + Duration::days(i64::from(days));
+    let until_date = now_z
+        .date()
+        .checked_add(Span::new().days(i64::from(days)))
+        .unwrap_or_else(|_| now_z.date());
     let until = rcgen::date_time_ymd(
-        until_dt.format("%Y").to_string().parse().unwrap_or(2036),
-        until_dt.format("%m").to_string().parse().unwrap_or(1),
-        until_dt.format("%d").to_string().parse().unwrap_or(1),
+        i32::from(until_date.year()),
+        until_date.month() as u8,
+        until_date.day() as u8,
     );
     params.not_before = now;
     params.not_after = until;
@@ -140,13 +154,17 @@ pub fn inspect_certificate(cert_path: &Path) -> Result<CertStatus> {
 
     let nb_ts = parsed.validity().not_before.timestamp();
     let na_ts = parsed.validity().not_after.timestamp();
-    let now_ts = Utc::now().timestamp();
+    let now_ts = Timestamp::now().as_second();
     let days_remaining = (na_ts - now_ts) / 86_400;
 
     let fmt_ts = |ts: i64| {
-        DateTime::<Utc>::from_timestamp(ts, 0)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-            .unwrap_or_else(|| ts.to_string())
+        Timestamp::from_second(ts)
+            .map(|t| {
+                t.to_zoned(TimeZone::UTC)
+                    .strftime("%Y-%m-%d %H:%M:%S UTC")
+                    .to_string()
+            })
+            .unwrap_or_else(|_| ts.to_string())
     };
 
     Ok(CertStatus {

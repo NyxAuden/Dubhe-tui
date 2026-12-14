@@ -6,16 +6,22 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rand::RngCore;
+use rand::TryRng as _;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 
+fn fill_os_random(buf: &mut [u8]) {
+    rand::rngs::SysRng
+        .try_fill_bytes(buf)
+        .expect("操作系统 CSPRNG 获取随机字节失败");
+}
+
 /// 生成 X25519 密钥对（返回 `(private_b64url_nopad, public_b64url_nopad)`，用于 REALITY）。
 pub fn generate_reality_keypair() -> (String, String) {
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    fill_os_random(&mut raw);
     let secret = StaticSecret::from(raw);
     let public = PublicKey::from(&secret);
     (
@@ -27,7 +33,7 @@ pub fn generate_reality_keypair() -> (String, String) {
 /// 生成 WireGuard X25519 密钥对（返回 `(private_std_b64, public_std_b64)`）。
 pub fn generate_wireguard_keypair() -> (String, String) {
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    fill_os_random(&mut raw);
     let secret = StaticSecret::from(raw);
     let public = PublicKey::from(&secret);
     (
@@ -53,14 +59,14 @@ pub fn wireguard_public_from_private(private_b64: &str) -> Result<String> {
 pub fn generate_short_id(byte_len: usize) -> String {
     let len = byte_len.clamp(1, 8);
     let mut buf = vec![0u8; len];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     hex::encode(buf)
 }
 
 /// 生成 Shadowsocks 2022 密钥（16 字节或 32 字节标准 Base64）。
 pub fn generate_ss2022_psk(byte_len: usize) -> String {
     let mut buf = vec![0u8; byte_len];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     STANDARD.encode(buf)
 }
 
@@ -72,28 +78,28 @@ pub fn generate_uuid() -> String {
 /// 生成可见 URL-safe 随机密码/Token（`byte_len` 字节熵）。
 pub fn generate_secret_token(byte_len: usize) -> String {
     let mut buf = vec![0u8; byte_len];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
 /// 生成 `dubhe` 要求的 32 位小写十六进制 `deployment_id`。
 pub fn generate_deployment_id() -> String {
     let mut buf = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     hex::encode(buf)
 }
 
 /// 生成 NW3（Nowhere v3）共享密钥（32 位小写十六进制）。
 pub fn generate_nw3_key() -> String {
     let mut buf = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     hex::encode(buf)
 }
 
 /// 生成 Snell 共享 PSK（32 位小写十六进制 ASCII 字符）。
 pub fn generate_snell_psk() -> String {
     let mut buf = [0u8; 16];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    fill_os_random(&mut buf);
     hex::encode(buf)
 }
 
@@ -119,12 +125,12 @@ pub fn generate_ech_keypair(public_name: &str) -> Result<GeneratedEchKeyPair> {
         anyhow::bail!("ECH public_name 必须是有效 DNS 域名");
     }
     let mut raw = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut raw);
+    fill_os_random(&mut raw);
     let secret = StaticSecret::from(raw);
     let public = PublicKey::from(&secret);
 
     let mut cid_buf = [0u8; 1];
-    rand::rngs::OsRng.fill_bytes(&mut cid_buf);
+    fill_os_random(&mut cid_buf);
     let config_id = if cid_buf[0] == 0 { 1 } else { cid_buf[0] };
 
     // RFC 9849 ECHConfigContents
@@ -260,29 +266,29 @@ pub fn ech_config_id_byte(raw: &str) -> Option<u8> {
 /// 生成一组符合校验约束的 AmneziaWG v2.0 随机混淆参数（含 `S3/S4` 与两两互不相交的 `H1..H4` 区间）。
 pub fn generate_amnezia_wg_params() -> crate::models::AmneziaWgParams {
     use crate::models::AmneziaHeaderSpec;
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
-    let s1 = rng.gen_range(15u16..=80);
-    let mut s2 = rng.gen_range(15u16..=80);
+    use rand::RngExt as _;
+    let mut rng = rand::rng();
+    let s1 = rng.random_range(15u16..=80);
+    let mut s2 = rng.random_range(15u16..=80);
     while 148usize + usize::from(s1) == 92usize + usize::from(s2) {
-        s2 = rng.gen_range(15u16..=80);
+        s2 = rng.random_range(15u16..=80);
     }
-    let mut s3 = rng.gen_range(12u16..=64);
+    let mut s3 = rng.random_range(12u16..=64);
     while 64usize + usize::from(s3) == 148usize + usize::from(s1)
         || 64usize + usize::from(s3) == 92usize + usize::from(s2)
     {
-        s3 = rng.gen_range(12u16..=64);
+        s3 = rng.random_range(12u16..=64);
     }
-    let s4 = rng.gen_range(8u16..=24);
+    let s4 = rng.random_range(8u16..=24);
 
     // 4 段严格互不相交的随机区间（每段宽 50_000~200_000），杜绝单值魔数指纹。
     let mut bases = [0u32; 4];
     for (idx, slot) in bases.iter_mut().enumerate() {
         let sector_start = 100_000u32 + (idx as u32) * 400_000_000;
-        *slot = rng.gen_range(sector_start..=(sector_start + 300_000_000));
+        *slot = rng.random_range(sector_start..=(sector_start + 300_000_000));
     }
     let mk_range = |base: u32, rng: &mut rand::rngs::ThreadRng| {
-        let span = rng.gen_range(50_000u32..=200_000);
+        let span = rng.random_range(50_000u32..=200_000);
         AmneziaHeaderSpec::Range(format!("{base}-{}", base + span))
     };
     let h1 = mk_range(bases[0], &mut rng);

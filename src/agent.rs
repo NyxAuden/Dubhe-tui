@@ -15,7 +15,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use chrono::Utc;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -36,7 +36,10 @@ const LOG_RING_CAPACITY: usize = 1000;
 pub type AgentLogBuffer = Arc<Mutex<VecDeque<String>>>;
 
 pub fn push_agent_log(logs: &AgentLogBuffer, source: &str, line: &str) {
-    let ts = Utc::now().format("%H:%M:%S");
+    let ts = Timestamp::now()
+        .to_zoned(TimeZone::UTC)
+        .strftime("%H:%M:%S")
+        .to_string();
     let entry = format!("[{ts}] [{source}] {line}");
     let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= LOG_RING_CAPACITY {
