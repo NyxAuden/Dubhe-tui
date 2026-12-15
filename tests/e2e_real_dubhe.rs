@@ -1187,7 +1187,9 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
     assert!(preview.clash_yaml.contains("vless-reality-xhttp"));
     assert!(!preview.clash_yaml.contains("vless-xhttp-h3"));
     assert!(preview.clash_yaml.contains("obfs: \"gecko\""));
-    assert!(!preview.clash_yaml.contains("version: 6"));
+    assert!(preview.clash_yaml.contains("type: snell"));
+    assert!(preview.clash_yaml.contains("version: 6"));
+    assert!(preview.clash_yaml.contains("userkey: "));
     assert!(preview.singbox_json.contains("\"type\": \"snell\""));
     assert!(preview.singbox_json.contains("\"type\": \"naive\""));
     assert!(preview.singbox_json.contains("\"type\": \"shadowtls\""));

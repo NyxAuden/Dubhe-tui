@@ -95,7 +95,7 @@ flowchart TB
 
 | `?format=` | 适用客户端 | 输出特性 |
 | :--- | :--- | :--- |
-| `clash`（别名 `mihomo` / `yaml`） | FlClash / Mihomo / Clash Verge Rev / Stash | 覆盖 VLESS (Vision/XHTTP/PQ)、AnyTLS、Hy2 (Salamander/Gecko/跳跃端口)、TUIC、SS2022、Trojan、VMess、WG/AWG v2 (`amnezia-wg-option`)、Snell ≤ v5、ShadowTLS→SS；内置 `fake-ip` 防泄露 DNS、`ip-version: ipv4-prefer`、ECH `ech-opts` 与 MetaCubeX `.mrs` 规则集 |
+| `clash`（别名 `mihomo` / `yaml`） | FlClash / Mihomo / Clash Verge Rev / Stash | 覆盖 VLESS (Vision/XHTTP/PQ)、AnyTLS、Hy2 (Salamander/Gecko/跳跃端口)、TUIC、SS2022、Trojan、VMess、WG/AWG v2 (`amnezia-wg-option`)、Snell v4–v6（v6 含 `userkey`/`mode`）、ShadowTLS→SS；内置 `fake-ip` 防泄露 DNS、`ip-version: ipv4-prefer`、ECH `ech-opts` 与 MetaCubeX `.mrs` 规则集 |
 | `singbox`（别名 `sing-box` / `sb`） | sing-box 1.11 / 1.12+ / SFA / SFI / Hiddify | 原生顶层 `endpoints[]` WireGuard、typed DNS + `default_domain_resolver`、ECH、Hy2 `server_ports`、Snell v4–v6、Naive H2/H3、ShadowTLS detour 与 `.srs` 规则集 |
 | `anywhere`（别名 `ajson`） | Anywhere | 完整对齐 `dubhe export --target anywhere`，原生支持 Nowhere NW3 v3.6、VLESS XHTTP/PQ、Hy2 Gecko、AnyTLS 与 ECH |
 | `xray`（别名 `v2ray`） | Xray-core / v2rayN | 支持全部 7 种正交传输、VLESS Encryption、REALITY `mldsa65Verify` 与 ECH `echConfigList` |

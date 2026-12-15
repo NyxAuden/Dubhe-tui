@@ -1167,9 +1167,9 @@ pub fn render_clash_yaml(
                 true
             }
             InboundProtocol::Snell => {
-                // Mihomo v1.19 实测仅支持 Snell 最高 v5；默认与编译器保持一致为 v6，v6 跳过改由 sing-box 订阅承接。
+                // Mihomo v1.19.35 正式支持 Snell v1..v6（v6 支持 per-user userkey 与 mode，禁用 simple-obfs）。
                 let ver = p.snell_version.unwrap_or(6);
-                if ver > 5 {
+                if ver == 0 || ver > 6 {
                     false
                 } else {
                     let psk = non_empty(p.snell_psk.as_deref()).unwrap_or("");
@@ -1179,7 +1179,14 @@ pub fn render_clash_yaml(
                     block.push_str(&format!("    port: {port}\n"));
                     block.push_str(&format!("    psk: {}\n", yaml_quote(psk)));
                     block.push_str(&format!("    version: {ver}\n"));
-                    if let Some(obfs) = non_empty(p.snell_obfs_mode.as_deref()) {
+                    if ver == 6 {
+                        block.push_str(&format!("    userkey: {}\n", yaml_quote(&user.password)));
+                        if let Some(mode) = non_empty(p.snell_mode.as_deref()) {
+                            block.push_str(&format!("    mode: {}\n", yaml_quote(mode)));
+                        }
+                    } else if let Some(obfs) =
+                        non_empty(p.snell_obfs_mode.as_deref()).filter(|m| *m != "none")
+                    {
                         block.push_str("    obfs-opts:\n");
                         block.push_str(&format!("      mode: {}\n", yaml_quote(obfs)));
                         if let Some(sni) = non_empty(p.sni.as_deref()) {
@@ -2988,10 +2995,12 @@ mod tests {
                 .any(|u| u.contains("type=xhttp") && u.contains("packet%2Dup"))
         );
 
-        // Clash: Snell v5 保留、Snell v6 跳过（防 Mihomo 拒绝），同时支持 XHTTP / VLESS Encryption / Hy2 Gecko / ShadowTLS
+        // Clash/Mihomo v1.19.35+: 同时输出 Snell v5 与 Snell v6（含 userkey/mode），以及 XHTTP / VLESS Encryption / Hy2 Gecko / ShadowTLS
         assert!(preview.clash_yaml.contains("type: snell"));
         assert!(preview.clash_yaml.contains("version: 5"));
-        assert!(!preview.clash_yaml.contains("version: 6"));
+        assert!(preview.clash_yaml.contains("version: 6"));
+        assert!(preview.clash_yaml.contains("userkey: "));
+        assert!(preview.clash_yaml.contains("mode: \"default\""));
         assert!(preview.clash_yaml.contains("network: xhttp"));
         assert!(
             preview
