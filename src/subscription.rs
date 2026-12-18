@@ -87,6 +87,10 @@ impl SubFormat {
 pub struct RenderOptions {
     /// 兼容 sing-box <= 1.10 旧版将 WireGuard 放在 `outbounds[]` 内的格式（`?compat=legacy`）。
     pub legacy_wg: bool,
+    /// 兼容旧版 Clash Meta / Clash Verge / Stash 客户端（`?compat=legacy`）：
+    /// 跳过旧内核不支持的现代协议/传输节点（Snell v6、XHTTP、Hy2 Gecko、AmneziaWG、VLESS Encryption），
+    /// 并剔除可选现代字段（`ech-opts`、`mldsa65-verify`、`ip-version`）。
+    pub legacy_clash: bool,
 }
 
 /// 生成符合 Clash Verge Rev / Mihomo / Hiddify 规范的 `Profile-Title: base64:...` 响应头，
@@ -220,9 +224,10 @@ pub fn render_subscription_body(
             STANDARD.encode(joined.as_bytes())
         }
         SubFormat::RawUri => render_uris(user, &endpoints).join("\n") + "\n",
-        SubFormat::Clash => render_clash_yaml(
+        SubFormat::Clash => render_clash_yaml_with_compat(
             &settings.profile_title,
             &settings.sub_route_mode,
+            opts.legacy_clash,
             user,
             &endpoints,
             all_users,
@@ -672,7 +677,12 @@ fn yaml_quote(s: &str) -> String {
 }
 
 /// 为 Clash/Mihomo 追加正交传输层配置；若客户端不支持该传输层则返回 `false` 跳过该节点。
-fn append_clash_transport(block: &mut String, inbound: &Inbound, default_host: &str) -> bool {
+fn append_clash_transport(
+    block: &mut String,
+    inbound: &Inbound,
+    default_host: &str,
+    legacy: bool,
+) -> bool {
     let p = &inbound.params;
     match effective_transport_kind(inbound).as_deref() {
         None => {
@@ -708,7 +718,7 @@ fn append_clash_transport(block: &mut String, inbound: &Inbound, default_host: &
             block.push_str(&format!("        Host: {}\n", yaml_quote(host)));
             true
         }
-        Some("xhttp") if !p.xhttp_h3 => {
+        Some("xhttp") if !legacy && !p.xhttp_h3 => {
             let path = non_empty(p.xhttp_path.as_deref()).unwrap_or("/xhttp");
             let mode = non_empty(p.xhttp_mode.as_deref()).unwrap_or("auto");
             block.push_str("    network: xhttp\n");
@@ -750,6 +760,17 @@ fn append_clash_transport(block: &mut String, inbound: &Inbound, default_host: &
 pub fn render_clash_yaml(
     title: &str,
     route_mode: &str,
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
+    render_clash_yaml_with_compat(title, route_mode, false, user, endpoints, all_users)
+}
+
+pub fn render_clash_yaml_with_compat(
+    title: &str,
+    route_mode: &str,
+    legacy: bool,
     user: &User,
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
@@ -871,23 +892,76 @@ pub fn render_clash_yaml(
         let mut block = String::new();
         let included = match inbound.protocol {
             InboundProtocol::VlessReality => {
-                let sni = non_empty(p.reality_server_name.as_deref())
-                    .or_else(|| non_empty(p.reality_target.as_deref()))
-                    .unwrap_or("aws.amazon.com");
-                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
-                block.push_str("    type: vless\n");
-                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
-                block.push_str(&format!("    port: {port}\n"));
-                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
-                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
-                    .filter(|e| !e.eq_ignore_ascii_case("none"))
-                {
-                    block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
+                let vless_enc = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"));
+                if legacy && vless_enc.is_some() {
+                    false
+                } else {
+                    let sni = non_empty(p.reality_server_name.as_deref())
+                        .or_else(|| non_empty(p.reality_target.as_deref()))
+                        .unwrap_or("aws.amazon.com");
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: vless\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                    if let Some(enc_str) = vless_enc {
+                        block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
+                    }
+                    block.push_str("    udp: true\n");
+                    block.push_str("    tls: true\n");
+                    let ok = append_clash_transport(&mut block, inbound, sni, legacy);
+                    if ok {
+                        if transport_kind.is_none() {
+                            block.push_str(&format!(
+                                "    flow: {}\n",
+                                yaml_quote(
+                                    non_empty(p.vless_flow.as_deref())
+                                        .unwrap_or("xtls-rprx-vision")
+                                )
+                            ));
+                        }
+                        block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
+                        block.push_str("    client-fingerprint: chrome\n");
+                        block.push_str("    reality-opts:\n");
+                        block.push_str(&format!(
+                            "      public-key: {}\n",
+                            yaml_quote(p.reality_public_key.as_deref().unwrap_or(""))
+                        ));
+                        block.push_str(&format!(
+                            "      short-id: {}\n",
+                            yaml_quote(p.reality_short_id.as_deref().unwrap_or(""))
+                        ));
+                        if !legacy && let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref())
+                        {
+                            block.push_str(&format!("      mldsa65-verify: {}\n", yaml_quote(pqv)));
+                        }
+                    }
+                    ok
                 }
-                block.push_str("    udp: true\n");
-                block.push_str("    tls: true\n");
-                let ok = append_clash_transport(&mut block, inbound, sni);
-                if ok {
+            }
+            InboundProtocol::VlessTls => {
+                let vless_enc = non_empty(p.vless_encryption.as_deref())
+                    .filter(|e| !e.eq_ignore_ascii_case("none"));
+                if legacy && vless_enc.is_some() {
+                    false
+                } else {
+                    let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: vless\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
+                    if let Some(enc_str) = vless_enc {
+                        block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
+                    }
+                    block.push_str("    udp: true\n");
+                    block.push_str("    tls: true\n");
+                    block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                    if !legacy {
+                        append_clash_ech(&mut block, inbound);
+                    }
                     if transport_kind.is_none() {
                         block.push_str(&format!(
                             "    flow: {}\n",
@@ -895,51 +969,10 @@ pub fn render_clash_yaml(
                                 non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision")
                             )
                         ));
+                        true
+                    } else {
+                        append_clash_transport(&mut block, inbound, sni, legacy)
                     }
-                    block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
-                    block.push_str("    client-fingerprint: chrome\n");
-                    block.push_str("    reality-opts:\n");
-                    block.push_str(&format!(
-                        "      public-key: {}\n",
-                        yaml_quote(p.reality_public_key.as_deref().unwrap_or(""))
-                    ));
-                    block.push_str(&format!(
-                        "      short-id: {}\n",
-                        yaml_quote(p.reality_short_id.as_deref().unwrap_or(""))
-                    ));
-                    if let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref()) {
-                        block.push_str(&format!("      mldsa65-verify: {}\n", yaml_quote(pqv)));
-                    }
-                }
-                ok
-            }
-            InboundProtocol::VlessTls => {
-                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
-                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
-                block.push_str("    type: vless\n");
-                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
-                block.push_str(&format!("    port: {port}\n"));
-                block.push_str(&format!("    uuid: {}\n", yaml_quote(&user.uuid)));
-                if let Some(enc_str) = non_empty(p.vless_encryption.as_deref())
-                    .filter(|e| !e.eq_ignore_ascii_case("none"))
-                {
-                    block.push_str(&format!("    encryption: {}\n", yaml_quote(enc_str)));
-                }
-                block.push_str("    udp: true\n");
-                block.push_str("    tls: true\n");
-                block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
-                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                append_clash_ech(&mut block, inbound);
-                if transport_kind.is_none() {
-                    block.push_str(&format!(
-                        "    flow: {}\n",
-                        yaml_quote(
-                            non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision")
-                        )
-                    ));
-                    true
-                } else {
-                    append_clash_transport(&mut block, inbound, sni)
                 }
             }
             InboundProtocol::TrojanTls => {
@@ -952,48 +985,57 @@ pub fn render_clash_yaml(
                 block.push_str("    udp: true\n");
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                append_clash_ech(&mut block, inbound);
+                if !legacy {
+                    append_clash_ech(&mut block, inbound);
+                }
                 if transport_kind.is_some() {
-                    append_clash_transport(&mut block, inbound, sni)
+                    append_clash_transport(&mut block, inbound, sni, legacy)
                 } else {
                     true
                 }
             }
             InboundProtocol::Hysteria2 => {
-                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
-                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
-                block.push_str("    type: hysteria2\n");
-                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
-                block.push_str(&format!("    port: {port}\n"));
-                block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
-                block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
-                block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                append_clash_ech(&mut block, inbound);
-                if let Some(obfs) = non_empty(p.obfs_password.as_deref()) {
-                    let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
-                    block.push_str(&format!("    obfs: {}\n", yaml_quote(obfs_kind)));
-                    block.push_str(&format!("    obfs-password: {}\n", yaml_quote(obfs)));
-                    if obfs_kind.eq_ignore_ascii_case("gecko") {
-                        if let Some(min) = p.gecko_min_packet_size {
-                            block.push_str(&format!("    obfs-min-packet-size: {min}\n"));
-                        }
-                        if let Some(max) = p.gecko_max_packet_size {
-                            block.push_str(&format!("    obfs-max-packet-size: {max}\n"));
+                let obfs_pass = non_empty(p.obfs_password.as_deref());
+                let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                if legacy && obfs_pass.is_some() && obfs_kind.eq_ignore_ascii_case("gecko") {
+                    false
+                } else {
+                    let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: hysteria2\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                    block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                    if !legacy {
+                        append_clash_ech(&mut block, inbound);
+                    }
+                    if let Some(obfs) = obfs_pass {
+                        block.push_str(&format!("    obfs: {}\n", yaml_quote(obfs_kind)));
+                        block.push_str(&format!("    obfs-password: {}\n", yaml_quote(obfs)));
+                        if obfs_kind.eq_ignore_ascii_case("gecko") {
+                            if let Some(min) = p.gecko_min_packet_size {
+                                block.push_str(&format!("    obfs-min-packet-size: {min}\n"));
+                            }
+                            if let Some(max) = p.gecko_max_packet_size {
+                                block.push_str(&format!("    obfs-max-packet-size: {max}\n"));
+                            }
                         }
                     }
+                    if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                        block.push_str(&format!("    up: \"{up} Mbps\"\n"));
+                    }
+                    if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                        block.push_str(&format!("    down: \"{down} Mbps\"\n"));
+                    }
+                    if let Some(ports) = non_empty(p.hy2_ports.as_deref()) {
+                        block.push_str(&format!("    ports: {}\n", yaml_quote(ports)));
+                        let interval = p.hy2_hop_interval.filter(|v| *v > 0).unwrap_or(30);
+                        block.push_str(&format!("    hop-interval: {interval}\n"));
+                    }
+                    true
                 }
-                if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
-                    block.push_str(&format!("    up: \"{up} Mbps\"\n"));
-                }
-                if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
-                    block.push_str(&format!("    down: \"{down} Mbps\"\n"));
-                }
-                if let Some(ports) = non_empty(p.hy2_ports.as_deref()) {
-                    block.push_str(&format!("    ports: {}\n", yaml_quote(ports)));
-                    let interval = p.hy2_hop_interval.filter(|v| *v > 0).unwrap_or(30);
-                    block.push_str(&format!("    hop-interval: {interval}\n"));
-                }
-                true
             }
             InboundProtocol::Tuic => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
@@ -1018,7 +1060,9 @@ pub fn render_clash_yaml(
                     block.push_str("    reduce-rtt: true\n");
                 }
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                append_clash_ech(&mut block, inbound);
+                if !legacy {
+                    append_clash_ech(&mut block, inbound);
+                }
                 true
             }
             InboundProtocol::Shadowsocks => {
@@ -1033,71 +1077,78 @@ pub fn render_clash_yaml(
                 true
             }
             InboundProtocol::Wireguard => {
-                let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
-                let ip = wireguard_client_ip(subnet, user.id, all_users)
-                    .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
-                let ip_only = ip.split('/').next().unwrap_or("10.88.0.2");
-                block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
-                block.push_str("    type: wireguard\n");
-                block.push_str(&format!("    server: {}\n", yaml_quote(host)));
-                block.push_str(&format!("    port: {port}\n"));
-                block.push_str(&format!("    ip: {}\n", yaml_quote(ip_only)));
-                block.push_str(&format!(
-                    "    private-key: {}\n",
-                    yaml_quote(&user.wg_private_key)
-                ));
-                block.push_str(&format!(
-                    "    public-key: {}\n",
-                    yaml_quote(p.wg_public_key.as_deref().unwrap_or(""))
-                ));
-                block.push_str(&format!("    mtu: {}\n", p.wg_mtu.unwrap_or(1420)));
-                block.push_str("    allowed-ips: ['0.0.0.0/0']\n");
-                block.push_str("    remote-dns-resolve: true\n");
-                if let Some(awg) = &p.wg_amnezia {
-                    block.push_str("    amnezia-wg-option:\n");
-                    if awg.is_v2() {
-                        block.push_str("      version: 2\n");
-                    }
-                    block.push_str(&format!("      jc: {}\n", awg.jc));
-                    block.push_str(&format!("      jmin: {}\n", awg.jmin));
-                    block.push_str(&format!("      jmax: {}\n", awg.jmax));
-                    block.push_str(&format!("      s1: {}\n", awg.s1));
-                    block.push_str(&format!("      s2: {}\n", awg.s2));
-                    if awg.s3 > 0 {
-                        block.push_str(&format!("      s3: {}\n", awg.s3));
-                    }
-                    if awg.s4 > 0 {
-                        block.push_str(&format!("      s4: {}\n", awg.s4));
-                    }
-                    for (k, h) in [
-                        ("h1", &awg.h1),
-                        ("h2", &awg.h2),
-                        ("h3", &awg.h3),
-                        ("h4", &awg.h4),
-                    ] {
-                        match h {
-                            crate::models::AmneziaHeaderSpec::Single(v) => {
-                                block.push_str(&format!("      {k}: {v}\n"));
+                if legacy && p.wg_amnezia.is_some() {
+                    false
+                } else {
+                    let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
+                    let ip = wireguard_client_ip(subnet, user.id, all_users)
+                        .unwrap_or_else(|_| "10.88.0.2/32".to_owned());
+                    let ip_only = ip.split('/').next().unwrap_or("10.88.0.2");
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: wireguard\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    ip: {}\n", yaml_quote(ip_only)));
+                    block.push_str(&format!(
+                        "    private-key: {}\n",
+                        yaml_quote(&user.wg_private_key)
+                    ));
+                    block.push_str(&format!(
+                        "    public-key: {}\n",
+                        yaml_quote(p.wg_public_key.as_deref().unwrap_or(""))
+                    ));
+                    block.push_str(&format!("    mtu: {}\n", p.wg_mtu.unwrap_or(1420)));
+                    block.push_str("    allowed-ips: ['0.0.0.0/0']\n");
+                    block.push_str("    remote-dns-resolve: true\n");
+                    if let Some(awg) = &p.wg_amnezia {
+                        block.push_str("    amnezia-wg-option:\n");
+                        if awg.is_v2() {
+                            block.push_str("      version: 2\n");
+                        }
+                        block.push_str(&format!("      jc: {}\n", awg.jc));
+                        block.push_str(&format!("      jmin: {}\n", awg.jmin));
+                        block.push_str(&format!("      jmax: {}\n", awg.jmax));
+                        block.push_str(&format!("      s1: {}\n", awg.s1));
+                        block.push_str(&format!("      s2: {}\n", awg.s2));
+                        if awg.s3 > 0 {
+                            block.push_str(&format!("      s3: {}\n", awg.s3));
+                        }
+                        if awg.s4 > 0 {
+                            block.push_str(&format!("      s4: {}\n", awg.s4));
+                        }
+                        for (k, h) in [
+                            ("h1", &awg.h1),
+                            ("h2", &awg.h2),
+                            ("h3", &awg.h3),
+                            ("h4", &awg.h4),
+                        ] {
+                            match h {
+                                crate::models::AmneziaHeaderSpec::Single(v) => {
+                                    block.push_str(&format!("      {k}: {v}\n"));
+                                }
+                                crate::models::AmneziaHeaderSpec::Range(s) => {
+                                    block.push_str(&format!(
+                                        "      {k}: {}\n",
+                                        yaml_quote(s.trim())
+                                    ));
+                                }
                             }
-                            crate::models::AmneziaHeaderSpec::Range(s) => {
-                                block.push_str(&format!("      {k}: {}\n", yaml_quote(s.trim())));
+                        }
+                        for (k, v) in [
+                            ("i1", &awg.i1),
+                            ("i2", &awg.i2),
+                            ("i3", &awg.i3),
+                            ("i4", &awg.i4),
+                            ("i5", &awg.i5),
+                        ] {
+                            if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                block.push_str(&format!("      {k}: {}\n", yaml_quote(s)));
                             }
                         }
                     }
-                    for (k, v) in [
-                        ("i1", &awg.i1),
-                        ("i2", &awg.i2),
-                        ("i3", &awg.i3),
-                        ("i4", &awg.i4),
-                        ("i5", &awg.i5),
-                    ] {
-                        if let Some(s) = v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                            block.push_str(&format!("      {k}: {}\n", yaml_quote(s)));
-                        }
-                    }
+                    block.push_str("    udp: true\n");
+                    true
                 }
-                block.push_str("    udp: true\n");
-                true
             }
             InboundProtocol::AnyTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
@@ -1108,7 +1159,9 @@ pub fn render_clash_yaml(
                 block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
                 block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                 block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                append_clash_ech(&mut block, inbound);
+                if !legacy {
+                    append_clash_ech(&mut block, inbound);
+                }
                 block.push_str("    udp: true\n");
                 true
             }
@@ -1133,9 +1186,11 @@ pub fn render_clash_yaml(
                         block.push_str(&format!("    servername: {}\n", yaml_quote(sni)));
                     }
                     block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
-                    append_clash_ech(&mut block, inbound);
+                    if !legacy {
+                        append_clash_ech(&mut block, inbound);
+                    }
                 }
-                append_clash_transport(&mut block, inbound, host)
+                append_clash_transport(&mut block, inbound, host, legacy)
             }
             InboundProtocol::Socks5 | InboundProtocol::Mixed => {
                 let has_tls = has_optional_tls(inbound);
@@ -1167,9 +1222,11 @@ pub fn render_clash_yaml(
                 true
             }
             InboundProtocol::Snell => {
-                // Mihomo v1.19.35 正式支持 Snell v1..v6（v6 支持 per-user userkey 与 mode，禁用 simple-obfs）。
+                // Mihomo v1.19.35 正式支持 Snell v1..v6（v6 支持 per-user userkey 与 mode，禁用 simple-obfs）；
+                // 旧版 Clash Meta（?compat=legacy）仅支持到 Snell v5。
                 let ver = p.snell_version.unwrap_or(6);
-                if ver == 0 || ver > 6 {
+                let max_ver = if legacy { 5 } else { 6 };
+                if ver == 0 || ver > max_ver {
                     false
                 } else {
                     let psk = non_empty(p.snell_psk.as_deref()).unwrap_or("");
@@ -1228,7 +1285,7 @@ pub fn render_clash_yaml(
         };
 
         if included {
-            if host.trim().parse::<std::net::IpAddr>().is_err() {
+            if !legacy && host.trim().parse::<std::net::IpAddr>().is_err() {
                 block.push_str("    ip-version: ipv4-prefer\n");
             }
             names.push(name);
@@ -2744,7 +2801,10 @@ mod tests {
         // ?compat=legacy 兼容 sing-box <= 1.10 将 WireGuard 放回 outbounds[]
         let legacy_sb_text = render_subscription_body(
             SubFormat::SingBox,
-            RenderOptions { legacy_wg: true },
+            RenderOptions {
+                legacy_wg: true,
+                ..Default::default()
+            },
             &settings,
             &user,
             &nodes,
@@ -3383,5 +3443,258 @@ mod tests {
             1
         );
         assert!(wg_conf.contains("skipped 1 additional WG inbound(s)"));
+    }
+
+    #[test]
+    fn clash_legacy_compat_filters_modern_nodes_and_strips_optional_fields() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "us-legacy".into(),
+                public_host: "us.example.com".into(),
+                group_name: "US".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/etc/dubhe/config.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "test_admin_token_123456".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+
+        // 1. 应保留但剥离可选现代字段（mldsa65-verify / ip-version）：VLESS+REALITY Vision
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-vision".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "::".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    reality_mldsa65_verify: Some("test-pqv-verify".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 2. 应保留但剥离 ech-opts：Hysteria2 Salamander + ECH
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-sal".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "::".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    ech_public_name: Some("cloudflare-ech.com".into()),
+                    obfs_type: Some("salamander".into()),
+                    obfs_password: Some("sal-secret".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 3. 应保留：Snell v5
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-v5".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "::".into(),
+                listen_port: 6150,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    snell_version: Some(5),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 4. 应跳过：Snell v6
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-v6".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "::".into(),
+                listen_port: 6160,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    snell_version: Some(6),
+                    snell_mode: Some("mix".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 5. 应跳过：VLESS XHTTP
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-xhttp".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "::".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    transport_type: Some("xhttp".into()),
+                    xhttp_path: Some("/xhttp".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 6. 应跳过：VLESS Encryption
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-pq".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "::".into(),
+                listen_port: 8445,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    vless_encryption: Some("mlkem768x25519plus.native.0rtt.test".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 7. 应跳过：Hysteria2 Gecko
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-gecko".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "::".into(),
+                listen_port: 8446,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    obfs_type: Some("gecko".into()),
+                    obfs_password: Some("gecko-secret".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        // 8. 应跳过：AmneziaWG
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "wg-awg".into(),
+                protocol: InboundProtocol::Wireguard,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 51820,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    wg_amnezia: Some(crate::crypto::generate_amnezia_wg_params()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["US".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+        let settings = AppSettings::default();
+
+        // 默认模式包含全部现代特性
+        let modern = render_subscription_body(
+            SubFormat::Clash,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        );
+        for expected in [
+            "vless-vision",
+            "hy2-sal",
+            "snell-v5",
+            "snell-v6",
+            "vless-xhttp",
+            "vless-pq",
+            "hy2-gecko",
+            "wg-awg",
+            "mldsa65-verify:",
+            "ech-opts:",
+            "ip-version: ipv4-prefer",
+            "network: xhttp",
+            "obfs: \"gecko\"",
+            "amnezia-wg-option:",
+            "version: 6",
+        ] {
+            assert!(modern.contains(expected), "modern clash missing {expected}");
+        }
+
+        // Legacy 模式仅保留旧版兼容节点并剥离现代可选字段
+        let legacy = render_subscription_body(
+            SubFormat::Clash,
+            RenderOptions {
+                legacy_wg: true,
+                legacy_clash: true,
+            },
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        );
+        for kept in [
+            "vless-vision",
+            "hy2-sal",
+            "snell-v5",
+            "version: 5",
+            "obfs: \"salamander\"",
+        ] {
+            assert!(legacy.contains(kept), "legacy clash should keep {kept}");
+        }
+        for dropped in [
+            "snell-v6",
+            "vless-xhttp",
+            "vless-pq",
+            "hy2-gecko",
+            "wg-awg",
+            "mldsa65-verify:",
+            "ech-opts:",
+            "ip-version: ipv4-prefer",
+            "network: xhttp",
+            "obfs: \"gecko\"",
+            "amnezia-wg-option:",
+            "version: 6",
+            "encryption:",
+        ] {
+            assert!(
+                !legacy.contains(dropped),
+                "legacy clash should drop {dropped}"
+            );
+        }
     }
 }

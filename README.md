@@ -91,7 +91,7 @@ flowchart TB
 
 ### 多格式 URL 订阅服务 (`/sub/{token}`)
 
-客户端请求 `https://<sub-host>/sub/<token>` 时按 `User-Agent` 自动适配格式，或通过 `?format=` 显式指定（`?compat=legacy` 用于 sing-box ≤ 1.10 WireGuard 兼容）：
+客户端请求 `https://<sub-host>/sub/<token>` 时按 `User-Agent` 自动适配格式，或通过 `?format=` 显式指定（`?compat=legacy` 同时启用 **sing-box ≤ 1.10 WireGuard 兼容** 与 **旧版 Clash Meta / Clash Verge / Stash 降级模式**：自动跳过 Snell v6、XHTTP、Hy2 Gecko、AmneziaWG、VLESS Encryption 节点并剥离 `ech-opts` / `mldsa65-verify` / `ip-version`）：
 
 | `?format=` | 适用客户端 | 输出特性 |
 | :--- | :--- | :--- |
@@ -128,7 +128,7 @@ flowchart TB
 ### 浏览器与 API 安全机制
 
 - **认证隔离**：WebUI 使用 `admin_token` 调用 `POST /api/v1/auth/login` 换取 256-bit 内存会话令牌（24 小时滑动过期、上限 256 会话淘汰），下发严格路径隔离的 `HttpOnly; SameSite=Strict`（HTTPS 下强制 `; Secure`）Cookie；`GET /api/v1/auth/session` 仅校验 Cookie，不接受 Bearer 令牌；显式携带 `Authorization` 头时严格校验 Bearer，禁止回退到 Cookie。
-- **防爆破与限流**：Admin API 与 Remote Agent 均内置每 IP 鉴权失败限流（20 次/分钟触发 `429 Retry-After: 60`）；订阅端点内置每 IP 60 次/分钟限流（超限请求快速返回 `429` 且不写 SQLite，防止审计日志驱逐与写放大）；仅当对端来自回环地址时才信任 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`。
+- **防爆破、限流与订阅泄露检测**：Admin API 与 Remote Agent 均内置每 IP 鉴权失败限流（20 次/分钟触发 `429 Retry-After: 60`）；订阅端点内置每 IP 60 次/分钟限流（超限请求快速返回 `429` 且不写 SQLite，防止审计日志驱逐与写放大）以及**滑动窗口订阅泄露检测**（单用户 15 分钟内被 ≥ 5 个不同来源 IP 拉取订阅时自动写入去重 `sub_leak` 警告审计日志，轮换 `sub_token` 后自动重置窗口）；仅当对端来自回环地址时才信任 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`。
 - **CSRF 与响应头加固**：非 Bearer 发起的所有 `/api/v1/*` 状态变更请求（`POST`/`PUT`/`DELETE`/`PATCH`）必须携带 `X-Requested-With: dubhe-web`；WebUI 静态资源强制下发 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`base-uri 'none'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`；矢量二维码端点 `/api/v1/qr.svg` 额外附加 `Content-Security-Policy: default-src 'none'; sandbox`。
 
 ---

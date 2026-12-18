@@ -162,12 +162,105 @@ impl SubRateLimiter {
     }
 }
 
+const SUB_LEAK_WINDOW: Duration = Duration::from_secs(15 * 60);
+const SUB_LEAK_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+const SUB_LEAK_DISTINCT_IP_THRESHOLD: usize = 5;
+const SUB_LEAK_MAX_IPS_PER_USER: usize = 64;
+
+struct UserIpWindow {
+    ips: HashMap<String, Instant>,
+    last_alert: Option<Instant>,
+}
+
+/// 订阅泄露异常检测器：按用户维护滑动时间窗内拉取订阅的来源 IP 集合。
+/// 当单个用户在窗口内被超过阈值的不同 IP 拉取订阅时触发去重审计告警，提示轮换 `sub_token`。
+#[derive(Clone)]
+pub struct SubAnomalyDetector {
+    threshold: usize,
+    window: Duration,
+    cooldown: Duration,
+    users: Arc<Mutex<HashMap<i64, UserIpWindow>>>,
+}
+
+impl SubAnomalyDetector {
+    pub fn new(threshold: usize, window: Duration, cooldown: Duration) -> Self {
+        Self {
+            threshold: threshold.max(2),
+            window,
+            cooldown,
+            users: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn default_policy() -> Self {
+        Self::new(
+            SUB_LEAK_DISTINCT_IP_THRESHOLD,
+            SUB_LEAK_WINDOW,
+            SUB_LEAK_COOLDOWN,
+        )
+    }
+
+    /// 记录某用户一次成功的订阅拉取；若在当前冷却期内首次达到不同 IP 告警阈值，返回窗口内不同 IP 数量。
+    pub fn record(&self, user_id: i64, ip: &str) -> Option<usize> {
+        self.record_at(user_id, ip, Instant::now())
+    }
+
+    fn record_at(&self, user_id: i64, ip: &str, now: Instant) -> Option<usize> {
+        let ip = ip.trim();
+        if ip.is_empty() || ip == "unknown" {
+            return None;
+        }
+        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        if users.len() > 4096 {
+            users.retain(|_, w| {
+                w.ips.retain(|_, ts| now.duration_since(*ts) < self.window);
+                !w.ips.is_empty()
+                    || w.last_alert
+                        .is_some_and(|last| now.duration_since(last) < self.cooldown)
+            });
+        }
+        if users.len() >= 8192 && !users.contains_key(&user_id) {
+            return None;
+        }
+        let entry = users.entry(user_id).or_insert_with(|| UserIpWindow {
+            ips: HashMap::new(),
+            last_alert: None,
+        });
+        entry
+            .ips
+            .retain(|_, ts| now.duration_since(*ts) < self.window);
+        if let Some(ts) = entry.ips.get_mut(ip) {
+            *ts = now;
+        } else if entry.ips.len() < SUB_LEAK_MAX_IPS_PER_USER {
+            entry.ips.insert(ip.to_owned(), now);
+        }
+        let distinct = entry.ips.len();
+        if distinct >= self.threshold {
+            let in_cooldown = entry
+                .last_alert
+                .is_some_and(|last| now.duration_since(last) < self.cooldown);
+            if !in_cooldown {
+                entry.last_alert = Some(now);
+                return Some(distinct);
+            }
+        }
+        None
+    }
+
+    /// 轮换用户订阅令牌后清理旧窗口状态，避免旧 IP 记录触发误报。
+    pub fn reset_user(&self, user_id: i64) {
+        let mut users = self.users.lock().unwrap_or_else(|e| e.into_inner());
+        users.remove(&user_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlState {
     pub store: Store,
     pub sync: SyncEngine,
     pub admin_token: Arc<String>,
     pub sub_limiter: SubRateLimiter,
+    pub sub_anomaly: SubAnomalyDetector,
     pub admin_auth_limiter: SubRateLimiter,
     pub sessions: WebSessionStore,
 }
@@ -179,6 +272,7 @@ impl ControlState {
             sync,
             admin_token: Arc::new(admin_token),
             sub_limiter: SubRateLimiter::new(60, Duration::from_secs(60)),
+            sub_anomaly: SubAnomalyDetector::default_policy(),
             admin_auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
             sessions: WebSessionStore::default(),
         }
@@ -611,11 +705,13 @@ async fn handle_subscription(
     let inbounds = state.store.list_inbounds(None).unwrap_or_default();
     let all_users = state.store.list_users().unwrap_or_default();
 
+    let compat_legacy = query
+        .compat
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case("legacy"));
     let opts = RenderOptions {
-        legacy_wg: query
-            .compat
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("legacy")),
+        legacy_wg: compat_legacy,
+        legacy_clash: compat_legacy,
     };
     let body = render_subscription_body(fmt, opts, &settings, &user, &nodes, &inbounds, &all_users);
 
@@ -627,6 +723,20 @@ async fn handle_subscription(
         fmt.as_str(),
         StatusCode::OK.as_u16(),
     );
+    if let Some(distinct_ips) = state.sub_anomaly.record(user.id, &client_ip) {
+        let msg = format!(
+            "疑似订阅泄露：用户 {} 在 15 分钟内被 {} 个不同 IP 拉取订阅（最新来源 {}），建议及时轮换 sub_token",
+            user.username, distinct_ips, client_ip
+        );
+        tracing::warn!(
+            user_id = user.id,
+            username = %user.username,
+            distinct_ips,
+            client_ip = %client_ip,
+            "subscription leak anomaly detected"
+        );
+        let _ = state.store.record_event("warn", "sub_leak", &msg);
+    }
 
     let mut resp = (StatusCode::OK, body).into_response();
     let h = resp.headers_mut();
@@ -1391,6 +1501,7 @@ async fn api_reset_token(
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
     let user = state.store.reset_user_token(id).map_err(bad_req)?;
+    state.sub_anomaly.reset_user(id);
     Ok(Json(json!(user)))
 }
 
@@ -1839,13 +1950,31 @@ mod tests {
         extra_headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> (u16, HashMap<String, String>, String) {
+        send_in_memory_http_from(
+            router,
+            "203.0.113.42:40000".parse().unwrap(),
+            method,
+            path,
+            extra_headers,
+            body,
+        )
+        .await
+    }
+
+    async fn send_in_memory_http_from(
+        router: Router,
+        peer: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> (u16, HashMap<String, String>, String) {
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use hyper_util::server::conn::auto::Builder as HyperBuilder;
         use hyper_util::service::TowerToHyperService;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (mut client_io, server_io) = tokio::io::duplex(65_536);
-        let peer: SocketAddr = "203.0.113.42:40000".parse().unwrap();
         let conn_router = router.layer(axum::middleware::from_fn(
             move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
                 req.extensions_mut().insert(ConnectInfo(peer));
@@ -2083,5 +2212,183 @@ mod tests {
         )
         .await;
         assert_eq!(status, 401);
+    }
+
+    #[test]
+    fn sub_anomaly_detector_triggers_once_and_respects_window_and_reset() {
+        let detector =
+            SubAnomalyDetector::new(5, Duration::from_secs(900), Duration::from_secs(900));
+        let t0 = Instant::now();
+
+        // 空值或 unknown 不计入不同 IP
+        assert_eq!(detector.record_at(1, "", t0), None);
+        assert_eq!(detector.record_at(1, "unknown", t0), None);
+
+        // 前 4 个不同 IP 及重复 IP 不触发告警
+        for ip in ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"] {
+            assert_eq!(detector.record_at(1, ip, t0), None);
+        }
+        assert_eq!(
+            detector.record_at(1, "203.0.113.1", t0 + Duration::from_secs(10)),
+            None
+        );
+
+        // 第 5 个不同 IP 首次触发，返回窗口内不同 IP 计数
+        assert_eq!(
+            detector.record_at(1, "203.0.113.5", t0 + Duration::from_secs(20)),
+            Some(5)
+        );
+
+        // 冷却期内第 6 个不同 IP 不重复刷告警
+        assert_eq!(
+            detector.record_at(1, "203.0.113.6", t0 + Duration::from_secs(30)),
+            None
+        );
+
+        // 超过滑动窗口后旧记录失效，单个新 IP 不触发
+        assert_eq!(
+            detector.record_at(1, "198.51.100.1", t0 + Duration::from_secs(1000)),
+            None
+        );
+
+        // 轮换 token 后清空窗口
+        let t2 = t0 + Duration::from_secs(1010);
+        for ip in ["198.51.100.2", "198.51.100.3", "198.51.100.4"] {
+            assert_eq!(detector.record_at(1, ip, t2), None);
+        }
+        detector.reset_user(1);
+        assert_eq!(detector.record_at(1, "198.51.100.5", t2), None);
+    }
+
+    #[tokio::test]
+    async fn subscription_endpoint_emits_leak_audit_event_and_clash_legacy_compat() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("test.db")).unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "us-test".into(),
+                public_host: "us.example.com".into(),
+                group_name: "US".into(),
+                mode: crate::models::NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/etc/dubhe/config.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "test_admin_token_123456".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "snell-v6".into(),
+                protocol: InboundProtocol::Snell,
+                listen_ip: "::".into(),
+                listen_port: 6160,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    snell_version: Some(6),
+                    snell_mode: Some("mix".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "hy2-ech".into(),
+                protocol: InboundProtocol::Hysteria2,
+                listen_ip: "::".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    tls_cert_path: Some("/etc/dubhe/cert.pem".into()),
+                    tls_key_path: Some("/etc/dubhe/key.pem".into()),
+                    sni: Some("us.example.com".into()),
+                    ech_public_name: Some("cloudflare-ech.com".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "leaktest".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["US".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        let sync = SyncEngine::new(store.clone());
+        let state = ControlState::new(store.clone(), sync, "SuperSecretAdminToken123456".into());
+        let router = build_subscription_router_with_web(state, None, false);
+
+        // 1. 默认 Clash 订阅包含 Snell v6 与 ECH
+        let (status, _, normal_body) = send_in_memory_http_from(
+            router.clone(),
+            "203.0.113.1:40001".parse().unwrap(),
+            "GET",
+            &format!("/sub/{}?format=clash", user.sub_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(normal_body.contains("type: snell"));
+        assert!(normal_body.contains("ech-opts:"));
+
+        // 2. ?format=clash&compat=legacy 跳过 Snell v6 并剔除 ech-opts，保留 Hy2 节点
+        let (status, _, legacy_body) = send_in_memory_http_from(
+            router.clone(),
+            "203.0.113.2:40002".parse().unwrap(),
+            "GET",
+            &format!("/sub/{}?format=clash&compat=legacy", user.sub_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!legacy_body.contains("type: snell"));
+        assert!(!legacy_body.contains("ech-opts:"));
+        assert!(legacy_body.contains("type: hysteria2"));
+
+        // 3. 继续使用第 3、4、5、6 个不同 IP 拉取，仅写入 1 条 sub_leak 警告审计事件
+        for peer in [
+            "203.0.113.3:40003",
+            "203.0.113.4:40004",
+            "203.0.113.5:40005",
+            "203.0.113.6:40006",
+        ] {
+            let (status, _, _) = send_in_memory_http_from(
+                router.clone(),
+                peer.parse().unwrap(),
+                "GET",
+                &format!("/sub/{}?format=clash", user.sub_token),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(status, 200);
+        }
+        let leak_events: Vec<_> = store
+            .list_events(50)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.category == "sub_leak")
+            .collect();
+        assert_eq!(leak_events.len(), 1);
+        assert_eq!(leak_events[0].level, "warn");
+        assert!(leak_events[0].message.contains("leaktest"));
+        assert!(leak_events[0].message.contains("5 个不同 IP"));
     }
 }
