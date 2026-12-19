@@ -1163,11 +1163,15 @@ async fn main() -> Result<()> {
                     .collect();
                 let generated = generate_self_signed(&list, days, &out_dir)?;
                 println!(
-                    "已生成自签名 ECDSA 证书 (有效期 {} 天):",
+                    "已生成私有 CA + 服务端 ECDSA 证书对 (有效期 {} 天):",
                     generated.valid_days
                 );
-                println!("  证书: {}", generated.cert_path.display());
+                println!("  证书: {} (CA:FALSE)", generated.cert_path.display());
                 println!("  私钥: {} (0600)", generated.key_path.display());
+                println!(
+                    "  CA根: {} (供 --agent-ca-cert 钉扎)",
+                    generated.ca_cert_path.display()
+                );
                 println!("  SAN:  {}", generated.domains.join(", "));
             }
             CertCmd::Status { path } => {

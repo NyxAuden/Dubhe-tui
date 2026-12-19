@@ -102,13 +102,16 @@ impl NodeClient {
                 format!("读取节点 {} 自定义 CA 证书文件失败: {ca_spec}", node.name)
             })?
         };
-        let cert = Certificate::from_pem(&pem_bytes)
+        let certs = Certificate::from_pem_bundle(&pem_bytes)
             .with_context(|| format!("解析节点 {} 自定义 CA PEM 证书失败", node.name))?;
-        let built = Client::builder()
-            .timeout(Duration::from_secs(12))
-            .add_root_certificate(cert)
-            .build()
-            .context("构建自定义 CA HTTPS 客户端失败")?;
+        if certs.is_empty() {
+            bail!("节点 {} 自定义 CA PEM 中不包含有效证书", node.name);
+        }
+        let mut builder = Client::builder().timeout(Duration::from_secs(12));
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+        let built = builder.build().context("构建自定义 CA HTTPS 客户端失败")?;
 
         let mut cache = self.ca_clients.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() > 256 {

@@ -215,7 +215,7 @@ async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
             dubhe_pid_file: None,
             agent_url: Some(format!("https://{agent_addr}")),
             agent_token: Some(agent_token.clone()),
-            agent_ca_cert: Some(agent_cert.cert_path.to_string_lossy().into_owned()),
+            agent_ca_cert: Some(agent_cert.ca_cert_path.to_string_lossy().into_owned()),
             extra_config: None,
         })
         .await
@@ -696,7 +696,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
     });
 
     ensure_crypto_provider();
-    let cert_pem = std::fs::read(&generated.cert_path).unwrap();
+    let cert_pem = std::fs::read(&generated.ca_cert_path).unwrap();
     let reqwest_cert = reqwest::Certificate::from_pem(&cert_pem).unwrap();
     let https_client = Client::builder()
         .no_proxy()

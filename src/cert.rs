@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use jiff::{Span, Timestamp, tz::TimeZone};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair, KeyUsagePurpose,
+    Issuer, KeyPair, KeyUsagePurpose,
 };
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
@@ -25,6 +25,8 @@ use crate::dubhe_client::{resolve_dubhe_pid, send_sighup};
 pub struct GeneratedCert {
     pub cert_path: PathBuf,
     pub key_path: PathBuf,
+    #[serde(default)]
+    pub ca_cert_path: PathBuf,
     pub domains: Vec<String>,
     pub valid_days: u32,
 }
@@ -61,7 +63,11 @@ pub struct AcmeIssueOutcome {
     pub renew_hint: String,
 }
 
-/// 纯 Rust 生成自签名 X.509 v3 ECDSA 证书（`cert.pem` + `0600` `key.pem`），零外部 openssl 依赖。
+/// 纯 Rust 生成符合 RFC 5280 的私有 ECDSA Root CA（`ca.pem`，`CA:TRUE`）与服务端叶子证书
+/// （`cert.pem`，`CA:FALSE` + `0600` `key.pem`），零外部 openssl 依赖。
+///
+/// 相比单张 `CA:TRUE` 自签证书，拆分为 CA + Leaf 可通过 Linux `webpki` / `rustls-platform-verifier`
+/// 的严格验证（避免 `CaUsedAsEndEntity` 拒绝）；临时 CA 私钥仅用于内存签发，不落盘。
 pub fn generate_self_signed(
     domains: &[String],
     valid_days: u32,
@@ -77,25 +83,15 @@ pub fn generate_self_signed(
     }
     let days = valid_days.clamp(1, 3650);
 
-    let mut params =
-        CertificateParams::new(clean_domains.clone()).context("构造 X.509 SAN 参数失败")?;
-    let mut dn = DistinguishedName::new();
-    dn.push(DnType::CommonName, clean_domains[0].clone());
-    dn.push(DnType::OrganizationName, "Dubhe Self-Signed");
-    params.distinguished_name = dn;
-    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.key_usages = vec![
-        KeyUsagePurpose::DigitalSignature,
-        KeyUsagePurpose::KeyEncipherment,
-        KeyUsagePurpose::KeyCertSign,
-    ];
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-
     let now_z = Timestamp::now().to_zoned(TimeZone::UTC);
-    let now = rcgen::date_time_ymd(
-        i32::from(now_z.year()),
-        now_z.month() as u8,
-        now_z.day() as u8,
+    let not_before_date = now_z
+        .date()
+        .checked_sub(Span::new().days(1))
+        .unwrap_or_else(|_| now_z.date());
+    let not_before = rcgen::date_time_ymd(
+        i32::from(not_before_date.year()),
+        not_before_date.month() as u8,
+        not_before_date.day() as u8,
     );
     let until_date = now_z
         .date()
@@ -106,26 +102,64 @@ pub fn generate_self_signed(
         until_date.month() as u8,
         until_date.day() as u8,
     );
-    params.not_before = now;
-    params.not_after = until;
 
-    let key_pair = KeyPair::generate().context("生成 ECDSA 私钥失败")?;
-    let cert = params
-        .self_signed(&key_pair)
-        .context("签发自签名 X.509 证书失败")?;
+    // 1. 临时私有 Root CA（CA:TRUE，仅用于签发叶子证书，私钥不落盘）
+    let mut ca_params = CertificateParams::default();
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(
+        DnType::CommonName,
+        format!("Dubhe Private CA ({})", clean_domains[0]),
+    );
+    ca_dn.push(DnType::OrganizationName, "Dubhe Private CA");
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    ca_params.not_before = not_before;
+    ca_params.not_after = until;
+
+    let ca_key = KeyPair::generate().context("生成私有 CA ECDSA 私钥失败")?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .context("签发私有 Root CA 证书失败")?;
+    let ca_issuer = Issuer::new(ca_params, ca_key);
+
+    // 2. 服务端叶子证书（CA:FALSE + ServerAuth EKU + 全部域名/IP SAN）
+    let mut leaf_params =
+        CertificateParams::new(clean_domains.clone()).context("构造 X.509 SAN 参数失败")?;
+    let mut leaf_dn = DistinguishedName::new();
+    leaf_dn.push(DnType::CommonName, clean_domains[0].clone());
+    leaf_dn.push(DnType::OrganizationName, "Dubhe Self-Signed");
+    leaf_params.distinguished_name = leaf_dn;
+    leaf_params.is_ca = IsCa::NoCa;
+    leaf_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.not_before = not_before;
+    leaf_params.not_after = until;
+
+    let leaf_key = KeyPair::generate().context("生成服务端 ECDSA 私钥失败")?;
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_issuer)
+        .context("签发服务端叶子证书失败")?;
 
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("创建证书目录失败: {}", out_dir.display()))?;
     let cert_path = out_dir.join("cert.pem");
     let key_path = out_dir.join("key.pem");
+    let ca_cert_path = out_dir.join("ca.pem");
 
-    std::fs::write(&cert_path, cert.pem())
+    std::fs::write(&ca_cert_path, ca_cert.pem())
+        .with_context(|| format!("写入 CA 证书文件失败: {}", ca_cert_path.display()))?;
+    std::fs::write(&cert_path, leaf_cert.pem())
         .with_context(|| format!("写入证书文件失败: {}", cert_path.display()))?;
-    write_private_atomic(&key_path, key_pair.serialize_pem().as_bytes())?;
+    write_private_atomic(&key_path, leaf_key.serialize_pem().as_bytes())?;
 
     Ok(GeneratedCert {
         cert_path,
         key_path,
+        ca_cert_path,
         domains: clean_domains,
         valid_days: days,
     })
@@ -378,6 +412,7 @@ mod tests {
         .unwrap();
         assert!(generated.cert_path.exists());
         assert!(generated.key_path.exists());
+        assert!(generated.ca_cert_path.exists());
 
         #[cfg(unix)]
         {
@@ -390,14 +425,55 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
+        // 严格校验证书角色：ca.pem 为 CA:TRUE，cert.pem 为 CA:FALSE（避免 webpki 报 CaUsedAsEndEntity）。
+        let ca_der = CertificateDer::pem_file_iter(&generated.ca_cert_path)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, ca_parsed) = X509Certificate::from_der(ca_der.as_ref()).unwrap();
+        assert!(ca_parsed.is_ca(), "ca.pem must be a CA certificate");
+
+        let leaf_der = CertificateDer::pem_file_iter(&generated.cert_path)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        let (_, leaf_parsed) = X509Certificate::from_der(leaf_der.as_ref()).unwrap();
+        assert!(
+            !leaf_parsed.is_ca(),
+            "cert.pem must be an end-entity leaf certificate (CA:FALSE)"
+        );
+
         let status = inspect_certificate(&generated.cert_path).unwrap();
         assert!(!status.expired);
         assert!(status.days_remaining >= 360);
         assert!(status.sans.iter().any(|s| s.contains("sub.example.com")));
 
-        // 同时验证能直接被 rustls 服务端配置加载。
+        // 同时验证能直接被 rustls 服务端配置加载，并通过严格 webpki 服务端证书链验证（DNS + IP）。
         let cfg =
             crate::tls::load_server_config(&generated.cert_path, &generated.key_path).unwrap();
         assert_eq!(cfg.alpn_protocols.len(), 2);
+
+        use rustls::client::danger::ServerCertVerifier;
+        crate::tls::ensure_crypto_provider();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        let provider = rustls::crypto::CryptoProvider::get_default()
+            .expect("crypto provider installed")
+            .clone();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            provider,
+        )
+        .build()
+        .unwrap();
+        let now = rustls_pki_types::UnixTime::now();
+        for host in ["sub.example.com", "127.0.0.1"] {
+            let server_name = rustls_pki_types::ServerName::try_from(host).unwrap();
+            verifier
+                .verify_server_cert(&leaf_der, &[], &server_name, &[], now)
+                .unwrap_or_else(|e| panic!("webpki verification failed for {host}: {e:?}"));
+        }
     }
 }

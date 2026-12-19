@@ -872,7 +872,12 @@ async fn submit_form(client: &PanelClient, form: &FormModal) -> Result<String> {
                 .generate_self_signed_cert(&domains, days, out_dir)
                 .await?;
             let cert_path = res["cert_path"].as_str().unwrap_or(out_dir);
-            Ok(format!("自签证书已生成: {cert_path}"))
+            let ca_path = res["ca_cert_path"].as_str().unwrap_or("");
+            if ca_path.is_empty() {
+                Ok(format!("自签证书已生成: {cert_path}"))
+            } else {
+                Ok(format!("自签证书已生成: {cert_path} (CA: {ca_path})"))
+            }
         }
         FormKind::AddUser => {
             let quota = parse_quota_bytes(val(2))?;
