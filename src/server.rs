@@ -748,10 +748,8 @@ async fn handle_subscription(
         return (StatusCode::FORBIDDEN, msg).into_response();
     }
 
-    let (settings, nodes, inbounds, all_users) = state
-        .store
-        .load_subscription_context()
-        .unwrap_or_default();
+    let (settings, nodes, inbounds, all_users) =
+        state.store.load_subscription_context().unwrap_or_default();
 
     let compat_legacy = query
         .compat
@@ -2542,7 +2540,10 @@ mod tests {
             )
             .await;
             assert_eq!(status, 200, "path {path} should succeed");
-            assert!(!body.contains(dubhe_secret), "{path} leaked dubhe_api_token");
+            assert!(
+                !body.contains(dubhe_secret),
+                "{path} leaked dubhe_api_token"
+            );
             assert!(!body.contains(agent_secret), "{path} leaked agent_token");
             assert!(
                 !body.contains(&user.wg_private_key),

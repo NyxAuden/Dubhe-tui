@@ -344,7 +344,9 @@ fn create_private_temp_dir(parent: &Path) -> Result<TempDirGuard> {
                 {
                     use std::os::unix::fs::PermissionsExt;
                     std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))
-                        .with_context(|| format!("设置临时目录权限失败: {}", candidate.display()))?;
+                        .with_context(|| {
+                            format!("设置临时目录权限失败: {}", candidate.display())
+                        })?;
                 }
                 return Ok(TempDirGuard { path: candidate });
             }

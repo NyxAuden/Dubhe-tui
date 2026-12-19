@@ -4171,7 +4171,10 @@ mod tests {
             assert_eq!(sel_list[0], "direct", "mode={mode}");
             assert_eq!(sel_list[1], info[0], "mode={mode}");
             assert_eq!(
-                sel_list.iter().filter(|v| v.as_str() == Some("direct")).count(),
+                sel_list
+                    .iter()
+                    .filter(|v| v.as_str() == Some("direct"))
+                    .count(),
                 1,
                 "mode={mode}: direct should not be duplicated"
             );

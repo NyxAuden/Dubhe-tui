@@ -657,7 +657,9 @@ fn compute_kernel_soft_quota(
 mod tests {
     use super::{SyncEngine, compute_kernel_soft_quota};
     use crate::db::Store;
-    use crate::models::{CreateInboundRequest, CreateNodeRequest, InboundParams, InboundProtocol, NodeMode};
+    use crate::models::{
+        CreateInboundRequest, CreateNodeRequest, InboundParams, InboundProtocol, NodeMode,
+    };
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -742,8 +744,20 @@ mod tests {
         let engine = SyncEngine::new(store.clone());
 
         // 连续两次跳过仅记录 1 条 warn 审计事件（防刷屏）。
-        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
-        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert!(
+            engine
+                .compile_and_apply(&node, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            engine
+                .compile_and_apply(&node, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         let warn_events = || {
             store
                 .list_events(50)
@@ -788,10 +802,22 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert!(
+            engine
+                .compile_and_apply(&node, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(warn_events(), 2);
         // 再次调用仍保持防刷屏，不会变成 3 条。
-        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert!(
+            engine
+                .compile_and_apply(&node, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(warn_events(), 2);
     }
 }

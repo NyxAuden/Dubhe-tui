@@ -22,9 +22,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::crypto::{constant_time_eq, extract_bearer};
-use crate::dubhe_client::{
-    DubheAdminClient, apply_local_config_with_client, resolve_dubhe_pid,
-};
+use crate::dubhe_client::{DubheAdminClient, apply_local_config_with_client, resolve_dubhe_pid};
 use crate::models::{
     AgentApplyRequest, AgentApplyResponse, AgentInfo, AgentLogsResponse, RealityProbeReport,
     RealityProbeRequest,
