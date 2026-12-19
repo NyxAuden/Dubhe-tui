@@ -18,7 +18,7 @@ use crate::crypto::generate_deployment_id;
 use crate::db::Store;
 use crate::models::{
     AgentApplyResponse, BatchActionResult, BatchUserAction, BatchUsersRequest, ClusterConnection,
-    Node, RenewUserRequest, UpdateUserRequest,
+    DubheUserStat, Node, RenewUserRequest, UpdateUserRequest,
 };
 use crate::node_ops::NodeClient;
 
@@ -184,7 +184,7 @@ impl SyncEngine {
         let apply_res = self.compile_and_apply(&refreshed_node, force_apply).await?;
 
         // 4. 对所有当前活跃用户同步内核内存级软限额（余量配额 + 到期时间），实现同步间隔内秒级拦截。
-        self.push_soft_limits(&refreshed_node).await;
+        self.push_soft_limits(&refreshed_node, &user_stats).await;
 
         Ok(apply_res)
     }
@@ -360,7 +360,7 @@ impl SyncEngine {
         self.client.logs(&node, tail).await
     }
 
-    async fn push_soft_limits(&self, node: &Node) {
+    async fn push_soft_limits(&self, node: &Node, user_stats: &[DubheUserStat]) {
         if node.is_over_quota() {
             return;
         }
@@ -370,6 +370,15 @@ impl SyncEngine {
         let Ok(users) = self.store.list_users() else {
             return;
         };
+        let kernel_used: HashMap<(&str, &str), u64> = user_stats
+            .iter()
+            .map(|s| {
+                (
+                    (s.inbound.as_str(), s.user.as_str()),
+                    s.uplink.saturating_add(s.downlink),
+                )
+            })
+            .collect();
         let now_ms = Timestamp::now().as_millisecond();
         let node_rem = node.remaining_bytes();
         let mut dirty = Vec::new();
@@ -386,13 +395,16 @@ impl SyncEngine {
                         (None, Some(n)) => Some(n),
                         (None, None) => None,
                     };
-                    // dubhe 内核按原始字节计数，有流量倍率 (>0) 时将剩余计费额度折算为原始字节上限。
-                    let quota = match billed_rem {
-                        Some(rem) if node.traffic_multiplier > 0.0 => {
-                            ((rem as f64) / node.traffic_multiplier).ceil().max(1.0) as u64
-                        }
-                        _ => 0,
-                    };
+                    let kernel_used_raw = kernel_used
+                        .get(&(inbound.tag.as_str(), user.username.as_str()))
+                        .copied()
+                        .unwrap_or(0);
+                    // dubhe 内核按原始字节累计计数，下发值须为「内核已用原始字节 + 剩余计费额度折算原始字节」。
+                    let quota = compute_kernel_soft_quota(
+                        billed_rem,
+                        node.traffic_multiplier,
+                        kernel_used_raw,
+                    );
                     let exp = user
                         .expires_at_ms
                         .filter(|v| *v > 0)
@@ -593,5 +605,72 @@ impl SyncEngine {
             &format!("强制断开用户 {username} 的 {kicked} 条活跃连接"),
         );
         Ok(kicked)
+    }
+}
+
+/// 计算下发给 `dubhe` 内核的内存级原始字节软限额（`0` 表示不限）。
+///
+/// 内核配额对比的是进程当前累计原始字节 `uplink + downlink`，因此必须用
+/// `kernel_used_raw + ceil(billed_rem / traffic_multiplier)`，避免 50%+ 用量时提前熔断
+/// 或账期重置后被旧内存计数误拦。
+fn compute_kernel_soft_quota(
+    billed_rem: Option<u64>,
+    traffic_multiplier: f64,
+    kernel_used_raw: u64,
+) -> u64 {
+    match billed_rem {
+        Some(rem) if traffic_multiplier > 0.0 => {
+            let rem_raw = ((rem as f64) / traffic_multiplier).ceil() as u64;
+            kernel_used_raw.saturating_add(rem_raw).max(1)
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compute_kernel_soft_quota;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn compute_kernel_soft_quota_handles_multiplier_half_usage() {
+        // 1x: 500 GiB 限额，已用 300 GiB，余 200 GiB -> 下发 500 GiB raw。
+        assert_eq!(
+            compute_kernel_soft_quota(Some(200 * GIB), 1.0, 300 * GIB),
+            500 * GIB
+        );
+        // 2x: 500 GiB 计费额，已用 250 GiB 计费量（125 GiB raw），余 250 GiB 计费额（125 GiB raw）
+        // -> 下发 250 GiB raw，刚好对应 100% 计费额。
+        assert_eq!(
+            compute_kernel_soft_quota(Some(250 * GIB), 2.0, 125 * GIB),
+            250 * GIB
+        );
+        // 非整除向上取整。
+        assert_eq!(compute_kernel_soft_quota(Some(101), 2.0, 50), 101);
+    }
+
+    #[test]
+    fn compute_kernel_soft_quota_handles_monthly_reset_with_nonzero_kernel_counter() {
+        // 月度重置后内核未重启，旧计数仍在 250 GiB raw；新周期 500 GiB 计费额（2x -> 250 GiB raw）
+        // -> 下发 500 GiB raw，正常放行并在用满新周期时精确拦截。
+        assert_eq!(
+            compute_kernel_soft_quota(Some(500 * GIB), 2.0, 250 * GIB),
+            500 * GIB
+        );
+    }
+
+    #[test]
+    fn compute_kernel_soft_quota_handles_zero_remaining() {
+        assert_eq!(compute_kernel_soft_quota(Some(0), 1.0, 1234), 1234);
+        assert_eq!(compute_kernel_soft_quota(Some(0), 2.0, 0), 1);
+    }
+
+    #[test]
+    fn compute_kernel_soft_quota_handles_unlimited_and_zero_multiplier() {
+        assert_eq!(compute_kernel_soft_quota(None, 1.0, 50 * GIB), 0);
+        assert_eq!(compute_kernel_soft_quota(None, 2.0, 0), 0);
+        assert_eq!(compute_kernel_soft_quota(Some(100), 0.0, 50 * GIB), 0);
+        assert_eq!(compute_kernel_soft_quota(Some(100), -1.0, 50 * GIB), 0);
     }
 }

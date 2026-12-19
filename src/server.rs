@@ -29,8 +29,8 @@ use crate::crypto::{
 use crate::db::Store;
 use crate::models::{
     AgentLogsResponse, AppSettings, BatchUsersRequest, CreateInboundRequest, CreateNodeRequest,
-    CreateUserRequest, InboundProtocol, NodeExtraConfig, OverviewResponse, RealityProbeRequest,
-    RenewUserRequest, UpdateUserRequest, UserStatus,
+    CreateUserRequest, InboundProtocol, Node, NodeExtraConfig, OverviewResponse,
+    RealityProbeRequest, RenewUserRequest, UpdateUserRequest, User, UserStatus,
 };
 use crate::reality_probe::{fallback_diverse_target, is_auto_target};
 use crate::subscription::{
@@ -956,6 +956,19 @@ fn internal_err(err: anyhow::Error) -> ApiErr {
     )
 }
 
+/// 脱敏管理 API 返回的节点对象，避免向前端/调用方泄露明文 Token。
+fn redact_node_for_api(mut node: Node) -> Node {
+    node.dubhe_api_token.clear();
+    node.agent_token = None;
+    node
+}
+
+/// 脱敏管理 API 返回的用户对象，避免向前端/调用方泄露 WireGuard 私钥。
+fn redact_user_for_api(mut user: User) -> User {
+    user.wg_private_key.clear();
+    user
+}
+
 async fn api_health(
     State(state): State<ControlState>,
     headers: HeaderMap,
@@ -1011,9 +1024,9 @@ async fn api_overview(
         active_connections,
         cluster_uplink,
         cluster_downlink,
-        nodes,
+        nodes: nodes.into_iter().map(redact_node_for_api).collect(),
         inbounds,
-        users,
+        users: users.into_iter().map(redact_user_for_api).collect(),
         events,
         daily_traffic,
         recent_sub_logs,
@@ -1044,7 +1057,13 @@ async fn api_list_nodes(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    let nodes = state.store.list_nodes().map_err(internal_err)?;
+    let nodes: Vec<Node> = state
+        .store
+        .list_nodes()
+        .map_err(internal_err)?
+        .into_iter()
+        .map(redact_node_for_api)
+        .collect();
     Ok(Json(json!(nodes)))
 }
 
@@ -1054,7 +1073,9 @@ async fn api_create_node(
     Json(req): Json<CreateNodeRequest>,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    let node = state.store.create_node(req).map_err(bad_req)?;
+    let mut node = state.store.create_node(req).map_err(bad_req)?;
+    // 创建时一次性返回 dubhe_api_token（供 CLI 初始化与自动生成场景展示）；agent_token 仍脱敏。
+    node.agent_token = None;
     state.sync.trigger_sync();
     Ok(Json(json!(node)))
 }
@@ -1068,7 +1089,7 @@ async fn api_update_node(
     auth(&headers, &state)?;
     let node = state.store.update_node(id, req).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(node)))
+    Ok(Json(json!(redact_node_for_api(node))))
 }
 
 async fn api_update_node_extras(
@@ -1083,7 +1104,7 @@ async fn api_update_node_extras(
         .update_node_extra_config(id, extras)
         .map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(node)))
+    Ok(Json(json!(redact_node_for_api(node))))
 }
 
 async fn api_reset_node_traffic(
@@ -1094,7 +1115,7 @@ async fn api_reset_node_traffic(
     auth(&headers, &state)?;
     let node = state.store.reset_node_traffic(id).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(node)))
+    Ok(Json(json!(redact_node_for_api(node))))
 }
 
 async fn api_delete_node(
@@ -1442,7 +1463,13 @@ async fn api_list_users(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    let list = state.store.list_users().map_err(internal_err)?;
+    let list: Vec<User> = state
+        .store
+        .list_users()
+        .map_err(internal_err)?
+        .into_iter()
+        .map(redact_user_for_api)
+        .collect();
     Ok(Json(json!(list)))
 }
 
@@ -1454,7 +1481,7 @@ async fn api_create_user(
     auth(&headers, &state)?;
     let user = state.store.create_user(req).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(user)))
+    Ok(Json(json!(redact_user_for_api(user))))
 }
 
 async fn api_update_user(
@@ -1466,7 +1493,7 @@ async fn api_update_user(
     auth(&headers, &state)?;
     let user = state.store.update_user(id, req).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(user)))
+    Ok(Json(json!(redact_user_for_api(user))))
 }
 
 async fn api_delete_user(
@@ -1495,7 +1522,7 @@ async fn api_renew_user(
     auth(&headers, &state)?;
     let user = state.store.renew_user(id, req).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(user)))
+    Ok(Json(json!(redact_user_for_api(user))))
 }
 
 async fn api_reset_traffic(
@@ -1506,7 +1533,7 @@ async fn api_reset_traffic(
     auth(&headers, &state)?;
     let user = state.store.reset_user_traffic(id).map_err(bad_req)?;
     state.sync.trigger_sync();
-    Ok(Json(json!(user)))
+    Ok(Json(json!(redact_user_for_api(user))))
 }
 
 async fn api_reset_token(
@@ -1517,7 +1544,7 @@ async fn api_reset_token(
     auth(&headers, &state)?;
     let user = state.store.reset_user_token(id).map_err(bad_req)?;
     state.sub_anomaly.reset_user(id);
-    Ok(Json(json!(user)))
+    Ok(Json(json!(redact_user_for_api(user))))
 }
 
 async fn api_kick_user(
@@ -2407,5 +2434,191 @@ mod tests {
         assert_eq!(leak_events[0].level, "warn");
         assert!(leak_events[0].message.contains("leaktest"));
         assert!(leak_events[0].message.contains("5 个不同 IP"));
+    }
+
+    #[tokio::test]
+    async fn api_redacts_secrets_and_preserves_tokens_on_empty_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("test.db")).unwrap();
+        let dubhe_secret = "dubhe-secret-token-abcdef123456";
+        let agent_secret = "agent-secret-token-xyz789";
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "hk-agent".into(),
+                public_host: "hk.example.com".into(),
+                group_name: "HK".into(),
+                mode: crate::models::NodeMode::Agent,
+                enabled: true,
+                traffic_multiplier: 2.0,
+                quota_bytes: Some(500 * 1024 * 1024 * 1024),
+                reset_day: Some(Some(1)),
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/etc/dubhe/config.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: dubhe_secret.into(),
+                dubhe_pid_file: None,
+                agent_url: Some("https://hk.example.com:9191".into()),
+                agent_token: Some(agent_secret.into()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec!["HK".into()],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        assert!(!user.wg_private_key.is_empty());
+
+        let sync = SyncEngine::new(store.clone());
+        let admin_token = "SuperSecretAdminToken123456";
+        let bearer = format!("Bearer {admin_token}");
+        let state = ControlState::new(store.clone(), sync, admin_token.into());
+        let router = build_admin_router(state);
+
+        // 1. overview / nodes / users 均不得回传 dubhe_api_token、agent_token、wg_private_key 明文。
+        for path in ["/api/v1/overview", "/api/v1/nodes", "/api/v1/users"] {
+            let (status, _, body) = send_in_memory_http(
+                router.clone(),
+                "GET",
+                path,
+                &[("Authorization", &bearer)],
+                None,
+            )
+            .await;
+            assert_eq!(status, 200, "path {path} should succeed");
+            assert!(!body.contains(dubhe_secret), "{path} leaked dubhe_api_token");
+            assert!(!body.contains(agent_secret), "{path} leaked agent_token");
+            assert!(
+                !body.contains(&user.wg_private_key),
+                "{path} leaked wg_private_key"
+            );
+        }
+
+        let (_, _, nodes_body) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/api/v1/nodes",
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        let nodes_json: Value = serde_json::from_str(&nodes_body).unwrap();
+        assert_eq!(nodes_json[0]["dubhe_api_token"], json!(""));
+        assert!(nodes_json[0]["agent_token"].is_null());
+
+        let (_, _, users_body) = send_in_memory_http(
+            router.clone(),
+            "GET",
+            "/api/v1/users",
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        let users_json: Value = serde_json::from_str(&users_body).unwrap();
+        assert_eq!(users_json[0]["wg_private_key"], json!(""));
+
+        // 2. 编辑节点时留空 dubhe_api_token / agent_token: null，数据库原值保持不变，响应仍脱敏。
+        let update_payload = serde_json::to_string(&json!({
+            "name": "hk-agent-updated",
+            "public_host": "hk.example.com",
+            "group_name": "HK",
+            "mode": "agent",
+            "enabled": true,
+            "traffic_multiplier": 2.0,
+            "quota_bytes": 500_i64 * 1024 * 1024 * 1024,
+            "reset_day": 1,
+            "dubhe_bin": "dubhe",
+            "dubhe_config_path": "/etc/dubhe/config.json",
+            "dubhe_api_addr": "127.0.0.1:9090",
+            "dubhe_api_token": "",
+            "dubhe_pid_file": null,
+            "agent_url": "https://hk.example.com:9191",
+            "agent_token": null,
+            "agent_ca_cert": null,
+            "extra_config": {}
+        }))
+        .unwrap();
+        let (status, _, upd_body) = send_in_memory_http(
+            router.clone(),
+            "PUT",
+            &format!("/api/v1/nodes/{}", node.id),
+            &[
+                ("Authorization", &bearer),
+                ("Content-Type", "application/json"),
+            ],
+            Some(&update_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(!upd_body.contains(dubhe_secret));
+        assert!(!upd_body.contains(agent_secret));
+
+        let stored = store.get_node(node.id).unwrap().unwrap();
+        assert_eq!(stored.name, "hk-agent-updated");
+        assert_eq!(stored.dubhe_api_token, dubhe_secret);
+        assert_eq!(stored.agent_token.as_deref(), Some(agent_secret));
+
+        // 3. POST /api/v1/nodes 创建时一次性返回 dubhe_api_token，但仍脱敏 agent_token；
+        //    后续 GET /api/v1/overview 与 GET /api/v1/nodes 两者均脱敏。
+        let new_dubhe_secret = "new-node-dubhe-secret-123456";
+        let new_agent_secret = "new-node-agent-secret-654321";
+        let create_payload = serde_json::to_string(&json!({
+            "name": "sg-agent-created",
+            "public_host": "sg.example.com",
+            "group_name": "SG",
+            "mode": "agent",
+            "enabled": true,
+            "traffic_multiplier": 1.0,
+            "dubhe_bin": "dubhe",
+            "dubhe_config_path": "/etc/dubhe/config.json",
+            "dubhe_api_addr": "127.0.0.1:9091",
+            "dubhe_api_token": new_dubhe_secret,
+            "agent_url": "https://sg.example.com:9191",
+            "agent_token": new_agent_secret
+        }))
+        .unwrap();
+        let (status, _, create_body) = send_in_memory_http(
+            router.clone(),
+            "POST",
+            "/api/v1/nodes",
+            &[
+                ("Authorization", &bearer),
+                ("Content-Type", "application/json"),
+            ],
+            Some(&create_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let created_json: Value = serde_json::from_str(&create_body).unwrap();
+        assert_eq!(created_json["dubhe_api_token"], json!(new_dubhe_secret));
+        assert!(created_json["agent_token"].is_null());
+        assert!(!create_body.contains(new_agent_secret));
+
+        for path in ["/api/v1/overview", "/api/v1/nodes"] {
+            let (status, _, body) = send_in_memory_http(
+                router.clone(),
+                "GET",
+                path,
+                &[("Authorization", &bearer)],
+                None,
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert!(
+                !body.contains(new_dubhe_secret),
+                "{path} leaked newly created dubhe_api_token"
+            );
+            assert!(
+                !body.contains(new_agent_secret),
+                "{path} leaked newly created agent_token"
+            );
+        }
     }
 }

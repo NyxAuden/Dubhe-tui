@@ -1029,7 +1029,7 @@
               </label>
               <label class="field">
                 <span>Admin API Token ${isEdit ? "(留空保持不变)" : "(留空自动生成)"}</span>
-                <input type="text" name="dubhe_api_token" value="${isEdit ? "" : esc(n.dubhe_api_token || "")}" placeholder="${isEdit ? "已配置，留空不修改" : "至少 16 字节"}">
+                <input type="password" name="dubhe_api_token" value="${isEdit ? "" : esc(n.dubhe_api_token || "")}" placeholder="${isEdit ? "留空保持原 Token 不变" : "至少 16 字节"}" autocomplete="off">
               </label>
               <label class="field">
                 <span>PID 文件路径（可选）</span>
@@ -1046,8 +1046,8 @@
                 <input type="text" name="agent_url" value="${esc(n.agent_url || "")}" placeholder="https://node.example.com:9191">
               </label>
               <label class="field">
-                <span>Agent Bearer Token</span>
-                <input type="text" name="agent_token" value="${esc(n.agent_token || "")}" placeholder="远端 agent token">
+                <span>Agent Bearer Token ${isEdit ? "(留空保持不变)" : ""}</span>
+                <input type="password" name="agent_token" value="" placeholder="${isEdit ? "留空保持原 Token 不变" : "远端 agent token"}" autocomplete="off">
               </label>
             </div>
             <label class="field">

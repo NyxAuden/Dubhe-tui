@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use jiff::{Span, Timestamp, tz::TimeZone};
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use x509_parser::extensions::ParsedExtension;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::crypto::write_private_atomic;
+use crate::crypto::{generate_short_id, write_private_atomic};
 use crate::dubhe_client::{resolve_dubhe_pid, send_sighup};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -304,6 +305,152 @@ fn command_exists(bin: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn create_private_temp_dir(parent: &Path) -> Result<TempDirGuard> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建证书目录失败: {}", parent.display()))?;
+    }
+    let pid = std::process::id();
+    for _ in 0..16 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".acme-tmp-{pid}-{seq}-{}", generate_short_id(4));
+        let candidate = parent.join(name);
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| format!("设置临时目录权限失败: {}", candidate.display()))?;
+                }
+                return Ok(TempDirGuard { path: candidate });
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("创建 ACME 临时目录失败: {}", candidate.display()));
+            }
+        }
+    }
+    bail!("无法在 {} 下创建唯一的 ACME 临时目录", parent.display())
+}
+
+fn write_public_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    if !parent.as_os_str().is_empty() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cert.pem".to_owned());
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", generate_short_id(4)));
+    let write_res = (|| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| format!("创建临时证书文件失败: {}", tmp_path.display()))?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o644))
+                .with_context(|| format!("设置证书权限失败: {}", tmp_path.display()))?;
+        }
+        std::fs::rename(&tmp_path, path)
+            .with_context(|| format!("原子替换证书失败: {}", path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res
+}
+
+fn install_pem_pair_from_temp_dir(
+    tmp_dir: TempDirGuard,
+    tmp_cert: &Path,
+    tmp_key: &Path,
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<()> {
+    let _cleanup = tmp_dir;
+    // 在 0o700 临时目录内先收紧私钥权限至 0o600，再原子替换至目标路径，杜绝 0644 暴露竞态。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(tmp_key, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("设置临时私钥权限为 0600 失败: {}", tmp_key.display()))?;
+        std::fs::set_permissions(tmp_cert, std::fs::Permissions::from_mode(0o644))
+            .with_context(|| format!("设置临时证书权限为 0644 失败: {}", tmp_cert.display()))?;
+    }
+
+    match std::fs::rename(tmp_key, key_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            let key_bytes = std::fs::read(tmp_key)
+                .with_context(|| format!("读取临时私钥失败: {}", tmp_key.display()))?;
+            write_private_atomic(key_path, &key_bytes)?;
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "原子安装私钥失败: {} -> {}",
+                    tmp_key.display(),
+                    key_path.display()
+                )
+            });
+        }
+    }
+
+    match std::fs::rename(tmp_cert, cert_path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
+            let cert_bytes = std::fs::read(tmp_cert)
+                .with_context(|| format!("读取临时证书失败: {}", tmp_cert.display()))?;
+            write_public_atomic(cert_path, &cert_bytes)?;
+        }
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "原子安装证书失败: {} -> {}",
+                    tmp_cert.display(),
+                    cert_path.display()
+                )
+            });
+        }
+    }
+    Ok(())
+}
+
 fn run_acme_sh(
     bin: &Path,
     req: &AcmeIssueRequest,
@@ -330,6 +477,15 @@ fn run_acme_sh(
         );
     }
 
+    let parent = key_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| cert_path.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_dir = create_private_temp_dir(parent)?;
+    let tmp_cert = tmp_dir.path().join("cert.pem");
+    let tmp_key = tmp_dir.path().join("key.pem");
+
     let install = Command::new(bin)
         .args([
             "--install-cert",
@@ -338,9 +494,9 @@ fn run_acme_sh(
             "--ecc",
             "--fullchain-file",
         ])
-        .arg(cert_path)
+        .arg(&tmp_cert)
         .arg("--key-file")
-        .arg(key_path)
+        .arg(&tmp_key)
         .output()
         .context("执行 acme.sh --install-cert 失败")?;
     if !install.status.success() {
@@ -349,12 +505,7 @@ fn run_acme_sh(
             String::from_utf8_lossy(&install.stderr)
         );
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    install_pem_pair_from_temp_dir(tmp_dir, &tmp_cert, &tmp_key, cert_path, key_path)
 }
 
 fn run_certbot(req: &AcmeIssueRequest, cert_path: &Path, key_path: &Path) -> Result<()> {
@@ -475,5 +626,64 @@ mod tests {
                 .verify_server_cert(&leaf_der, &[], &server_name, &[], now)
                 .unwrap_or_else(|e| panic!("webpki verification failed for {host}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn install_pem_pair_from_temp_dir_hardens_key_mode_and_cleans_up() {
+        let dir = TempDir::new().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+
+        let tmp_dir = create_private_temp_dir(dir.path()).unwrap();
+        let tmp_path = tmp_dir.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(&tmp_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let tmp_cert = tmp_path.join("cert.pem");
+        let tmp_key = tmp_path.join("key.pem");
+        std::fs::write(&tmp_cert, b"CERT-DATA").unwrap();
+        std::fs::write(&tmp_key, b"KEY-DATA").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // 模拟 acme.sh 默认以宽松权限写出私钥。
+            std::fs::set_permissions(&tmp_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        install_pem_pair_from_temp_dir(tmp_dir, &tmp_cert, &tmp_key, &cert_path, &key_path)
+            .unwrap();
+
+        assert!(!tmp_path.exists(), "temp dir must be cleaned up");
+        assert_eq!(std::fs::read(&cert_path).unwrap(), b"CERT-DATA");
+        assert_eq!(std::fs::read(&key_path).unwrap(), b"KEY-DATA");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let key_mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+            let cert_mode = std::fs::metadata(&cert_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600);
+            assert_eq!(cert_mode, 0o644);
+        }
+
+        // 错误路径下 Drop Guard 同样清理临时目录。
+        let fail_tmp = create_private_temp_dir(dir.path()).unwrap();
+        let fail_path = fail_tmp.path().to_path_buf();
+        let missing_cert = fail_path.join("cert.pem");
+        let missing_key = fail_path.join("key.pem");
+        assert!(
+            install_pem_pair_from_temp_dir(
+                fail_tmp,
+                &missing_cert,
+                &missing_key,
+                &cert_path,
+                &key_path
+            )
+            .is_err()
+        );
+        assert!(!fail_path.exists(), "temp dir must be cleaned up on error");
     }
 }

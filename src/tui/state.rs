@@ -1783,6 +1783,11 @@ impl AppState {
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("<AGENT_TOKEN>");
+        let api_token_hint = if node.dubhe_api_token.trim().is_empty() {
+            "<DUBHE_API_TOKEN>"
+        } else {
+            node.dubhe_api_token.as_str()
+        };
         let tls_hint = if node
             .agent_url
             .as_deref()
@@ -1793,8 +1798,8 @@ impl AppState {
             ""
         };
         let cmd = format!(
-            "dubhe-tui agent \\\n  --listen 0.0.0.0:9290 \\\n  --token {token_hint} \\\n  --dubhe-bin {} \\\n  --dubhe-config {} \\\n  --dubhe-api {} \\\n  --dubhe-api-token {}{tls_hint} \\\n  --manage",
-            node.dubhe_bin, node.dubhe_config_path, node.dubhe_api_addr, node.dubhe_api_token
+            "dubhe-tui agent \\\n  --listen 0.0.0.0:9290 \\\n  --token {token_hint} \\\n  --dubhe-bin {} \\\n  --dubhe-config {} \\\n  --dubhe-api {} \\\n  --dubhe-api-token {api_token_hint}{tls_hint} \\\n  --manage",
+            node.dubhe_bin, node.dubhe_config_path, node.dubhe_api_addr
         );
         let redacted = format!(
             "dubhe-tui agent \\\n  --listen 0.0.0.0:9290 \\\n  --token [REDACTED] \\\n  --dubhe-bin {} \\\n  --dubhe-config {} \\\n  --dubhe-api {} \\\n  --dubhe-api-token [REDACTED]{tls_hint} \\\n  --manage",
