@@ -186,9 +186,10 @@ pub fn build_user_preview(
         &endpoints,
         all_users,
     );
-    let xray_json = render_xray_json(user, &endpoints);
-    let anywhere_json = render_anywhere_json(&settings.profile_title, user, &endpoints);
-    let wg_conf = render_wireguard_conf(user, &endpoints, all_users);
+    let xray_json = render_xray_json_with_info(user, &endpoints, &info_labels);
+    let anywhere_json =
+        render_anywhere_json_with_info(&settings.profile_title, user, &endpoints, &info_labels);
+    let wg_conf = render_wireguard_conf_with_info(user, &endpoints, all_users, &info_labels);
 
     UserSubscriptionPreview {
         username: user.username.clone(),
@@ -249,9 +250,13 @@ pub fn render_subscription_body(
             &endpoints,
             all_users,
         ),
-        SubFormat::Xray => render_xray_json(user, &endpoints),
-        SubFormat::Anywhere => render_anywhere_json(&settings.profile_title, user, &endpoints),
-        SubFormat::Wireguard => render_wireguard_conf(user, &endpoints, all_users),
+        SubFormat::Xray => render_xray_json_with_info(user, &endpoints, &info_labels),
+        SubFormat::Anywhere => {
+            render_anywhere_json_with_info(&settings.profile_title, user, &endpoints, &info_labels)
+        }
+        SubFormat::Wireguard => {
+            render_wireguard_conf_with_info(user, &endpoints, all_users, &info_labels)
+        }
     }
 }
 
@@ -2385,6 +2390,14 @@ fn build_xray_stream_settings(
 }
 
 pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String {
+    render_xray_json_with_info(user, endpoints, &[])
+}
+
+pub fn render_xray_json_with_info(
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    info_labels: &[String],
+) -> String {
     let mut outbounds = Vec::new();
     for (node, inbound) in endpoints {
         let tag = proxy_display_name(node, inbound);
@@ -2549,6 +2562,21 @@ pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String 
         };
         outbounds.push(ob);
     }
+    // Xray 将 outbounds[0] 作为默认出站，因此信息展示节点追加在真实代理之后、direct/block 之前。
+    for label in info_labels {
+        outbounds.push(json!({
+            "tag": label,
+            "protocol": "shadowsocks",
+            "settings": {
+                "servers": [{
+                    "address": "127.0.0.1",
+                    "port": 1,
+                    "method": "aes-128-gcm",
+                    "password": "info"
+                }]
+            }
+        }));
+    }
     outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
     outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
     let routing = json!({
@@ -2567,7 +2595,27 @@ pub fn render_xray_json(user: &User, endpoints: &[(&Node, &Inbound)]) -> String 
 
 /// 生成 Anywhere 客户端 AJSON 订阅（与 Dubhe `dubhe export --target anywhere` 格式完全对齐）。
 pub fn render_anywhere_json(title: &str, user: &User, endpoints: &[(&Node, &Inbound)]) -> String {
+    render_anywhere_json_with_info(title, user, endpoints, &[])
+}
+
+pub fn render_anywhere_json_with_info(
+    title: &str,
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    info_labels: &[String],
+) -> String {
     let mut proxies = Vec::new();
+    for (idx, label) in info_labels.iter().enumerate() {
+        proxies.push(json!({
+            "id": format!("info{idx}"),
+            "name": label,
+            "protocol": "shadowsocks",
+            "server": "127.0.0.1",
+            "port": 1,
+            "method": "aes-128-gcm",
+            "password": "info"
+        }));
+    }
 
     for (index, (node, inbound)) in endpoints.iter().enumerate() {
         let p = &inbound.params;
@@ -2761,6 +2809,15 @@ pub fn render_wireguard_conf(
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
 ) -> String {
+    render_wireguard_conf_with_info(user, endpoints, all_users, &[])
+}
+
+pub fn render_wireguard_conf_with_info(
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+    info_labels: &[String],
+) -> String {
     let wg_endpoints: Vec<(&Node, &Inbound)> = endpoints
         .iter()
         .copied()
@@ -2770,6 +2827,9 @@ pub fn render_wireguard_conf(
         return "# 当前用户未分配 WireGuard 入站节点\n".to_owned();
     };
     let mut out = String::new();
+    for label in info_labels {
+        out.push_str(&format!("# {label}\n"));
+    }
     let p = &inbound.params;
     let subnet = non_empty(p.wg_subnet.as_deref()).unwrap_or("10.88.0.1/24");
     let ip = wireguard_client_ip(subnet, user.id, all_users)
@@ -4033,5 +4093,37 @@ mod tests {
         assert!(sel_list.iter().any(|v| v == hk_label));
         assert!(!ut_list.iter().any(|v| v == us_label));
         assert!(!ut_list.iter().any(|v| v == hk_label));
+
+        // Anywhere (AJSON): 信息节点放在 proxies[] 顶部
+        let aw: Value = serde_json::from_str(&render_subscription_body(
+            SubFormat::Anywhere,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        ))
+        .unwrap();
+        let aw_proxies = aw["proxies"].as_array().unwrap();
+        assert_eq!(aw_proxies[0]["name"], us_label);
+        assert_eq!(aw_proxies[1]["name"], hk_label);
+        assert_eq!(aw_proxies[2]["name"], "🇺🇸US·Aiyun01");
+
+        // Xray JSON: outbounds[0] 保持真实代理，信息节点追加在真实代理之后、direct 之前
+        let xr: Value = serde_json::from_str(&render_subscription_body(
+            SubFormat::Xray,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        ))
+        .unwrap();
+        let xobs = xr["outbounds"].as_array().unwrap();
+        assert_eq!(xobs[0]["tag"], "🇺🇸US·Aiyun01");
+        assert!(xobs.iter().any(|o| o["tag"] == us_label));
+        assert!(xobs.iter().any(|o| o["tag"] == hk_label));
     }
 }
