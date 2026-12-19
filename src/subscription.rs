@@ -166,18 +166,22 @@ pub fn build_user_preview(
     let url_wg = format!("{url_auto}?format=wg");
 
     let endpoints = user_endpoints_filtered(user, nodes, inbounds, settings.sub_exclude_offline);
-    let uris = render_uris(user, &endpoints);
-    let clash_yaml = render_clash_yaml(
+    let info_labels = quota_info_labels(user, nodes, settings.sub_exclude_offline);
+    let uris = render_uris_with_info(user, &endpoints, &info_labels);
+    let clash_yaml = render_clash_yaml_full(
         &settings.profile_title,
         &settings.sub_route_mode,
+        false,
+        &info_labels,
         user,
         &endpoints,
         all_users,
     );
-    let singbox_json = render_singbox_json(
+    let singbox_json = render_singbox_json_with_info(
         &settings.profile_title,
         &settings.sub_route_mode,
         false,
+        &info_labels,
         user,
         &endpoints,
         all_users,
@@ -218,24 +222,29 @@ pub fn render_subscription_body(
     all_users: &[User],
 ) -> String {
     let endpoints = user_endpoints_filtered(user, nodes, inbounds, settings.sub_exclude_offline);
+    let info_labels = quota_info_labels(user, nodes, settings.sub_exclude_offline);
     match format {
         SubFormat::Base64Uri => {
-            let joined = render_uris(user, &endpoints).join("\n");
+            let joined = render_uris_with_info(user, &endpoints, &info_labels).join("\n");
             STANDARD.encode(joined.as_bytes())
         }
-        SubFormat::RawUri => render_uris(user, &endpoints).join("\n") + "\n",
-        SubFormat::Clash => render_clash_yaml_with_compat(
+        SubFormat::RawUri => {
+            render_uris_with_info(user, &endpoints, &info_labels).join("\n") + "\n"
+        }
+        SubFormat::Clash => render_clash_yaml_full(
             &settings.profile_title,
             &settings.sub_route_mode,
             opts.legacy_clash,
+            &info_labels,
             user,
             &endpoints,
             all_users,
         ),
-        SubFormat::SingBox => render_singbox_json(
+        SubFormat::SingBox => render_singbox_json_with_info(
             &settings.profile_title,
             &settings.sub_route_mode,
             opts.legacy_wg,
+            &info_labels,
             user,
             &endpoints,
             all_users,
@@ -418,8 +427,90 @@ fn uri_transport_query(inbound: &Inbound, default_host: &str) -> String {
     }
 }
 
-pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> {
+fn format_compact_bytes(bytes: i64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * KIB;
+    const GIB: f64 = 1024.0 * MIB;
+    const TIB: f64 = 1024.0 * GIB;
+    let v = bytes.max(0) as f64;
+    let fmt_num = |n: f64, decimals: usize| -> String {
+        let s = format!("{n:.decimals$}");
+        if s.contains('.') {
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        } else {
+            s
+        }
+    };
+    if v >= TIB {
+        format!("{}T", fmt_num(v / TIB, 2))
+    } else if v >= GIB {
+        format!("{}G", fmt_num(v / GIB, 1))
+    } else if v >= MIB {
+        format!("{}M", fmt_num(v / MIB, 1))
+    } else if v >= KIB {
+        format!("{}K", fmt_num(v / KIB, 0))
+    } else {
+        format!("{}B", bytes.max(0))
+    }
+}
+
+fn clean_info_node_name(raw: &str) -> String {
+    let stripped: String = raw
+        .chars()
+        .filter(|c| {
+            !matches!(*c, ',' | '#' | '\r' | '\n')
+                && !('\u{1F1E6}'..='\u{1F1FF}').contains(c)
+                && !c.is_control()
+        })
+        .collect();
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        raw.trim().to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// 为每台配置了月度流量配额的节点生成机场风格的信息展示节点名称（即使该节点已超额熔断也保留提示）。
+pub fn quota_info_labels(user: &User, nodes: &[Node], exclude_offline: bool) -> Vec<String> {
     let mut out = Vec::new();
+    for node in nodes {
+        if !node.enabled || node.quota_bytes <= 0 || !user.can_access_group(&node.group_name) {
+            continue;
+        }
+        if exclude_offline && !node.online {
+            continue;
+        }
+        let short = clean_info_node_name(&node.name);
+        let used = format_compact_bytes(node.used_total());
+        let total = format_compact_bytes(node.quota_bytes);
+        let reset = node
+            .reset_day
+            .map(|d| format!("·{d}日重置"))
+            .unwrap_or_default();
+        if node.is_over_quota() {
+            out.push(format!("⛔{short}·已超额{used}/{total}{reset}"));
+        } else {
+            out.push(format!("📊{short}·已用{used}/{total}{reset}"));
+        }
+    }
+    out
+}
+
+pub fn render_uris(user: &User, endpoints: &[(&Node, &Inbound)]) -> Vec<String> {
+    render_uris_with_info(user, endpoints, &[])
+}
+
+pub fn render_uris_with_info(
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    info_labels: &[String],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let info_cred = STANDARD.encode("aes-128-gcm:info");
+    for label in info_labels {
+        out.push(format!("ss://{info_cred}@127.0.0.1:1#{}", enc(label)));
+    }
     for (node, inbound) in endpoints {
         let host = host_port_bracket(&node.public_host);
         let port = inbound.client_port();
@@ -775,6 +866,18 @@ pub fn render_clash_yaml_with_compat(
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
 ) -> String {
+    render_clash_yaml_full(title, route_mode, legacy, &[], user, endpoints, all_users)
+}
+
+pub fn render_clash_yaml_full(
+    title: &str,
+    route_mode: &str,
+    legacy: bool,
+    info_labels: &[String],
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
     let is_global = route_mode.eq_ignore_ascii_case("global");
     // 清理可能破坏 Clash 规则逗号分隔或 DNS `#策略组` 语法的控制字符
     let safe_title: String = title
@@ -880,6 +983,16 @@ pub fn render_clash_yaml_with_compat(
     y.push_str("    - \"Mijia Cloud\"\n");
     y.push_str("    - \"+.push.apple.com\"\n\n");
     y.push_str("proxies:\n");
+
+    for label in info_labels {
+        y.push_str(&format!("  - name: {}\n", yaml_quote(label)));
+        y.push_str("    type: ss\n");
+        y.push_str("    server: \"127.0.0.1\"\n");
+        y.push_str("    port: 1\n");
+        y.push_str("    cipher: \"aes-128-gcm\"\n");
+        y.push_str("    password: \"info\"\n");
+        y.push_str("    udp: false\n");
+    }
 
     let mut names = Vec::new();
     for (node, inbound) in endpoints {
@@ -1325,6 +1438,9 @@ pub fn render_clash_yaml_with_compat(
     if !names.is_empty() {
         y.push_str(&format!("      - {}\n", yaml_quote(&auto_group)));
     }
+    for label in info_labels {
+        y.push_str(&format!("      - {}\n", yaml_quote(label)));
+    }
     for n in &names {
         y.push_str(&format!("      - {}\n", yaml_quote(n)));
     }
@@ -1549,6 +1665,26 @@ pub fn render_singbox_json(
     title: &str,
     route_mode: &str,
     legacy_wg: bool,
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> String {
+    render_singbox_json_with_info(
+        title,
+        route_mode,
+        legacy_wg,
+        &[],
+        user,
+        endpoints,
+        all_users,
+    )
+}
+
+pub fn render_singbox_json_with_info(
+    title: &str,
+    route_mode: &str,
+    legacy_wg: bool,
+    info_labels: &[String],
     user: &User,
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
@@ -1971,6 +2107,17 @@ pub fn render_singbox_json(
     let mut selector_members = Vec::new();
     if !proxy_tags.is_empty() {
         selector_members.push(format!("{title}-auto"));
+    }
+    for label in info_labels {
+        selector_members.push(label.clone());
+        node_outbounds.push(json!({
+            "type": "shadowsocks",
+            "tag": label,
+            "server": "127.0.0.1",
+            "server_port": 1,
+            "method": "aes-128-gcm",
+            "password": "info"
+        }));
     }
     selector_members.extend(proxy_tags.clone());
     selector_members.push("direct".to_owned());
@@ -3706,5 +3853,185 @@ mod tests {
                 "legacy clash should drop {dropped}"
             );
         }
+    }
+
+    #[test]
+    fn per_node_quota_info_nodes_render_in_clash_uri_and_singbox_excluding_urltest() {
+        let store = Store::open_in_memory().unwrap();
+        let us = store
+            .create_node(CreateNodeRequest {
+                name: "🇺🇸US·Aiyun".into(),
+                public_host: "us.example.com".into(),
+                group_name: "US".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 2.0,
+                quota_bytes: Some(1_649_267_441_664), // 1.5 TiB
+                reset_day: Some(Some(22)),
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/us.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "test_admin_token_123456".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let hk = store
+            .create_node(CreateNodeRequest {
+                name: "🇭🇰HK·VpsQuan".into(),
+                public_host: "hk.example.com".into(),
+                group_name: "HK".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 2.0,
+                quota_bytes: Some(536_870_912_000), // 500 GiB
+                reset_day: Some(Some(20)),
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/hk.json".into(),
+                dubhe_api_addr: "127.0.0.1:9091".into(),
+                dubhe_api_token: "test_admin_token_123457".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        for nid in [us.id, hk.id] {
+            store
+                .create_inbound(CreateInboundRequest {
+                    node_id: nid,
+                    tag: "01".into(),
+                    protocol: InboundProtocol::VlessReality,
+                    listen_ip: "::".into(),
+                    listen_port: 443,
+                    public_port: None,
+                    enabled: true,
+                    params: InboundParams::default(),
+                })
+                .unwrap();
+        }
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "default".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 2_186_138_353_664,
+                expires_at_ms: None,
+                reset_day: Some(22),
+            })
+            .unwrap();
+
+        // US 用 100 GiB (200 GiB 双向), HK 用 250 GiB (500 GiB 双向 -> 触发超额熔断!)
+        store
+            .ingest_user_stats(
+                us.id,
+                &[crate::models::DubheUserStat {
+                    inbound: "01".into(),
+                    user: "default".into(),
+                    uplink: 0,
+                    downlink: 100 * 1024 * 1024 * 1024,
+                    since_ms: 1,
+                    quota_bytes: 0,
+                    expires_at_ms: 0,
+                }],
+            )
+            .unwrap();
+        store
+            .ingest_user_stats(
+                hk.id,
+                &[crate::models::DubheUserStat {
+                    inbound: "01".into(),
+                    user: "default".into(),
+                    uplink: 0,
+                    downlink: 250 * 1024 * 1024 * 1024,
+                    since_ms: 1,
+                    quota_bytes: 0,
+                    expires_at_ms: 0,
+                }],
+            )
+            .unwrap();
+
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+        let settings = AppSettings {
+            profile_title: "愚者云".into(),
+            ..Default::default()
+        };
+
+        let clash = render_subscription_body(
+            SubFormat::Clash,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        );
+        let us_label = "📊US·Aiyun·已用200G/1.5T·22日重置";
+        let hk_label = "⛔HK·VpsQuan·已超额500G/500G·20日重置";
+        assert!(clash.contains(us_label), "missing US info node:\n{clash}");
+        assert!(
+            clash.contains(hk_label),
+            "missing HK over-quota info node:\n{clash}"
+        );
+        assert!(clash.contains("🇺🇸US·Aiyun01"));
+        assert!(
+            !clash.contains("🇭🇰HK·VpsQuan01"),
+            "over-quota HK proxy must be excluded"
+        );
+
+        // 信息节点只出现在 愚者云-选择 中，绝不进入 愚者云-自动 (url-test) 或 AI 分流组
+        let auto_section = clash
+            .split("- name: \"愚者云-自动\"")
+            .nth(1)
+            .unwrap()
+            .split("- name: \"AI\"")
+            .next()
+            .unwrap();
+        assert!(!auto_section.contains(us_label));
+        assert!(!auto_section.contains(hk_label));
+
+        // Base64/Raw URI 顶部也包含两个信息展示节点
+        let raw_uri = render_subscription_body(
+            SubFormat::RawUri,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        );
+        let uri_lines: Vec<&str> = raw_uri.lines().collect();
+        assert_eq!(uri_lines.len(), 3); // 2 info + 1 active US
+        assert!(uri_lines[0].starts_with("ss://") && uri_lines[0].contains("@127.0.0.1:1#"));
+        assert!(uri_lines[1].starts_with("ss://") && uri_lines[1].contains("@127.0.0.1:1#"));
+
+        // sing-box: 信息节点仅进 selector，不进 urltest
+        let sb: Value = serde_json::from_str(&render_subscription_body(
+            SubFormat::SingBox,
+            RenderOptions::default(),
+            &settings,
+            &user,
+            &nodes,
+            &inbounds,
+            &users,
+        ))
+        .unwrap();
+        let obs = sb["outbounds"].as_array().unwrap();
+        let sel = obs.iter().find(|o| o["type"] == "selector").unwrap();
+        let ut = obs.iter().find(|o| o["type"] == "urltest").unwrap();
+        let sel_list = sel["outbounds"].as_array().unwrap();
+        let ut_list = ut["outbounds"].as_array().unwrap();
+        assert_eq!(sel_list[0], "愚者云-auto");
+        assert!(sel_list.iter().any(|v| v == us_label));
+        assert!(sel_list.iter().any(|v| v == hk_label));
+        assert!(!ut_list.iter().any(|v| v == us_label));
+        assert!(!ut_list.iter().any(|v| v == hk_label));
     }
 }
