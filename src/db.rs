@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
@@ -24,11 +25,16 @@ use crate::models::{
 };
 
 const CURRENT_SCHEMA_VERSION: i64 = 4;
+const LOG_PRUNE_INTERVAL: u64 = 64;
+
+pub type SubscriptionContext = (AppSettings, Vec<Node>, Vec<Inbound>, Vec<User>);
 
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
     db_path: Option<PathBuf>,
+    event_writes: Arc<AtomicU64>,
+    sub_log_writes: Arc<AtomicU64>,
 }
 
 impl Store {
@@ -248,6 +254,8 @@ impl Store {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
+            event_writes: Arc::new(AtomicU64::new(0)),
+            sub_log_writes: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -327,33 +335,24 @@ impl Store {
 
     pub fn get_settings(&self) -> Result<AppSettings> {
         let conn = self.lock();
-        let mut settings = AppSettings::default();
-        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        for item in rows {
-            let (k, v) = item?;
-            match k.as_str() {
-                "sub_base_url" => settings.sub_base_url = v,
-                "profile_title" => settings.profile_title = v,
-                "sync_interval_secs" => {
-                    if let Ok(parsed) = v.parse::<u64>() {
-                        settings.sync_interval_secs = parsed.clamp(2, 3600);
-                    }
-                }
-                "sub_exclude_offline" => {
-                    settings.sub_exclude_offline = v == "true" || v == "1";
-                }
-                "sub_route_mode" => {
-                    if matches!(v.as_str(), "rule" | "global") {
-                        settings.sub_route_mode = v;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(settings)
+        get_settings_conn(&conn)
+    }
+
+    /// 在单次锁内读取订阅渲染上下文；仅当存在已启用的 WireGuard 入站时才查询全量用户列表。
+    pub fn load_subscription_context(&self) -> Result<SubscriptionContext> {
+        let conn = self.lock();
+        let settings = get_settings_conn(&conn)?;
+        let nodes = list_nodes_conn(&conn)?;
+        let inbounds = list_inbounds_conn(&conn, None)?;
+        let needs_users = inbounds
+            .iter()
+            .any(|ib| ib.enabled && ib.protocol == InboundProtocol::Wireguard);
+        let all_users = if needs_users {
+            list_users_conn(&conn)?
+        } else {
+            Vec::new()
+        };
+        Ok((settings, nodes, inbounds, all_users))
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<()> {
@@ -397,10 +396,13 @@ impl Store {
             "INSERT INTO events(ts_ms, level, category, message) VALUES (?1, ?2, ?3, ?4)",
             params![now_ms, level, category, message],
         )?;
-        conn.execute(
-            "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)",
-            [],
-        )?;
+        let count = self.event_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_multiple_of(LOG_PRUNE_INTERVAL) {
+            conn.execute(
+                "DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY id DESC LIMIT 1000)",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -455,10 +457,13 @@ impl Store {
                 params![now_ms, client_ip, ua_trimmed, uid],
             )?;
         }
-        conn.execute(
-            "DELETE FROM sub_access_logs WHERE id NOT IN (SELECT id FROM sub_access_logs ORDER BY id DESC LIMIT 1000)",
-            [],
-        )?;
+        let count = self.sub_log_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_multiple_of(LOG_PRUNE_INTERVAL) {
+            conn.execute(
+                "DELETE FROM sub_access_logs WHERE id NOT IN (SELECT id FROM sub_access_logs ORDER BY id DESC LIMIT 1000)",
+                [],
+            )?;
+        }
         Ok(())
     }
 
@@ -493,19 +498,7 @@ impl Store {
 
     pub fn list_nodes(&self) -> Result<Vec<Node>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, name, public_host, group_name, mode, enabled, traffic_multiplier,
-                    dubhe_bin, dubhe_config_path, dubhe_api_addr, dubhe_api_token, dubhe_pid_file,
-                    agent_url, agent_token, agent_ca_cert, online, last_seen_ms, last_error,
-                    active_deployment_id, active_revision, last_business_hash, last_apply_result,
-                    active_connections, total_uplink, total_downlink, created_at_ms,
-                    extra_config_json,
-                    quota_bytes, used_uplink, used_downlink, reset_day, last_reset_ym
-             FROM nodes ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], map_node)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        list_nodes_conn(&conn)
     }
 
     pub fn get_node(&self, id: i64) -> Result<Option<Node>> {
@@ -905,23 +898,7 @@ impl Store {
 
     pub fn list_inbounds(&self, node_id: Option<i64>) -> Result<Vec<Inbound>> {
         let conn = self.lock();
-        if let Some(nid) = node_id {
-            let mut stmt = conn.prepare(
-                "SELECT id, node_id, tag, protocol, listen_ip, listen_port, public_port, enabled, params_json, created_at_ms
-                 FROM inbounds WHERE node_id = ?1 ORDER BY id ASC",
-            )?;
-            let rows = stmt.query_map(params![nid], map_inbound)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        } else {
-            let mut stmt = conn.prepare(
-                "SELECT id, node_id, tag, protocol, listen_ip, listen_port, public_port, enabled, params_json, created_at_ms
-                 FROM inbounds ORDER BY node_id ASC, id ASC",
-            )?;
-            let rows = stmt.query_map([], map_inbound)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(Into::into)
-        }
+        list_inbounds_conn(&conn, node_id)
     }
 
     pub fn get_inbound(&self, id: i64) -> Result<Option<Inbound>> {
@@ -1178,17 +1155,7 @@ impl Store {
 
     pub fn list_users(&self) -> Result<Vec<User>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT id, username, note, enabled, uuid, password, ss2022_psk_16, ss2022_psk_32,
-                    wg_private_key, wg_public_key, sub_token, allowed_groups,
-                    quota_bytes, used_uplink, used_downlink, expires_at_ms, reset_day, last_reset_ym,
-                    last_sub_pull_ms, last_sub_ip, last_sub_ua, sub_pull_count,
-                    created_at_ms, updated_at_ms
-             FROM users ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], map_user)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(Into::into)
+        list_users_conn(&conn)
     }
 
     pub fn get_user(&self, id: i64) -> Result<Option<User>> {
@@ -1954,6 +1921,86 @@ fn map_sub_log(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubAccessLog> {
     })
 }
 
+fn get_settings_conn(conn: &Connection) -> Result<AppSettings> {
+    let mut settings = AppSettings::default();
+    let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for item in rows {
+        let (k, v) = item?;
+        match k.as_str() {
+            "sub_base_url" => settings.sub_base_url = v,
+            "profile_title" => settings.profile_title = v,
+            "sync_interval_secs" => {
+                if let Ok(parsed) = v.parse::<u64>() {
+                    settings.sync_interval_secs = parsed.clamp(2, 3600);
+                }
+            }
+            "sub_exclude_offline" => {
+                settings.sub_exclude_offline = v == "true" || v == "1";
+            }
+            "sub_route_mode" => {
+                if matches!(v.as_str(), "rule" | "global") {
+                    settings.sub_route_mode = v;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(settings)
+}
+
+fn list_nodes_conn(conn: &Connection) -> Result<Vec<Node>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, public_host, group_name, mode, enabled, traffic_multiplier,
+                dubhe_bin, dubhe_config_path, dubhe_api_addr, dubhe_api_token, dubhe_pid_file,
+                agent_url, agent_token, agent_ca_cert, online, last_seen_ms, last_error,
+                active_deployment_id, active_revision, last_business_hash, last_apply_result,
+                active_connections, total_uplink, total_downlink, created_at_ms,
+                extra_config_json,
+                quota_bytes, used_uplink, used_downlink, reset_day, last_reset_ym
+         FROM nodes ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], map_node)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
+fn list_inbounds_conn(conn: &Connection, node_id: Option<i64>) -> Result<Vec<Inbound>> {
+    if let Some(nid) = node_id {
+        let mut stmt = conn.prepare(
+            "SELECT id, node_id, tag, protocol, listen_ip, listen_port, public_port, enabled, params_json, created_at_ms
+             FROM inbounds WHERE node_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![nid], map_inbound)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    } else {
+        let mut stmt = conn.prepare(
+            "SELECT id, node_id, tag, protocol, listen_ip, listen_port, public_port, enabled, params_json, created_at_ms
+             FROM inbounds ORDER BY node_id ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], map_inbound)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+}
+
+fn list_users_conn(conn: &Connection) -> Result<Vec<User>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, username, note, enabled, uuid, password, ss2022_psk_16, ss2022_psk_32,
+                wg_private_key, wg_public_key, sub_token, allowed_groups,
+                quota_bytes, used_uplink, used_downlink, expires_at_ms, reset_day, last_reset_ym,
+                last_sub_pull_ms, last_sub_ip, last_sub_ua, sub_pull_count,
+                created_at_ms, updated_at_ms
+         FROM users ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map([], map_user)?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2235,5 +2282,134 @@ mod tests {
         assert_eq!(store.get_node(us.id).unwrap().unwrap().used_total(), 0);
         assert_eq!(store.get_user(user.id).unwrap().unwrap().used_total(), 0);
         assert_eq!(store.run_billing_resets(d22).unwrap(), 0);
+    }
+
+    #[test]
+    fn load_subscription_context_skips_users_without_enabled_wireguard() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "jp-1".into(),
+                public_host: "jp.example.com".into(),
+                group_name: "JP".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/jp.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "0123456789abcdef0123".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "reality".into(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "::".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        let wg = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "wg0".into(),
+                protocol: InboundProtocol::Wireguard,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 51820,
+                public_port: None,
+                enabled: false,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+
+        let (settings, nodes, inbounds, users) = store.load_subscription_context().unwrap();
+        assert_eq!(settings.sub_route_mode, "rule");
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(inbounds.len(), 2);
+        assert!(
+            users.is_empty(),
+            "without enabled WireGuard inbound, all_users must be skipped"
+        );
+
+        store.toggle_inbound(wg.id).unwrap();
+        let (_, _, _, users_with_wg) = store.load_subscription_context().unwrap();
+        assert_eq!(users_with_wg.len(), 1);
+        assert_eq!(users_with_wg[0].username, "alice");
+    }
+
+    #[test]
+    fn event_and_sub_log_prune_periodically_every_64_writes() {
+        let store = Store::open_in_memory().unwrap();
+        {
+            let conn = store.lock();
+            for i in 0..1005 {
+                conn.execute(
+                    "INSERT INTO events(ts_ms, level, category, message) VALUES (?1, 'info', 't', 'm')",
+                    params![i as i64],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO sub_access_logs(user_id, username, client_ip, user_agent, format, status_code, ts_ms)
+                     VALUES (NULL, 'u', '127.0.0.1', 'ua', 'clash', 200, ?1)",
+                    params![i as i64],
+                )
+                .unwrap();
+            }
+        }
+        // 前 63 次写入不触发裁剪
+        for i in 0..63 {
+            store.record_event("info", "t", &format!("e{i}")).unwrap();
+            store
+                .record_sub_access(None, "u", "127.0.0.1", "ua", "clash", 200)
+                .unwrap();
+        }
+        let event_count_before: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let sub_count_before: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sub_access_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(event_count_before, 1005 + 63);
+        assert_eq!(sub_count_before, 1005 + 63);
+
+        // 第 64 次写入触发裁剪至 1000 条
+        store.record_event("info", "t", "trigger").unwrap();
+        store
+            .record_sub_access(None, "u", "127.0.0.1", "ua", "clash", 200)
+            .unwrap();
+        let event_count_after: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+            .unwrap();
+        let sub_count_after: i64 = store
+            .lock()
+            .query_row("SELECT COUNT(*) FROM sub_access_logs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(event_count_after, 1000);
+        assert_eq!(sub_count_after, 1000);
     }
 }

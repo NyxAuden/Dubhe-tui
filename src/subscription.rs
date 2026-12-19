@@ -2112,6 +2112,8 @@ pub fn render_singbox_json_with_info(
     let mut selector_members = Vec::new();
     if !proxy_tags.is_empty() {
         selector_members.push(format!("{title}-auto"));
+    } else {
+        selector_members.push("direct".to_owned());
     }
     for label in info_labels {
         selector_members.push(label.clone());
@@ -2125,7 +2127,14 @@ pub fn render_singbox_json_with_info(
         }));
     }
     selector_members.extend(proxy_tags.clone());
-    selector_members.push("direct".to_owned());
+    if !proxy_tags.is_empty() {
+        selector_members.push("direct".to_owned());
+    }
+    let active_detour = if proxy_tags.is_empty() {
+        "direct"
+    } else {
+        title
+    };
 
     let mut outbounds = vec![json!({
         "type": "selector",
@@ -2165,77 +2174,77 @@ pub fn render_singbox_json_with_info(
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-private",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-private.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-apple-cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-apple@cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-microsoft-cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-microsoft@cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-ai",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ai-!cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-google",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-google.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-github",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-github.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-telegram",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-telegram.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geosite-geolocation-!cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 },
                 {
                     "tag": "geoip-cn",
                     "type": "remote",
                     "format": "binary",
                     "url": "https://fastly.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
-                    "download_detour": title
+                    "download_detour": active_detour
                 }
             ],
             "rules": [
@@ -2257,7 +2266,7 @@ pub fn render_singbox_json_with_info(
         if is_global {
             json!({
                 "servers": [
-                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": title },
+                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": active_detour },
                     { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
                 ],
                 "final": "dns-remote"
@@ -2265,7 +2274,7 @@ pub fn render_singbox_json_with_info(
         } else {
             json!({
                 "servers": [
-                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": title },
+                    { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": active_detour },
                     { "type": "udp", "tag": "dns-local", "server": "223.5.5.5" }
                 ],
                 "rules": [
@@ -2605,17 +2614,6 @@ pub fn render_anywhere_json_with_info(
     info_labels: &[String],
 ) -> String {
     let mut proxies = Vec::new();
-    for (idx, label) in info_labels.iter().enumerate() {
-        proxies.push(json!({
-            "id": format!("info{idx}"),
-            "name": label,
-            "protocol": "shadowsocks",
-            "server": "127.0.0.1",
-            "port": 1,
-            "method": "aes-128-gcm",
-            "password": "info"
-        }));
-    }
 
     for (index, (node, inbound)) in endpoints.iter().enumerate() {
         let p = &inbound.params;
@@ -2793,6 +2791,19 @@ pub fn render_anywhere_json_with_info(
         }
 
         proxies.push(Value::Object(out));
+    }
+
+    // 信息展示节点追加在真实代理之后，确保客户端默认索引 0 指向真实节点而非 127.0.0.1:1。
+    for (idx, label) in info_labels.iter().enumerate() {
+        proxies.push(json!({
+            "id": format!("info{idx}"),
+            "name": label,
+            "protocol": "shadowsocks",
+            "server": "127.0.0.1",
+            "port": 1,
+            "method": "aes-128-gcm",
+            "password": "info"
+        }));
     }
 
     serde_json::to_string_pretty(&json!({
@@ -4094,7 +4105,7 @@ mod tests {
         assert!(!ut_list.iter().any(|v| v == us_label));
         assert!(!ut_list.iter().any(|v| v == hk_label));
 
-        // Anywhere (AJSON): 信息节点放在 proxies[] 顶部
+        // Anywhere (AJSON): 真实节点在前，信息节点追加在后（默认索引 0 指向真实节点）
         let aw: Value = serde_json::from_str(&render_subscription_body(
             SubFormat::Anywhere,
             RenderOptions::default(),
@@ -4106,9 +4117,9 @@ mod tests {
         ))
         .unwrap();
         let aw_proxies = aw["proxies"].as_array().unwrap();
-        assert_eq!(aw_proxies[0]["name"], us_label);
-        assert_eq!(aw_proxies[1]["name"], hk_label);
-        assert_eq!(aw_proxies[2]["name"], "🇺🇸US·Aiyun01");
+        assert_eq!(aw_proxies[0]["name"], "🇺🇸US·Aiyun01");
+        assert_eq!(aw_proxies[1]["name"], us_label);
+        assert_eq!(aw_proxies[2]["name"], hk_label);
 
         // Xray JSON: outbounds[0] 保持真实代理，信息节点追加在真实代理之后、direct 之前
         let xr: Value = serde_json::from_str(&render_subscription_body(
@@ -4125,5 +4136,63 @@ mod tests {
         assert_eq!(xobs[0]["tag"], "🇺🇸US·Aiyun01");
         assert!(xobs.iter().any(|o| o["tag"] == us_label));
         assert!(xobs.iter().any(|o| o["tag"] == hk_label));
+    }
+
+    #[test]
+    fn singbox_empty_endpoints_with_info_falls_back_to_direct() {
+        let store = Store::open_in_memory().unwrap();
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let info = vec!["⛔HK·已超额500G/500G·20日重置".to_owned()];
+
+        for mode in ["rule", "global"] {
+            let sb: Value = serde_json::from_str(&render_singbox_json_with_info(
+                "愚者云",
+                mode,
+                false,
+                &info,
+                &user,
+                &[],
+                &[],
+            ))
+            .unwrap();
+            let obs = sb["outbounds"].as_array().unwrap();
+            let sel = obs.iter().find(|o| o["type"] == "selector").unwrap();
+            let sel_list = sel["outbounds"].as_array().unwrap();
+            assert_eq!(sel_list[0], "direct", "mode={mode}");
+            assert_eq!(sel_list[1], info[0], "mode={mode}");
+            assert_eq!(
+                sel_list.iter().filter(|v| v.as_str() == Some("direct")).count(),
+                1,
+                "mode={mode}: direct should not be duplicated"
+            );
+
+            let dns_remote = sb["dns"]["servers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["tag"] == "dns-remote")
+                .unwrap();
+            assert_eq!(dns_remote["detour"], "direct", "mode={mode}");
+
+            if let Some(rule_sets) = sb["route"]["rule_set"].as_array() {
+                for rs in rule_sets {
+                    assert_eq!(
+                        rs["download_detour"], "direct",
+                        "rule_set {} should fall back to direct",
+                        rs["tag"]
+                    );
+                }
+            }
+        }
     }
 }

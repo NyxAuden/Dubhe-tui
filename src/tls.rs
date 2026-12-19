@@ -22,8 +22,9 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use tokio_rustls::TlsAcceptor;
 
-/// 单个 HTTPS 监听允许的最大并发连接数（防扫描器慢连接耗尽 FD/内存）。
-const MAX_TLS_CONNECTIONS: usize = 512;
+/// 单个 HTTP/HTTPS 监听允许的最大并发连接数（防扫描器慢连接耗尽 FD/内存）。
+const MAX_HTTP_CONNECTIONS: usize = 512;
+const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 确保当前进程已安装 Rustls `ring` 密码提供者（供 `reqwest` 与原生 Rustls 监听共用）。
 #[allow(deprecated)]
@@ -168,19 +169,107 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     match tls {
-        None => {
-            axum::serve(
-                listener,
-                router.into_make_service_with_connect_info::<SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown)
-            .await?;
-            Ok(())
-        }
+        None => serve_router_plain_with_shutdown(listener, router, shutdown).await,
         Some(identity) => {
             serve_router_tls_with_shutdown(listener, router, identity, shutdown).await
         }
     }
+}
+
+async fn serve_http_connection<I>(
+    io: I,
+    peer: SocketAddr,
+    router: Router,
+    header_read_timeout: Duration,
+    label: &str,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(io);
+    let conn_router = router.layer(axum::middleware::from_fn(
+        move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+            req.extensions_mut().insert(ConnectInfo(peer));
+            next.run(req).await
+        },
+    ));
+    let service = TowerToHyperService::new(conn_router);
+    let mut builder = HyperBuilder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
+        .keep_alive(true);
+    builder
+        .http2()
+        .timer(TokioTimer::new())
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(15));
+    if let Err(err) = builder.serve_connection(io, service).await {
+        tracing::debug!(%peer, %err, "{label} 连接结束");
+    }
+}
+
+/// 使用 `hyper-util` 提供受保护的明文 HTTP（支持并发连接上限、读头超时、HTTP/1.1 & HTTP/2 保活与 `ConnectInfo<SocketAddr>` 注入）。
+pub async fn serve_router_plain_with_shutdown<F>(
+    listener: TcpListener,
+    router: Router,
+    shutdown: F,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_router_plain_with_options(
+        listener,
+        router,
+        shutdown,
+        MAX_HTTP_CONNECTIONS,
+        DEFAULT_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_router_plain_with_options<F>(
+    listener: TcpListener,
+    router: Router,
+    shutdown: F,
+    max_connections: usize,
+    header_read_timeout: Duration,
+) -> Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let conn_limit = Arc::new(Semaphore::new(max_connections));
+    tokio::pin!(shutdown);
+    loop {
+        let (tcp, peer) = tokio::select! {
+            _ = &mut shutdown => {
+                tracing::info!("HTTP 监听收到优雅停机信号，停止接收新连接");
+                break;
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        tracing::warn!(%err, "HTTP accept 瞬时失败");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                }
+            }
+        };
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            tracing::warn!(%peer, "HTTP 并发连接数达到上限，拒绝新连接");
+            drop(tcp);
+            continue;
+        };
+        let _ = tcp.set_nodelay(true);
+        let router = router.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            serve_http_connection(tcp, peer, router, header_read_timeout, "HTTP").await;
+        });
+    }
+    Ok(())
 }
 
 /// 使用 `tokio-rustls` + `hyper-util` 提供原生 HTTPS（支持 HTTP/1.1 与 HTTP/2、证书零重启热轮换、并发连接限流与防慢连接超时）。
@@ -196,7 +285,7 @@ where
     let (server_cfg, resolver) =
         load_reloadable_server_config(&identity.cert_path, &identity.key_path)?;
     let acceptor = TlsAcceptor::from(server_cfg);
-    let conn_limit = Arc::new(Semaphore::new(MAX_TLS_CONNECTIONS));
+    let conn_limit = Arc::new(Semaphore::new(MAX_HTTP_CONNECTIONS));
     tokio::pin!(shutdown);
 
     // 后台监听 SIGHUP 与每 60 秒证书文件 mtime 变化，实现零重启自动轮换。
@@ -274,28 +363,14 @@ where
                         return;
                     }
                 };
-            let io = TokioIo::new(tls_stream);
-            let conn_router = router.layer(axum::middleware::from_fn(
-                move |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
-                    req.extensions_mut().insert(ConnectInfo(peer));
-                    next.run(req).await
-                },
-            ));
-            let service = TowerToHyperService::new(conn_router);
-            let mut builder = HyperBuilder::new(TokioExecutor::new());
-            builder
-                .http1()
-                .timer(TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(10))
-                .keep_alive(true);
-            builder
-                .http2()
-                .timer(TokioTimer::new())
-                .keep_alive_interval(Duration::from_secs(30))
-                .keep_alive_timeout(Duration::from_secs(15));
-            if let Err(err) = builder.serve_connection(io, service).await {
-                tracing::debug!(%peer, %err, "HTTPS 连接结束");
-            }
+            serve_http_connection(
+                tls_stream,
+                peer,
+                router,
+                DEFAULT_HEADER_READ_TIMEOUT,
+                "HTTPS",
+            )
+            .await;
         });
     }
     reload_watcher.abort();
@@ -325,5 +400,84 @@ pub async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn plain_http_injects_connect_info_and_closes_slow_header_client() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().route(
+            "/whoami",
+            get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move { peer.to_string() }),
+        );
+
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(async move {
+            let wait = async move {
+                let mut rx = stop_rx;
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            serve_router_plain_with_options(
+                listener,
+                router,
+                wait,
+                MAX_HTTP_CONNECTIONS,
+                Duration::from_millis(200),
+            )
+            .await
+            .unwrap();
+        });
+
+        // 1. 正常请求应返回 200 并注入真实客户端 SocketAddr。
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        let expected_peer = client.local_addr().unwrap().to_string();
+        client
+            .write_all(b"GET /whoami HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "unexpected: {resp}");
+        assert!(
+            resp.ends_with(&expected_peer),
+            "expected body ending with {expected_peer}, got: {resp}"
+        );
+
+        // 2. 慢请求头连接应在超时（200ms）后被服务端主动断开。
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /whoami HTTP/1.1\r\nHost: local")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let read_res = tokio::time::timeout(Duration::from_secs(2), slow.read(&mut buf)).await;
+        match read_res {
+            Ok(Ok(0)) | Ok(Err(_)) => {}
+            Ok(Ok(n)) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    text.starts_with("HTTP/1.1 408") || text.is_empty(),
+                    "unexpected response for slow header client: {text}"
+                );
+            }
+            Err(_) => panic!("slow header client was not disconnected before timeout"),
+        }
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

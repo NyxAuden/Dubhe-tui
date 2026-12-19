@@ -254,12 +254,53 @@ impl SubAnomalyDetector {
     }
 }
 
+/// 按 IP 对低优先级审计日志（如未知 Token 404）做时间窗去重，避免公网扫描器刷爆并洗掉合法日志。
+#[derive(Clone)]
+pub struct AuditThrottle {
+    window: Duration,
+    max_entries: usize,
+    seen: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+impl AuditThrottle {
+    pub fn new(window: Duration, max_entries: usize) -> Self {
+        Self {
+            window,
+            max_entries: max_entries.max(1),
+            seen: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// 若该 IP 在当前窗口内尚未写入过审计日志，则返回 `true` 并记录时间戳；
+    /// 达到 `max_entries` 上限时先清理过期项，仍满载则 fail-closed 跳过写库以防内存无限增长。
+    pub fn should_log(&self, ip: &str) -> bool {
+        let now = Instant::now();
+        let mut map = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ts) = map.get_mut(ip) {
+            if now.duration_since(*ts) >= self.window {
+                *ts = now;
+                return true;
+            }
+            return false;
+        }
+        if map.len() >= self.max_entries {
+            map.retain(|_, ts| now.duration_since(*ts) < self.window);
+            if map.len() >= self.max_entries {
+                return false;
+            }
+        }
+        map.insert(ip.to_owned(), now);
+        true
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlState {
     pub store: Store,
     pub sync: SyncEngine,
     pub admin_token: Arc<String>,
     pub sub_limiter: SubRateLimiter,
+    pub sub_not_found_audit: AuditThrottle,
     pub sub_anomaly: SubAnomalyDetector,
     pub admin_auth_limiter: SubRateLimiter,
     pub sessions: WebSessionStore,
@@ -272,6 +313,7 @@ impl ControlState {
             sync,
             admin_token: Arc::new(admin_token),
             sub_limiter: SubRateLimiter::new(60, Duration::from_secs(60)),
+            sub_not_found_audit: AuditThrottle::new(Duration::from_secs(60), 4096),
             sub_anomaly: SubAnomalyDetector::default_policy(),
             admin_auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
             sessions: WebSessionStore::default(),
@@ -672,14 +714,16 @@ async fn handle_subscription(
     let user = match state.store.get_user_by_token(&token) {
         Ok(Some(u)) => u,
         _ => {
-            let _ = state.store.record_sub_access(
-                None,
-                "unknown",
-                &client_ip,
-                ua,
-                fmt.as_str(),
-                StatusCode::NOT_FOUND.as_u16(),
-            );
+            if state.sub_not_found_audit.should_log(&client_ip) {
+                let _ = state.store.record_sub_access(
+                    None,
+                    "unknown",
+                    &client_ip,
+                    ua,
+                    fmt.as_str(),
+                    StatusCode::NOT_FOUND.as_u16(),
+                );
+            }
             return handle_sub_not_found().await;
         }
     };
@@ -704,10 +748,10 @@ async fn handle_subscription(
         return (StatusCode::FORBIDDEN, msg).into_response();
     }
 
-    let settings = state.store.get_settings().unwrap_or_default();
-    let nodes = state.store.list_nodes().unwrap_or_default();
-    let inbounds = state.store.list_inbounds(None).unwrap_or_default();
-    let all_users = state.store.list_users().unwrap_or_default();
+    let (settings, nodes, inbounds, all_users) = state
+        .store
+        .load_subscription_context()
+        .unwrap_or_default();
 
     let compat_legacy = query
         .compat
@@ -1907,7 +1951,12 @@ async fn api_backup(
     Json(req): Json<BackupReq>,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    state.store.backup_to(&req.dest).map_err(bad_req)?;
+    let store = state.store.clone();
+    let dest = req.dest.clone();
+    tokio::task::spawn_blocking(move || store.backup_to(&dest))
+        .await
+        .map_err(|e| internal_err(anyhow::anyhow!("备份任务异常中断: {e}")))?
+        .map_err(bad_req)?;
     let _ = state.store.record_event(
         "info",
         "backup",
@@ -2620,5 +2669,79 @@ mod tests {
                 "{path} leaked newly created agent_token"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn sub_not_found_audit_throttles_repeated_404_per_ip() {
+        let store = Store::open_in_memory().unwrap();
+        let alice = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let sync = SyncEngine::new(store.clone());
+        let state = ControlState::new(store.clone(), sync, "SuperSecretAdminToken123456".into());
+        let router = build_subscription_router(state);
+
+        // 先写入 1 条合法订阅拉取日志
+        let (ok_status, _, _) = send_in_memory_http_from(
+            router.clone(),
+            "198.51.100.10:50000".parse().unwrap(),
+            "GET",
+            &format!("/sub/{}", alice.sub_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(ok_status, 200);
+
+        // 同一扫描器 IP 连续探测 5 个未知 Token
+        let scanner_peer: SocketAddr = "203.0.113.77:50001".parse().unwrap();
+        for i in 0..5 {
+            let (status, _, _) = send_in_memory_http_from(
+                router.clone(),
+                scanner_peer,
+                "GET",
+                &format!("/sub/nonexistent-token-{i}"),
+                &[],
+                None,
+            )
+            .await;
+            assert_eq!(status, 404);
+        }
+
+        // 审计日志中应只有 1 条合法 200 记录 + 1 条来自扫描器 IP 的 404 记录
+        let logs = store.list_sub_access_logs(None, 20).unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.status_code == 404 && l.client_ip == "203.0.113.77")
+                .count(),
+            1
+        );
+        assert_eq!(
+            logs.iter()
+                .filter(|l| l.status_code == 200 && l.username == "alice")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn audit_throttle_caps_entries_at_limit() {
+        let throttle = AuditThrottle::new(Duration::from_secs(60), 2);
+        assert!(throttle.should_log("192.0.2.1"));
+        assert!(!throttle.should_log("192.0.2.1"));
+        assert!(throttle.should_log("192.0.2.2"));
+        assert!(
+            !throttle.should_log("192.0.2.3"),
+            "map full within active window should reject new entries"
+        );
     }
 }
