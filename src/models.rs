@@ -118,6 +118,21 @@ pub struct Node {
     /// 节点计费流量倍率（例如 `0.5` 优惠节点、`1.0` 标准、`2.0` 专线）。
     #[serde(default = "default_multiplier")]
     pub traffic_multiplier: f64,
+    /// 节点月度流量配额上限（字节，`0` 表示不限；超额后仅自动熔断该节点，不影响其他节点）。
+    #[serde(default)]
+    pub quota_bytes: i64,
+    /// 本账期节点已用上行（已按 `traffic_multiplier` 计费）。
+    #[serde(default)]
+    pub used_uplink: i64,
+    /// 本账期节点已用下行（已按 `traffic_multiplier` 计费）。
+    #[serde(default)]
+    pub used_downlink: i64,
+    /// 节点每月自动重置流量日（`1..=28`；`None` 表示不自动重置）。
+    #[serde(default)]
+    pub reset_day: Option<u8>,
+    /// 节点最近一次自动重置年月（`YYYY-MM`）。
+    #[serde(default)]
+    pub last_reset_ym: Option<String>,
 
     // Local 模式字段
     pub dubhe_bin: String,
@@ -151,6 +166,43 @@ pub struct Node {
     pub created_at_ms: i64,
 }
 
+impl Node {
+    /// 本账期节点已用总流量（上行 + 下行，已含倍率）。
+    pub fn used_total(&self) -> i64 {
+        self.used_uplink.saturating_add(self.used_downlink)
+    }
+
+    /// 节点是否已触发月度流量配额上限。
+    pub fn is_over_quota(&self) -> bool {
+        self.quota_bytes > 0 && self.used_total() >= self.quota_bytes
+    }
+
+    /// 计算节点本账期剩余可用字节（`None` 表示不限额）。
+    pub fn remaining_bytes(&self) -> Option<u64> {
+        if self.quota_bytes <= 0 {
+            return None;
+        }
+        Some(self.quota_bytes.saturating_sub(self.used_total()).max(0) as u64)
+    }
+
+    /// 是否到达该节点本月自动流量重置日。
+    pub fn should_auto_reset(&self, now: Timestamp) -> Option<String> {
+        let reset_day = self.reset_day?;
+        if !(1..=28).contains(&reset_day) {
+            return None;
+        }
+        let dt = now.to_zoned(TimeZone::UTC);
+        if dt.day() < reset_day as i8 {
+            return None;
+        }
+        let ym = format!("{:04}-{:02}", dt.year(), dt.month());
+        if self.last_reset_ym.as_deref() == Some(ym.as_str()) {
+            return None;
+        }
+        Some(ym)
+    }
+}
+
 fn default_multiplier() -> f64 {
     1.0
 }
@@ -166,6 +218,12 @@ pub struct CreateNodeRequest {
     pub enabled: bool,
     #[serde(default = "default_multiplier")]
     pub traffic_multiplier: f64,
+    /// 可选节点月度流量配额（字节；创建时 `None` 表示 0/不限，更新时 `None` 保持原值，`Some(0)` 清除上限）。
+    #[serde(default)]
+    pub quota_bytes: Option<i64>,
+    /// 可选节点月度自动重置日（`1..=28`；更新时省略保持原值，`null` 清除）。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub reset_day: Option<Option<u8>>,
     #[serde(default = "default_dubhe_bin")]
     pub dubhe_bin: String,
     #[serde(default = "default_dubhe_config")]

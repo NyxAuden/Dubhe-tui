@@ -172,6 +172,18 @@ impl PanelClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn reset_node_traffic(&self, id: i64) -> Result<Node> {
+        let resp = Self::check_resp(
+            self.http
+                .post(format!("{}/api/v1/nodes/{id}/reset-traffic", self.base_url))
+                .bearer_auth(&self.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(resp.json().await?)
+    }
+
     pub async fn test_node(&self, id: i64) -> Result<Value> {
         let resp = Self::check_resp(
             self.http

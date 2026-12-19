@@ -837,6 +837,12 @@
                     ${nodes
                       .map((n) => {
                         const ibCnt = inboundCountByNode[n.id] || 0;
+                        const nodeUsed = (n.used_uplink || 0) + (n.used_downlink || 0);
+                        const nodeQuota = n.quota_bytes || 0;
+                        const nodeOver = nodeQuota > 0 && nodeUsed >= nodeQuota;
+                        const nodePct = nodeQuota > 0 ? Math.min(100, (nodeUsed / nodeQuota) * 100) : 0;
+                        const nodeFillCls = nodePct >= 95 ? "err" : nodePct >= 80 ? "warn" : "";
+                        const resetLabel = n.reset_day ? `每月${n.reset_day}日重置` : "";
                         return `
                         <tr>
                           <td>
@@ -845,9 +851,10 @@
                               <strong>${esc(n.name)}</strong>
                               <span class="badge badge-muted">${esc(n.group_name)}</span>
                               ${!n.enabled ? '<span class="badge badge-warn">已停用</span>' : ""}
+                              ${nodeOver ? '<span class="badge badge-err">已超额熔断</span>' : ""}
                             </div>
                             <div class="muted" style="font-size:12px;margin-top:3px;">
-                              ID #${n.id} · 入站 ${ibCnt} · 倍率 ${Number(n.traffic_multiplier || 1).toFixed(2)}x
+                              ID #${n.id} · 入站 ${ibCnt} · 倍率 ${Number(n.traffic_multiplier || 1).toFixed(2)}x${resetLabel ? ` · ${esc(resetLabel)}` : ""}
                             </div>
                           </td>
                           <td>
@@ -870,7 +877,16 @@
                           </td>
                           <td>
                             <div>连接 <strong>${n.active_connections}</strong></div>
-                            <div class="muted mono" style="font-size:11.5px;">↑ ${esc(formatBytes(n.total_uplink))} / ↓ ${esc(formatBytes(n.total_downlink))}</div>
+                            ${
+                              nodeQuota > 0
+                                ? `<div class="mono" style="font-size:11.5px;margin-top:2px;">
+                                     月账 ${esc(formatBytes(nodeUsed))} / ${esc(formatBytes(nodeQuota))} (${nodePct.toFixed(1)}%)
+                                   </div>
+                                   <div class="progress-bar" style="margin-top:3px;max-width:160px;">
+                                     <div class="progress-fill ${nodeFillCls}" style="width:${nodePct.toFixed(1)}%"></div>
+                                   </div>`
+                                : `<div class="muted mono" style="font-size:11.5px;">↑ ${esc(formatBytes(n.total_uplink))} / ↓ ${esc(formatBytes(n.total_downlink))}</div>`
+                            }
                           </td>
                           <td>
                             <div class="row-actions">
@@ -880,6 +896,7 @@
                               <button type="button" class="btn btn-ghost btn-xs" data-action="node-config" data-id="${n.id}">配置</button>
                               <button type="button" class="btn btn-ghost btn-xs" data-action="node-deployments" data-id="${n.id}">回滚</button>
                               <button type="button" class="btn btn-ghost btn-xs" data-action="node-probe" data-id="${n.id}">探测</button>
+                              ${nodeQuota > 0 || nodeUsed > 0 ? `<button type="button" class="btn btn-ghost btn-xs" data-action="node-reset-traffic" data-id="${n.id}">清零</button>` : ""}
                               <button type="button" class="btn btn-ghost btn-xs" data-action="node-edit" data-id="${n.id}">编辑</button>
                               <button type="button" class="btn btn-danger btn-xs" data-action="node-delete" data-id="${n.id}">删除</button>
                             </div>
@@ -904,6 +921,8 @@
       mode: "local",
       enabled: true,
       traffic_multiplier: 1.0,
+      quota_bytes: 0,
+      reset_day: null,
       dubhe_bin: "dubhe",
       dubhe_config_path: "/etc/dubhe/config.json",
       dubhe_api_addr: "127.0.0.1:9090",
@@ -916,6 +935,22 @@
     };
 
     const extraText = JSON.stringify(n.extra_config || {}, null, 2);
+
+    let nodeQuotaVal = 0;
+    let nodeQuotaUnit = "TB";
+    if ((n.quota_bytes || 0) > 0) {
+      const tb = n.quota_bytes / 1099511627776;
+      if (tb >= 1 && Math.abs(tb * 10 - Math.round(tb * 10)) < 0.01) {
+        nodeQuotaVal = Number(tb.toFixed(2));
+        nodeQuotaUnit = "TB";
+      } else if (n.quota_bytes < 1073741824) {
+        nodeQuotaVal = Number((n.quota_bytes / 1048576).toFixed(2));
+        nodeQuotaUnit = "MB";
+      } else {
+        nodeQuotaVal = Number((n.quota_bytes / 1073741824).toFixed(2));
+        nodeQuotaUnit = "GB";
+      }
+    }
 
     openModal({
       title: isEdit ? `编辑节点 · ${n.name}` : "新建节点",
@@ -947,6 +982,24 @@
             <label class="field">
               <span>流量计费倍率（0 = 免计费）</span>
               <input type="number" name="traffic_multiplier" step="any" min="0" max="100" value="${esc(n.traffic_multiplier ?? 1)}">
+            </label>
+          </div>
+          <div class="field-row-3">
+            <label class="field">
+              <span>节点月度流量配额（0 = 不限）</span>
+              <input type="number" name="node_quota_val" step="any" min="0" value="${esc(nodeQuotaVal)}">
+            </label>
+            <label class="field">
+              <span>配额单位</span>
+              <select name="node_quota_unit">
+                <option value="MB" ${nodeQuotaUnit === "MB" ? "selected" : ""}>MiB</option>
+                <option value="GB" ${nodeQuotaUnit === "GB" ? "selected" : ""}>GiB</option>
+                <option value="TB" ${nodeQuotaUnit === "TB" ? "selected" : ""}>TiB</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>节点每月重置日（1-28，留空关闭）</span>
+              <input type="number" name="node_reset_day" min="1" max="28" value="${esc(n.reset_day ?? "")}" placeholder="如 20 / 22">
             </label>
           </div>
 
@@ -1046,6 +1099,19 @@
             if (!Number.isFinite(parsedMult) || parsedMult < 0 || parsedMult > 100) {
               throw new Error("流量计费倍率必须在 0..100 之间");
             }
+            const rawQuotaVal = Number(String(fd.get("node_quota_val") || "0").trim() || "0");
+            const quotaUnit = String(fd.get("node_quota_unit") || "TB");
+            const unitFactor =
+              quotaUnit === "TB" ? 1099511627776 : quotaUnit === "GB" ? 1073741824 : 1048576;
+            const nodeQuotaBytes =
+              Number.isFinite(rawQuotaVal) && rawQuotaVal > 0
+                ? Math.round(rawQuotaVal * unitFactor)
+                : 0;
+            const rawResetDay = String(fd.get("node_reset_day") || "").trim();
+            const nodeResetDay = rawResetDay === "" ? null : Number(rawResetDay);
+            if (nodeResetDay !== null && (!Number.isInteger(nodeResetDay) || nodeResetDay < 1 || nodeResetDay > 28)) {
+              throw new Error("节点每月重置日必须在 1..28 之间");
+            }
             const payload = {
               name: String(fd.get("name") || "").trim(),
               public_host: String(fd.get("public_host") || "").trim(),
@@ -1053,6 +1119,8 @@
               mode: String(fd.get("mode") || "local"),
               enabled: fd.get("enabled") === "on",
               traffic_multiplier: parsedMult,
+              quota_bytes: nodeQuotaBytes,
+              reset_day: nodeResetDay,
               dubhe_bin: String(fd.get("dubhe_bin") || "dubhe").trim(),
               dubhe_config_path: String(fd.get("dubhe_config_path") || "/etc/dubhe/config.json").trim(),
               dubhe_api_addr: String(fd.get("dubhe_api_addr") || "127.0.0.1:9090").trim(),
@@ -3162,6 +3230,20 @@
             target.disabled = false;
           }
           break;
+        case "node-reset-traffic": {
+          const node = findNode(id);
+          if (!node) break;
+          if (!window.confirm(`确认清零节点「${node.name}」的本账期已用流量？`)) break;
+          target.disabled = true;
+          try {
+            await apiFetch(`/nodes/${id}/reset-traffic`, { method: "POST" });
+            toast(`已清零节点 ${node.name} 本账期流量`, "ok");
+            await refreshActiveTab(true);
+          } finally {
+            target.disabled = false;
+          }
+          break;
+        }
         case "node-test": {
           target.disabled = true;
           try {

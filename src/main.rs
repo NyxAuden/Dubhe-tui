@@ -360,6 +360,12 @@ struct NodeAddArgs {
     /// 节点计费流量倍率（默认 1.0）
     #[arg(long, default_value_t = 1.0)]
     multiplier: f64,
+    /// 可选节点月度流量配额（例如 1TB / 1.5TB / 500GB；0 表示不限）
+    #[arg(long, default_value = "0")]
+    quota: String,
+    /// 可选节点每月自动重置流量日（1..=28）
+    #[arg(long)]
+    reset_day: Option<u8>,
     /// 可选自定义 CA / 自签证书 PEM 文件路径，用于校验自签 HTTPS Agent
     #[arg(long)]
     agent_ca_cert: Option<String>,
@@ -370,6 +376,10 @@ enum NodeCmd {
     List,
     Add(Box<NodeAddArgs>),
     Sync {
+        id: i64,
+    },
+    /// 清零指定节点本账期已用流量并解除超额熔断
+    ResetTraffic {
         id: i64,
     },
     /// 查看节点最近日志（Agent 日志缓冲或本机 journalctl）
@@ -877,14 +887,29 @@ async fn main() -> Result<()> {
                 NodeCmd::List => {
                     let ov = client.overview().await?;
                     for n in ov.nodes {
+                        let quota_str = if n.quota_bytes > 0 {
+                            let rday = n.reset_day.map(|d| format!("@{d}日")).unwrap_or_default();
+                            let over = if n.is_over_quota() { " [超额]" } else { "" };
+                            format!(
+                                "{}/{}{}{}",
+                                format_bytes(n.used_total()),
+                                format_bytes(n.quota_bytes),
+                                rday,
+                                over
+                            )
+                        } else {
+                            format!("{}/∞", format_bytes(n.used_total()))
+                        };
                         println!(
-                            "#{:<3} {:<16} {:<20} group={:<8} mode={:<5} online={} conns={}",
+                            "#{:<3} {:<16} {:<20} group={:<8} mode={:<5} online={} mult={:.1}x quota={} conns={}",
                             n.id,
                             n.name,
                             n.public_host,
                             n.group_name,
                             n.mode.as_str(),
                             n.online,
+                            n.traffic_multiplier,
+                            quota_str,
                             n.active_connections
                         );
                     }
@@ -902,8 +927,11 @@ async fn main() -> Result<()> {
                         agent_url,
                         agent_token,
                         multiplier,
+                        quota,
+                        reset_day,
                         agent_ca_cert,
                     } = *args;
+                    let quota_bytes = parse_quota_bytes(&quota)?;
                     let node = client
                         .create_node(&CreateNodeRequest {
                             name,
@@ -912,6 +940,8 @@ async fn main() -> Result<()> {
                             mode: NodeMode::parse(&mode)?,
                             enabled: true,
                             traffic_multiplier: multiplier,
+                            quota_bytes: Some(quota_bytes),
+                            reset_day: Some(reset_day),
                             dubhe_bin,
                             dubhe_config_path: dubhe_config,
                             dubhe_api_addr: dubhe_api,
@@ -931,6 +961,10 @@ async fn main() -> Result<()> {
                 NodeCmd::Sync { id } => {
                     let res = client.sync_node(id).await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
+                }
+                NodeCmd::ResetTraffic { id } => {
+                    let n = client.reset_node_traffic(id).await?;
+                    println!("已清零节点 #{} {} 本账期流量", n.id, n.name);
                 }
                 NodeCmd::Logs { id, tail } => {
                     let lines = client.node_logs(id, tail).await?;

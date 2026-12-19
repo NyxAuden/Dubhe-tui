@@ -361,6 +361,9 @@ impl SyncEngine {
     }
 
     async fn push_soft_limits(&self, node: &Node) {
+        if node.is_over_quota() {
+            return;
+        }
         let Ok(inbounds) = self.store.list_inbounds(Some(node.id)) else {
             return;
         };
@@ -368,6 +371,7 @@ impl SyncEngine {
             return;
         };
         let now_ms = Timestamp::now().as_millisecond();
+        let node_rem = node.remaining_bytes();
         let mut dirty = Vec::new();
         {
             let cache = self.pushed_limits.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,7 +380,19 @@ impl SyncEngine {
                     .iter()
                     .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
                 {
-                    let quota = user.remaining_bytes().unwrap_or(0);
+                    let billed_rem = match (user.remaining_bytes(), node_rem) {
+                        (Some(u), Some(n)) => Some(u.min(n)),
+                        (Some(u), None) => Some(u),
+                        (None, Some(n)) => Some(n),
+                        (None, None) => None,
+                    };
+                    // dubhe 内核按原始字节计数，有流量倍率 (>0) 时将剩余计费额度折算为原始字节上限。
+                    let quota = match billed_rem {
+                        Some(rem) if node.traffic_multiplier > 0.0 => {
+                            ((rem as f64) / node.traffic_multiplier).ceil().max(1.0) as u64
+                        }
+                        _ => 0,
+                    };
                     let exp = user
                         .expires_at_ms
                         .filter(|v| *v > 0)

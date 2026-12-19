@@ -368,6 +368,10 @@ pub fn build_admin_router_with_mount(state: ControlState, mount: WebMountContext
             put(api_update_node).delete(api_delete_node),
         )
         .route("/api/v1/nodes/{id}/extras", put(api_update_node_extras))
+        .route(
+            "/api/v1/nodes/{id}/reset-traffic",
+            post(api_reset_node_traffic),
+        )
         .route("/api/v1/nodes/{id}/sync", post(api_sync_node))
         .route("/api/v1/nodes/{id}/test", post(api_test_node))
         .route(
@@ -1078,6 +1082,17 @@ async fn api_update_node_extras(
         .store
         .update_node_extra_config(id, extras)
         .map_err(bad_req)?;
+    state.sync.trigger_sync();
+    Ok(Json(json!(node)))
+}
+
+async fn api_reset_node_traffic(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<i64>,
+) -> Result<Json<Value>, ApiErr> {
+    auth(&headers, &state)?;
+    let node = state.store.reset_node_traffic(id).map_err(bad_req)?;
     state.sync.trigger_sync();
     Ok(Json(json!(node)))
 }
@@ -2272,6 +2287,8 @@ mod tests {
                 mode: crate::models::NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/etc/dubhe/config.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),

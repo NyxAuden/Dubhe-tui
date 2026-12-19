@@ -66,10 +66,14 @@ pub fn compile_node_config(
         bail!("节点 {} 尚未配置任何启用的入站协议", node.name);
     }
 
-    let active_users: Vec<&User> = all_users
-        .iter()
-        .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
-        .collect();
+    let active_users: Vec<&User> = if node.is_over_quota() {
+        Vec::new()
+    } else {
+        all_users
+            .iter()
+            .filter(|u| u.is_active(now_ms) && u.can_access_group(&node.group_name))
+            .collect()
+    };
 
     let mut compiled_inbounds = Vec::with_capacity(enabled_inbounds.len());
     for inbound in &enabled_inbounds {
@@ -1148,6 +1152,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/tmp/c.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),
@@ -1224,6 +1230,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/tmp/full.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),

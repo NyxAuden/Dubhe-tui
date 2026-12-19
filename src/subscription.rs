@@ -133,7 +133,7 @@ pub fn user_endpoints_filtered<'a>(
 ) -> Vec<(&'a Node, &'a Inbound)> {
     let mut out = Vec::new();
     for node in nodes {
-        if !node.enabled || !user.can_access_group(&node.group_name) {
+        if !node.enabled || node.is_over_quota() || !user.can_access_group(&node.group_name) {
             continue;
         }
         if exclude_offline && !node.online {
@@ -2707,6 +2707,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/tmp/jp.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),
@@ -2875,6 +2877,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/tmp/hk.json".into(),
                 dubhe_api_addr: "127.0.0.1:9091".into(),
@@ -3141,6 +3145,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/etc/dubhe/config.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),
@@ -3269,6 +3275,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/etc/dubhe/config.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),
@@ -3456,6 +3464,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/etc/dubhe/config.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),

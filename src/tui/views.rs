@@ -324,6 +324,8 @@ fn draw_dashboard(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespon
         .map(|n| {
             let status = if !n.enabled {
                 Cell::from("已停用").style(Style::default().fg(theme.muted))
+            } else if n.is_over_quota() {
+                Cell::from("! 超额").style(Style::default().fg(theme.err))
             } else if n.online {
                 Cell::from("● 在线").style(Style::default().fg(theme.ok))
             } else {
@@ -483,6 +485,8 @@ fn draw_nodes(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewResponse) 
             let inbound_cnt = ov.inbounds.iter().filter(|i| i.node_id == n.id).count();
             let status = if !n.enabled {
                 Cell::from("已停用").style(Style::default().fg(theme.muted))
+            } else if n.is_over_quota() {
+                Cell::from("! 超额").style(Style::default().fg(theme.err))
             } else if n.online {
                 Cell::from("● 在线").style(Style::default().fg(theme.ok))
             } else {
@@ -516,7 +520,15 @@ fn draw_nodes(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewResponse) 
                 mult,
                 Cell::from(format!("{inbound_cnt}")),
                 Cell::from(format!("{}", n.active_connections)),
-                Cell::from(format_bytes(n.total_uplink + n.total_downlink)),
+                Cell::from(if n.quota_bytes > 0 {
+                    format!(
+                        "{}/{}",
+                        format_bytes(n.used_total()),
+                        format_bytes(n.quota_bytes)
+                    )
+                } else {
+                    format_bytes(n.total_uplink + n.total_downlink)
+                }),
                 Cell::from(format!("r{}", n.active_revision)),
                 Cell::from(endpoint),
             ])

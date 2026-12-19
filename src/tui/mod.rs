@@ -1782,6 +1782,8 @@ mod tests {
                 mode: NodeMode::Agent,
                 enabled: true,
                 traffic_multiplier: 1.5,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/etc/dubhe/config.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),

@@ -23,7 +23,7 @@ use crate::models::{
     compute_renewed_expiry_ms,
 };
 
-const CURRENT_SCHEMA_VERSION: i64 = 3;
+const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Clone)]
 pub struct Store {
@@ -231,6 +231,17 @@ impl Store {
                 "TEXT NOT NULL DEFAULT '{}'",
             )?;
             tx.execute_batch("PRAGMA user_version = 3;")?;
+            tx.commit()?;
+        }
+
+        if version < 4 {
+            let tx = conn.transaction()?;
+            ensure_column(&tx, "nodes", "quota_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&tx, "nodes", "used_uplink", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&tx, "nodes", "used_downlink", "INTEGER NOT NULL DEFAULT 0")?;
+            ensure_column(&tx, "nodes", "reset_day", "INTEGER")?;
+            ensure_column(&tx, "nodes", "last_reset_ym", "TEXT")?;
+            tx.execute_batch("PRAGMA user_version = 4;")?;
             tx.commit()?;
         }
 
@@ -488,7 +499,8 @@ impl Store {
                     agent_url, agent_token, agent_ca_cert, online, last_seen_ms, last_error,
                     active_deployment_id, active_revision, last_business_hash, last_apply_result,
                     active_connections, total_uplink, total_downlink, created_at_ms,
-                    extra_config_json
+                    extra_config_json,
+                    quota_bytes, used_uplink, used_downlink, reset_day, last_reset_ym
              FROM nodes ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], map_node)?;
@@ -504,7 +516,8 @@ impl Store {
                     agent_url, agent_token, agent_ca_cert, online, last_seen_ms, last_error,
                     active_deployment_id, active_revision, last_business_hash, last_apply_result,
                     active_connections, total_uplink, total_downlink, created_at_ms,
-                    extra_config_json
+                    extra_config_json,
+                    quota_bytes, used_uplink, used_downlink, reset_day, last_reset_ym
              FROM nodes WHERE id = ?1",
             params![id],
             map_node,
@@ -538,6 +551,13 @@ impl Store {
             bail!("Agent 模式节点必须填写 agent_url");
         }
         let multiplier = normalize_multiplier(req.traffic_multiplier)?;
+        let quota_bytes = req.quota_bytes.unwrap_or(0).max(0);
+        let reset_day = req.reset_day.flatten();
+        if let Some(day) = reset_day
+            && !(1..=28).contains(&day)
+        {
+            bail!("节点自动重置日必须在 1..=28 之间");
+        }
         let now_ms = Timestamp::now().as_millisecond();
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
@@ -551,8 +571,9 @@ impl Store {
                 "INSERT INTO nodes (
                     name, public_host, group_name, mode, enabled, traffic_multiplier,
                     dubhe_bin, dubhe_config_path, dubhe_api_addr, dubhe_api_token, dubhe_pid_file,
-                    agent_url, agent_token, agent_ca_cert, created_at_ms, extra_config_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    agent_url, agent_token, agent_ca_cert, created_at_ms, extra_config_json,
+                    quota_bytes, reset_day
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     name,
                     host,
@@ -582,6 +603,8 @@ impl Store {
                         .filter(|s| !s.is_empty()),
                     now_ms,
                     extra_json,
+                    quota_bytes,
+                    reset_day.map(i64::from),
                 ],
             )
             .context("创建节点失败（名称可能重复）")?;
@@ -631,6 +654,21 @@ impl Store {
             None => existing.agent_token,
         };
         let multiplier = normalize_multiplier(req.traffic_multiplier)?;
+        let quota_bytes = req
+            .quota_bytes
+            .map(|q| q.max(0))
+            .unwrap_or(existing.quota_bytes);
+        let reset_day = match req.reset_day {
+            Some(day_opt) => {
+                if let Some(day) = day_opt
+                    && !(1..=28).contains(&day)
+                {
+                    bail!("节点自动重置日必须在 1..=28 之间");
+                }
+                day_opt
+            }
+            None => existing.reset_day,
+        };
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
         } else {
@@ -646,8 +684,8 @@ impl Store {
                     traffic_multiplier = ?6, dubhe_bin = ?7, dubhe_config_path = ?8,
                     dubhe_api_addr = ?9, dubhe_api_token = ?10, dubhe_pid_file = ?11,
                     agent_url = ?12, agent_token = ?13, agent_ca_cert = ?14,
-                    extra_config_json = ?15
-                 WHERE id = ?16",
+                    extra_config_json = ?15, quota_bytes = ?16, reset_day = ?17
+                 WHERE id = ?18",
                 params![
                     name,
                     host,
@@ -670,10 +708,30 @@ impl Store {
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
                     extra_json,
+                    quota_bytes,
+                    reset_day.map(i64::from),
                     id,
                 ],
             )?;
         }
+        self.get_node(id)?
+            .ok_or_else(|| anyhow::anyhow!("节点不存在: {id}"))
+    }
+
+    /// 手动清零单个节点的本账期已用流量（立即解除节点超额熔断）。
+    pub fn reset_node_traffic(&self, id: i64) -> Result<Node> {
+        let node = self
+            .get_node(id)?
+            .ok_or_else(|| anyhow::anyhow!("节点不存在: {id}"))?;
+        self.lock().execute(
+            "UPDATE nodes SET used_uplink = 0, used_downlink = 0 WHERE id = ?1",
+            params![id],
+        )?;
+        let _ = self.record_event(
+            "info",
+            "billing",
+            &format!("手动清零节点 {} 本账期流量", node.name),
+        );
         self.get_node(id)?
             .ok_or_else(|| anyhow::anyhow!("节点不存在: {id}"))
     }
@@ -1455,7 +1513,42 @@ impl Store {
             }
         }
 
+        let mut node_tripped: Option<(String, Option<i64>)> = None;
+        if total_up > 0 || total_down > 0 {
+            let before: Option<(String, i64, i64, i64, Option<i64>)> = tx
+                .query_row(
+                    "SELECT name, quota_bytes, used_uplink, used_downlink, reset_day FROM nodes WHERE id = ?1",
+                    params![node_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .optional()?;
+            tx.execute(
+                "UPDATE nodes SET used_uplink = used_uplink + ?1, used_downlink = used_downlink + ?2 WHERE id = ?3",
+                params![total_up, total_down, node_id],
+            )?;
+            if let Some((nname, nquota, prev_u, prev_d, rday)) = before {
+                let prev_total = prev_u.saturating_add(prev_d);
+                let next_total = prev_total
+                    .saturating_add(total_up)
+                    .saturating_add(total_down);
+                if nquota > 0 && prev_total < nquota && next_total >= nquota {
+                    node_tripped = Some((nname, rday));
+                }
+            }
+        }
+
         tx.commit()?;
+        drop(conn);
+        if let Some((nname, rday)) = node_tripped {
+            let hint = rday
+                .map(|d| format!("，将于每月 {d} 日自动重置恢复"))
+                .unwrap_or_default();
+            let _ = self.record_event(
+                "warn",
+                "billing",
+                &format!("节点 {nname} 已达当月流量上限，已自动熔断（不影响其他节点{hint}）"),
+            );
+        }
         Ok((total_up, total_down))
     }
 
@@ -1524,10 +1617,12 @@ impl Store {
         Ok(out)
     }
 
-    /// 检查所有配置了 `reset_day` 的用户，若已到达本月重置日则自动归零已用流量。
+    /// 检查所有配置了 `reset_day` 的用户与节点，若已到达本月重置日则自动归零已用流量。
     pub fn run_billing_resets(&self, now: Timestamp) -> Result<usize> {
         let users = self.list_users()?;
-        let mut reset_names = Vec::new();
+        let nodes = self.list_nodes()?;
+        let mut reset_users = Vec::new();
+        let mut reset_nodes = Vec::new();
         let now_ms = now.as_millisecond();
         {
             let mut conn = self.lock();
@@ -1538,19 +1633,35 @@ impl Store {
                         "UPDATE users SET used_uplink = 0, used_downlink = 0, last_reset_ym = ?1, updated_at_ms = ?2 WHERE id = ?3",
                         params![ym, now_ms, user.id],
                     )?;
-                    reset_names.push((user.username.clone(), ym));
+                    reset_users.push((user.username.clone(), ym));
+                }
+            }
+            for node in &nodes {
+                if let Some(ym) = node.should_auto_reset(now) {
+                    tx.execute(
+                        "UPDATE nodes SET used_uplink = 0, used_downlink = 0, last_reset_ym = ?1 WHERE id = ?2",
+                        params![ym, node.id],
+                    )?;
+                    reset_nodes.push((node.name.clone(), ym));
                 }
             }
             tx.commit()?;
         }
-        for (name, ym) in &reset_names {
+        for (name, ym) in &reset_users {
             let _ = self.record_event(
                 "info",
                 "billing",
                 &format!("月度账期重置({ym})：已清零用户 {name} 流量"),
             );
         }
-        Ok(reset_names.len())
+        for (name, ym) in &reset_nodes {
+            let _ = self.record_event(
+                "info",
+                "billing",
+                &format!("节点月度账期重置({ym})：已清零节点 {name} 流量并恢复服务"),
+            );
+        }
+        Ok(reset_users.len() + reset_nodes.len())
     }
 }
 
@@ -1757,6 +1868,11 @@ fn map_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         total_uplink: row.get(23)?,
         total_downlink: row.get(24)?,
         created_at_ms: row.get(25)?,
+        quota_bytes: row.get(27)?,
+        used_uplink: row.get(28)?,
+        used_downlink: row.get(29)?,
+        reset_day: row.get::<_, Option<i64>>(30)?.map(|v| v as u8),
+        last_reset_ym: row.get(31)?,
     })
 }
 
@@ -1859,6 +1975,8 @@ mod tests {
                 mode: NodeMode::Local,
                 enabled: true,
                 traffic_multiplier: 2.0,
+                quota_bytes: None,
+                reset_day: None,
                 dubhe_bin: "dubhe".into(),
                 dubhe_config_path: "/tmp/dubhe.json".into(),
                 dubhe_api_addr: "127.0.0.1:9090".into(),
@@ -1965,5 +2083,157 @@ mod tests {
         assert_eq!(store.run_billing_resets(d15).unwrap(), 1);
         assert_eq!(store.get_user(alice.id).unwrap().unwrap().used_total(), 0);
         assert_eq!(store.run_billing_resets(d15).unwrap(), 0);
+    }
+
+    #[test]
+    fn node_quota_circuit_breaker_and_independent_reset_days() {
+        let store = Store::open_in_memory().unwrap();
+
+        // US: 1500B / 每月 22 日重置 / 2.0x; HK: 1000B / 每月 20 日重置 / 2.0x
+        let us = store
+            .create_node(CreateNodeRequest {
+                name: "us-aiyun".into(),
+                public_host: "us.example.com".into(),
+                group_name: "US".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 2.0,
+                quota_bytes: Some(1_500),
+                reset_day: Some(Some(22)),
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/us.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "0123456789abcdef0123".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let hk = store
+            .create_node(CreateNodeRequest {
+                name: "hk-vpsquan".into(),
+                public_host: "hk.example.com".into(),
+                group_name: "HK".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 2.0,
+                quota_bytes: Some(1_000),
+                reset_day: Some(Some(20)),
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/hk.json".into(),
+                dubhe_api_addr: "127.0.0.1:9091".into(),
+                dubhe_api_token: "0123456789abcdef0124".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        for (nid, tag, port) in [(us.id, "01", 443), (hk.id, "01", 443)] {
+            store
+                .create_inbound(CreateInboundRequest {
+                    node_id: nid,
+                    tag: tag.into(),
+                    protocol: InboundProtocol::VlessReality,
+                    listen_ip: "::".into(),
+                    listen_port: port,
+                    public_port: None,
+                    enabled: true,
+                    params: InboundParams::default(),
+                })
+                .unwrap();
+        }
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "default".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 2_500,
+                expires_at_ms: None,
+                reset_day: Some(22),
+            })
+            .unwrap();
+
+        // US 跑 200+100=300 原始字节 × 2.0x = 600B (<1500B); HK 跑 200+300=500 原始字节 × 2.0x = 1000B (==1000B 触发熔断!)
+        store
+            .ingest_user_stats(
+                us.id,
+                &[DubheUserStat {
+                    inbound: "01".into(),
+                    user: "default".into(),
+                    uplink: 200,
+                    downlink: 100,
+                    since_ms: 100,
+                    quota_bytes: 0,
+                    expires_at_ms: 0,
+                }],
+            )
+            .unwrap();
+        store
+            .ingest_user_stats(
+                hk.id,
+                &[DubheUserStat {
+                    inbound: "01".into(),
+                    user: "default".into(),
+                    uplink: 200,
+                    downlink: 300,
+                    since_ms: 100,
+                    quota_bytes: 0,
+                    expires_at_ms: 0,
+                }],
+            )
+            .unwrap();
+
+        let us_now = store.get_node(us.id).unwrap().unwrap();
+        let hk_now = store.get_node(hk.id).unwrap().unwrap();
+        assert_eq!(us_now.used_total(), 600);
+        assert!(!us_now.is_over_quota());
+        assert_eq!(hk_now.used_total(), 1_000);
+        assert!(hk_now.is_over_quota());
+
+        // 仅 HK 触发超额熔断：编译时 HK 活跃用户为 0、US 仍保留 default；订阅仅保留 US！
+        let nodes = store.list_nodes().unwrap();
+        let inbounds = store.list_inbounds(None).unwrap();
+        let users = store.list_users().unwrap();
+        let us_compiled =
+            crate::compiler::compile_node_config(&us_now, &inbounds, &users, 0).unwrap();
+        let hk_compiled =
+            crate::compiler::compile_node_config(&hk_now, &inbounds, &users, 0).unwrap();
+        assert_eq!(us_compiled.active_usernames, vec!["default".to_owned()]);
+        assert!(hk_compiled.active_usernames.is_empty());
+
+        let eps = crate::subscription::user_endpoints(&user, &nodes, &inbounds);
+        assert_eq!(eps.len(), 1);
+        assert_eq!(eps[0].0.id, us.id);
+
+        // 12月20日仅重置 HK 节点并恢复，US 与用户暂不重置！
+        let d20 = date(2026, 12, 20)
+            .at(0, 10, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        assert_eq!(store.run_billing_resets(d20).unwrap(), 1);
+        assert_eq!(store.get_node(hk.id).unwrap().unwrap().used_total(), 0);
+        assert!(!store.get_node(hk.id).unwrap().unwrap().is_over_quota());
+        assert_eq!(store.get_node(us.id).unwrap().unwrap().used_total(), 600);
+        assert_eq!(
+            store.get_user(user.id).unwrap().unwrap().used_total(),
+            1_600
+        );
+
+        // 12月22日重置 US 节点与 default 用户，HK 幂等不重复重置！
+        let d22 = date(2026, 12, 22)
+            .at(0, 10, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        assert_eq!(store.run_billing_resets(d22).unwrap(), 2);
+        assert_eq!(store.get_node(us.id).unwrap().unwrap().used_total(), 0);
+        assert_eq!(store.get_user(user.id).unwrap().unwrap().used_total(), 0);
+        assert_eq!(store.run_billing_resets(d22).unwrap(), 0);
     }
 }
