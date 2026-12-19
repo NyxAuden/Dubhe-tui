@@ -11,7 +11,7 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Certificate, Client};
 use serde_json::Value;
 
-use crate::dubhe_client::{DubheAdminClient, apply_local_config};
+use crate::dubhe_client::{DubheAdminClient, apply_local_config_with_client};
 use crate::models::{
     AgentApplyRequest, AgentApplyResponse, AgentLogsResponse, DubheConnection,
     DubheConnectionsResponse, DubheStats, DubheStatus, DubheUserStat, Node, NodeMode,
@@ -327,7 +327,8 @@ impl NodeClient {
     ) -> Result<AgentApplyResponse> {
         match node.mode {
             NodeMode::Local => {
-                apply_local_config(
+                let admin = self.local_admin(node);
+                apply_local_config_with_client(
                     &node.dubhe_bin,
                     Path::new(&node.dubhe_config_path),
                     &node.dubhe_api_addr,
@@ -336,6 +337,7 @@ impl NodeClient {
                     None,
                     deployment_id,
                     config,
+                    Some(&admin),
                 )
                 .await
             }

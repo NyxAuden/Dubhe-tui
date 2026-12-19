@@ -31,6 +31,7 @@ pub struct SyncEngine {
     pub wake: Arc<Notify>,
     node_locks: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
     pushed_limits: Arc<Mutex<HashMap<LimitCacheKey, (u64, u64)>>>,
+    warned_empty_inbounds: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl SyncEngine {
@@ -41,6 +42,7 @@ impl SyncEngine {
             wake: Arc::new(Notify::new()),
             node_locks: Arc::new(Mutex::new(HashMap::new())),
             pushed_limits: Arc::new(Mutex::new(HashMap::new())),
+            warned_empty_inbounds: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -101,6 +103,10 @@ impl SyncEngine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(id, _, _), _| live_ids.contains(id));
+        self.warned_empty_inbounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id| live_ids.contains(id));
         let mut handles = Vec::new();
         for node in nodes {
             if !node.enabled {
@@ -196,8 +202,28 @@ impl SyncEngine {
     ) -> Result<Option<AgentApplyResponse>> {
         let inbounds = self.store.list_inbounds(Some(node.id))?;
         if inbounds.iter().all(|i| !i.enabled) {
+            if (!inbounds.is_empty() || node.last_business_hash.is_some())
+                && self
+                    .warned_empty_inbounds
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(node.id)
+            {
+                let _ = self.store.record_event(
+                    "warn",
+                    "sync",
+                    &format!(
+                        "节点 {} 当前无已启用的入站，已跳过配置下发（运行中内核将继续沿用旧配置）",
+                        node.name
+                    ),
+                );
+            }
             return Ok(None);
         }
+        self.warned_empty_inbounds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&node.id);
         let all_users = self.store.list_users()?;
         let now_ms = Timestamp::now().as_millisecond();
         let compiled = compile_node_config(node, &inbounds, &all_users, now_ms)?;
@@ -629,7 +655,9 @@ fn compute_kernel_soft_quota(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_kernel_soft_quota;
+    use super::{SyncEngine, compute_kernel_soft_quota};
+    use crate::db::Store;
+    use crate::models::{CreateInboundRequest, CreateNodeRequest, InboundParams, InboundProtocol, NodeMode};
 
     const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -672,5 +700,98 @@ mod tests {
         assert_eq!(compute_kernel_soft_quota(None, 2.0, 0), 0);
         assert_eq!(compute_kernel_soft_quota(Some(100), 0.0, 50 * GIB), 0);
         assert_eq!(compute_kernel_soft_quota(Some(100), -1.0, 50 * GIB), 0);
+    }
+
+    #[tokio::test]
+    async fn compile_and_apply_warns_once_when_all_inbounds_disabled_and_rearns() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "test-node".to_owned(),
+                public_host: "node.example.com".to_owned(),
+                group_name: "default".to_owned(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "/nonexistent/dubhe".to_owned(),
+                dubhe_config_path: "/tmp/dubhe-sync-test-nonexistent.json".to_owned(),
+                dubhe_api_addr: "127.0.0.1:1".to_owned(),
+                dubhe_api_token: "test-token-0123456789".to_owned(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let inbound = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "in-socks".to_owned(),
+                protocol: InboundProtocol::Socks5,
+                listen_ip: "127.0.0.1".to_owned(),
+                listen_port: 1080,
+                public_port: None,
+                enabled: false,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+
+        let engine = SyncEngine::new(store.clone());
+
+        // 连续两次跳过仅记录 1 条 warn 审计事件（防刷屏）。
+        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        let warn_events = || {
+            store
+                .list_events(50)
+                .unwrap()
+                .into_iter()
+                .filter(|e| e.level == "warn" && e.category == "sync")
+                .count()
+        };
+        assert_eq!(warn_events(), 1);
+
+        // 重新启用入站后再触发一次 compile_and_apply（即使下发失败也会清除告警记忆）。
+        store
+            .update_inbound(
+                inbound.id,
+                CreateInboundRequest {
+                    node_id: node.id,
+                    tag: inbound.tag.clone(),
+                    protocol: inbound.protocol,
+                    listen_ip: inbound.listen_ip.clone(),
+                    listen_port: inbound.listen_port,
+                    public_port: inbound.public_port,
+                    enabled: true,
+                    params: inbound.params.clone(),
+                },
+            )
+            .unwrap();
+        let _ = engine.compile_and_apply(&node, false).await;
+
+        // 再次禁用全部入站，应重新记录第 2 条 warn 审计事件。
+        store
+            .update_inbound(
+                inbound.id,
+                CreateInboundRequest {
+                    node_id: node.id,
+                    tag: inbound.tag,
+                    protocol: inbound.protocol,
+                    listen_ip: inbound.listen_ip,
+                    listen_port: inbound.listen_port,
+                    public_port: inbound.public_port,
+                    enabled: false,
+                    params: inbound.params,
+                },
+            )
+            .unwrap();
+        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert_eq!(warn_events(), 2);
+        // 再次调用仍保持防刷屏，不会变成 3 条。
+        assert!(engine.compile_and_apply(&node, false).await.unwrap().is_none());
+        assert_eq!(warn_events(), 2);
     }
 }

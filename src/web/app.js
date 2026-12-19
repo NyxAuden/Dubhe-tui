@@ -952,6 +952,10 @@
       }
     }
 
+    const initialQuotaBytes = n.quota_bytes || 0;
+    const initialQuotaValStr = String(nodeQuotaVal);
+    const initialQuotaUnit = nodeQuotaUnit;
+
     openModal({
       title: isEdit ? `编辑节点 · ${n.name}` : "新建节点",
       large: true,
@@ -1099,14 +1103,20 @@
             if (!Number.isFinite(parsedMult) || parsedMult < 0 || parsedMult > 100) {
               throw new Error("流量计费倍率必须在 0..100 之间");
             }
-            const rawQuotaVal = Number(String(fd.get("node_quota_val") || "0").trim() || "0");
+            const quotaValStr = String(fd.get("node_quota_val") || "0").trim() || "0";
             const quotaUnit = String(fd.get("node_quota_unit") || "TB");
-            const unitFactor =
-              quotaUnit === "TB" ? 1099511627776 : quotaUnit === "GB" ? 1073741824 : 1048576;
-            const nodeQuotaBytes =
-              Number.isFinite(rawQuotaVal) && rawQuotaVal > 0
-                ? Math.round(rawQuotaVal * unitFactor)
-                : 0;
+            let nodeQuotaBytes;
+            if (isEdit && quotaValStr === initialQuotaValStr && quotaUnit === initialQuotaUnit) {
+              nodeQuotaBytes = initialQuotaBytes;
+            } else {
+              const rawQuotaVal = Number(quotaValStr);
+              const unitFactor =
+                quotaUnit === "TB" ? 1099511627776 : quotaUnit === "GB" ? 1073741824 : 1048576;
+              nodeQuotaBytes =
+                Number.isFinite(rawQuotaVal) && rawQuotaVal > 0
+                  ? Math.round(rawQuotaVal * unitFactor)
+                  : 0;
+            }
             const rawResetDay = String(fd.get("node_reset_day") || "").trim();
             const nodeResetDay = rawResetDay === "" ? null : Number(rawResetDay);
             if (nodeResetDay !== null && (!Number.isInteger(nodeResetDay) || nodeResetDay < 1 || nodeResetDay > 28)) {
@@ -1190,18 +1200,28 @@
       `,
       footHtml: `<button type="button" class="btn btn-ghost" data-modal-cancel>关闭</button>`,
       onMount: (body) => {
+        const activeSeq = state.modalSeq;
+        let inFlight = false;
         const pre = $("#log-terminal", body);
         const tailSel = $("#log-tail", body);
         const filterInput = $("#log-filter", body);
         const autoChk = $("#log-autopoll", body);
 
-        const load = async () => {
+        const load = async ({ auto = false } = {}) => {
+          if (state.modalSeq !== activeSeq) return;
+          if (auto && document.hidden) return;
+          if (inFlight) return;
+          inFlight = true;
           try {
             const res = await apiFetch(`/nodes/${node.id}/logs?tail=${tail}`);
+            if (state.modalSeq !== activeSeq) return;
             rawLines = (res && res.lines) || [];
             renderFiltered(pre);
           } catch (err) {
+            if (state.modalSeq !== activeSeq) return;
             pre.textContent = `日志读取失败: ${err.message}`;
+          } finally {
+            inFlight = false;
           }
         };
 
@@ -1213,7 +1233,7 @@
           filterText = filterInput.value;
           renderFiltered(pre);
         });
-        $("#log-refresh-btn", body).addEventListener("click", load);
+        $("#log-refresh-btn", body).addEventListener("click", () => load());
         $("#log-download-btn", body).addEventListener("click", () => {
           downloadFile(`${node.name}-dubhe.log`, rawLines.join("\n"));
         });
@@ -1221,7 +1241,7 @@
         const restartTimer = () => {
           stopLogPolling();
           if (autoChk.checked) {
-            state.logPollTimer = window.setInterval(load, LOG_POLL_INTERVAL_MS);
+            state.logPollTimer = window.setInterval(() => load({ auto: true }), LOG_POLL_INTERVAL_MS);
           }
         };
         autoChk.addEventListener("change", restartTimer);

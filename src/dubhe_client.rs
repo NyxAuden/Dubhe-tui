@@ -229,6 +229,33 @@ pub async fn apply_local_config(
     deployment_id: &str,
     config: &Value,
 ) -> Result<AgentApplyResponse> {
+    apply_local_config_with_client(
+        dubhe_bin,
+        config_path,
+        api_addr,
+        api_token,
+        pid_file,
+        explicit_pid,
+        deployment_id,
+        config,
+        None,
+    )
+    .await
+}
+
+/// 同 [`apply_local_config`]，但支持复用既有的 [`DubheAdminClient`] 连接池。
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_local_config_with_client(
+    dubhe_bin: &str,
+    config_path: &Path,
+    api_addr: &str,
+    api_token: &str,
+    pid_file: Option<&Path>,
+    explicit_pid: Option<u32>,
+    deployment_id: &str,
+    config: &Value,
+    admin_client: Option<&DubheAdminClient>,
+) -> Result<AgentApplyResponse> {
     let rendered = serde_json::to_string_pretty(config)? + "\n";
 
     // 1. 写入同目录唯一临时文件并用 `dubhe check` 做严格语法/端口/证书校验。
@@ -279,8 +306,15 @@ pub async fn apply_local_config(
 
     send_sighup(pid)?;
 
-    // 4. 轮询回环 `/status` 等待 `deployment_id` 落地确认。
-    let client = DubheAdminClient::new(api_addr, api_token)?;
+    // 4. 轮询回环 `/status` 等待 `deployment_id` 落地确认（优先复用既有连接池）。
+    let owned_client;
+    let client = match admin_client {
+        Some(existing) => existing,
+        None => {
+            owned_client = DubheAdminClient::new(api_addr, api_token)?;
+            &owned_client
+        }
+    };
     let deadline = Instant::now() + Duration::from_secs(8);
     let mut last_status: Option<DubheStatus> = None;
 

@@ -22,7 +22,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::crypto::{constant_time_eq, extract_bearer};
-use crate::dubhe_client::{DubheAdminClient, apply_local_config, resolve_dubhe_pid};
+use crate::dubhe_client::{
+    DubheAdminClient, apply_local_config_with_client, resolve_dubhe_pid,
+};
 use crate::models::{
     AgentApplyRequest, AgentApplyResponse, AgentInfo, AgentLogsResponse, RealityProbeReport,
     RealityProbeRequest,
@@ -61,10 +63,27 @@ pub struct AgentConfig {
     pub tls: Option<TlsIdentity>,
 }
 
+fn resolve_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 #[derive(Clone)]
 struct AgentState {
     cfg: Arc<AgentConfig>,
     admin: DubheAdminClient,
+    hostname: String,
     managed_pid: Arc<Mutex<Option<u32>>>,
     logs: AgentLogBuffer,
     apply_lock: Arc<tokio::sync::Mutex<()>>,
@@ -98,6 +117,7 @@ pub fn build_agent_router_with_logs(
     let state = AgentState {
         cfg: Arc::new(cfg),
         admin,
+        hostname: resolve_hostname(),
         managed_pid,
         logs,
         apply_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -343,18 +363,9 @@ async fn handle_info(
         )
     });
     let healthy = state.admin.healthz().await.is_ok();
-    let hostname = std::env::var("HOSTNAME")
-        .ok()
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        })
-        .unwrap_or_else(|| "unknown".to_owned());
 
     Ok(Json(AgentInfo {
-        hostname,
+        hostname: state.hostname.clone(),
         os: std::env::consts::OS.to_owned(),
         arch: std::env::consts::ARCH.to_owned(),
         dubhe_pid: pid,
@@ -493,7 +504,7 @@ async fn handle_apply(
     check_auth(&headers, &state.cfg.agent_token)?;
     let _apply_guard = state.apply_lock.lock().await;
     let managed = *state.managed_pid.lock().unwrap_or_else(|e| e.into_inner());
-    let resp = apply_local_config(
+    let resp = apply_local_config_with_client(
         &state.cfg.dubhe_bin,
         &state.cfg.dubhe_config_path,
         &state.cfg.dubhe_api_addr,
@@ -502,6 +513,7 @@ async fn handle_apply(
         managed,
         &req.deployment_id,
         &req.config,
+        Some(&state.admin),
     )
     .await
     .map_err(|err| {
