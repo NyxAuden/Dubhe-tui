@@ -264,7 +264,7 @@ fn default_dubhe_api_addr() -> String {
     "127.0.0.1:9090".to_owned()
 }
 
-/// 节点上的协议入站模板（完整覆盖 Dubhe Schema v2 全部 16 种入站协议）。
+/// 节点上的协议入站模板（完整覆盖 Dubhe Schema v2 全部 19 种入站协议）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InboundProtocol {
@@ -285,6 +285,8 @@ pub enum InboundProtocol {
     Naive,
     ShadowTls,
     DokodemoDoor,
+    TrustTunnel,
+    Sudoku,
 }
 
 impl InboundProtocol {
@@ -306,6 +308,8 @@ impl InboundProtocol {
         Self::Http,
         Self::Mixed,
         Self::DokodemoDoor,
+        Self::TrustTunnel,
+        Self::Sudoku,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -327,6 +331,8 @@ impl InboundProtocol {
             Self::Naive => "naive",
             Self::ShadowTls => "shadowtls",
             Self::DokodemoDoor => "dokodemo_door",
+            Self::TrustTunnel => "trusttunnel",
+            Self::Sudoku => "sudoku",
         }
     }
 
@@ -349,6 +355,8 @@ impl InboundProtocol {
             Self::Naive => "NaiveProxy",
             Self::ShadowTls => "ShadowTLS v3",
             Self::DokodemoDoor => "Dokodemo-Door",
+            Self::TrustTunnel => "TrustTunnel",
+            Self::Sudoku => "Sudoku",
         }
     }
 
@@ -371,6 +379,8 @@ impl InboundProtocol {
             "naive" | "naiveproxy" => Ok(Self::Naive),
             "shadowtls" | "shadow_tls" | "shadow-tls" => Ok(Self::ShadowTls),
             "dokodemo_door" | "dokodemo-door" | "dokodemo" => Ok(Self::DokodemoDoor),
+            "trusttunnel" | "tt" => Ok(Self::TrustTunnel),
+            "sudoku" => Ok(Self::Sudoku),
             other => anyhow::bail!("不支持的入站协议类型: {other}"),
         }
     }
@@ -386,6 +396,7 @@ impl InboundProtocol {
                 | Self::AnyTls
                 | Self::VmessWs
                 | Self::Naive
+                | Self::TrustTunnel
                 | Self::Http
                 | Self::Mixed
         )
@@ -400,6 +411,7 @@ impl InboundProtocol {
                 | Self::AnyTls
                 | Self::VmessWs
                 | Self::Naive
+                | Self::TrustTunnel
                 | Self::Http
                 | Self::Mixed
         )
@@ -734,6 +746,52 @@ pub struct InboundParams {
     pub dokodemo_network: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dokodemo_sniffing: Option<Value>,
+
+    // TrustTunnel
+    /// 同端口启用 HTTP/3 (QUIC) 入站。
+    #[serde(default)]
+    pub tt_h3: bool,
+    /// `_udp2` UDP 会话空闲超时秒数（可选，默认 120）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tt_udp_idle_timeout_secs: Option<u64>,
+
+    // Sudoku
+    /// 服务端主密钥 / 公钥 / PSK（必填，空时自动生成 UUID）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_key: Option<String>,
+    /// 可选客户端密钥覆写（例如服务端填 Ed25519 公钥，此处填客户端分裂私钥用于订阅下发）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_client_key: Option<String>,
+    /// AEAD 算法: "chacha20-poly1305"（默认）| "aes-128-gcm" | "none"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_aead: Option<String>,
+    /// 表类型: "prefer_entropy"（默认）| "prefer_ascii" | "up_ascii_down_entropy" | "up_entropy_down_ascii"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_table_type: Option<String>,
+    /// 可选 8 字符 x/p/v 自定义表（如 "xpxvvpvv"）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_custom_table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_padding_min: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_padding_max: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_pure_downlink: Option<bool>,
+    /// HTTPMask 模式: "legacy"（默认）| "stream" | "poll" | "auto" | "ws"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_httpmask_mode: Option<String>,
+    #[serde(default)]
+    pub sudoku_httpmask_disable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_httpmask_path_root: Option<String>,
+    /// 订阅客户端拨号是否启用 HTTPMask TLS（当入站配置了 TLS 证书或前端反代 TLS 时设为 true）
+    #[serde(default)]
+    pub sudoku_httpmask_tls: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_httpmask_host: Option<String>,
+    /// 订阅客户端多路复用: "off"（默认）| "auto" | "on"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sudoku_multiplex: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

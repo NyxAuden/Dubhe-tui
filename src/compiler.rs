@@ -1,6 +1,6 @@
 //! 将节点、入站与当前活跃用户编译为 `dubhe` v2 严格 JSON 配置，并计算业务哈希与 WireGuard 客户端 IP。
 //!
-//! 完整覆盖 Dubhe Schema v2 全部 16 种入站协议、正交传输层（WS / gRPC / XHTTP(h1/h2/h3) /
+//! 完整覆盖 Dubhe Schema v2 全部 19 种入站协议、正交传输层（WS / gRPC / XHTTP(h1/h2/h3) /
 //! HTTPUpgrade / mKCP / HTTP / QUIC）、安全与协议扩展（VLESS Encryption / REALITY ML-DSA-65 /
 //! kTLS / PROXY protocol / fallbacks / Hysteria2 Gecko & BBR / TUIC 0-RTT / AnyTLS padding）
 //! 以及节点级多出站/路由/DNS/嗅探/限额/后台服务/Geo 配置。
@@ -740,6 +740,100 @@ fn compile_inbound(
             }
             out
         }
+        InboundProtocol::TrustTunnel => {
+            let users = password_users(node, inbound, active_users);
+            let mut out = json!({
+                "type": "trusttunnel",
+                "tag": inbound.tag,
+                "listen": listen,
+                "users": users,
+                "security": tls_security(inbound)?
+            });
+            if p.tt_h3 {
+                out["h3"] = json!(true);
+            }
+            if let Some(secs) = p.tt_udp_idle_timeout_secs.filter(|s| *s > 0) {
+                out["udp_idle_timeout_secs"] = json!(secs);
+            }
+            out
+        }
+        InboundProtocol::Sudoku => {
+            let key = p
+                .sudoku_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("入站 {} 缺少 sudoku_key", inbound.tag))?;
+            let mut out = json!({
+                "type": "sudoku",
+                "tag": inbound.tag,
+                "listen": listen,
+                "key": key
+            });
+            if let Some(aead) = p
+                .sudoku_aead
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out["aead_method"] = json!(aead);
+            }
+            if let Some(table_type) = p
+                .sudoku_table_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out["table_type"] = json!(table_type);
+            }
+            if let Some(custom_table) = p
+                .sudoku_custom_table
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                out["custom_table"] = json!(custom_table);
+            }
+            if let Some(min) = p.sudoku_padding_min {
+                out["padding_min"] = json!(min);
+            }
+            if let Some(max) = p.sudoku_padding_max {
+                out["padding_max"] = json!(max);
+            }
+            if let Some(pure) = p.sudoku_pure_downlink {
+                out["enable_pure_downlink"] = json!(pure);
+            }
+            let mut hm = serde_json::Map::new();
+            if p.sudoku_httpmask_disable {
+                hm.insert("disable".to_owned(), json!(true));
+            }
+            if let Some(mode) = p
+                .sudoku_httpmask_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                hm.insert("mode".to_owned(), json!(mode));
+            }
+            if let Some(path_root) = p
+                .sudoku_httpmask_path_root
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                hm.insert("path_root".to_owned(), json!(path_root));
+            }
+            if !hm.is_empty() {
+                out["httpmask"] = Value::Object(hm);
+            }
+            if !p.fallbacks.is_empty() {
+                out["fallbacks"] = Value::Array(p.fallbacks.clone());
+            }
+            if has_tls_paths(p) {
+                out["security"] = tls_security(inbound)?;
+            }
+            out
+        }
     };
 
     // PROXY protocol 仅支持标准 TCP 入站（不支持 NW3 与纯 UDP 协议）。
@@ -1377,6 +1471,152 @@ mod tests {
         assert_eq!(hy2["up_mbps"], 500);
         assert_eq!(hy2["down_mbps"], 100);
         assert_eq!(hy2["bbr_profile"], "aggressive");
+    }
+
+    #[test]
+    fn compiler_emits_trusttunnel_and_sudoku_with_optional_tls_and_ech_ktls() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "tt-sudoku-node".into(),
+                public_host: "tt.example.com".into(),
+                group_name: "default".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/ts.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").unwrap();
+        // TrustTunnel with H3, udp idle timeout, kTLS & ECH
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "tt-in".into(),
+                protocol: InboundProtocol::TrustTunnel,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    tls_kernel_tx: true,
+                    tls_kernel_rx: true,
+                    ech_config: Some(ech.config_base64),
+                    ech_private_key: Some(ech.private_key_base64),
+                    tt_h3: true,
+                    tt_udp_idle_timeout_secs: Some(90),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Sudoku bare TCP (no TLS) with httpmask & autofilled key/defaults
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "sudoku-raw".into(),
+                protocol: InboundProtocol::Sudoku,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    sudoku_custom_table: Some("xpxvvpvv".into()),
+                    sudoku_padding_min: Some(12),
+                    sudoku_padding_max: Some(28),
+                    sudoku_pure_downlink: Some(false),
+                    sudoku_httpmask_mode: Some("stream".into()),
+                    sudoku_httpmask_path_root: Some("api/v1".into()),
+                    fallbacks: vec![json!({ "dest": "127.0.0.1:8080" })],
+                    proxy_protocol_trusted: vec!["127.0.0.1/32".into()],
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // Sudoku with optional TLS
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "sudoku-tls".into(),
+                protocol: InboundProtocol::Sudoku,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    sudoku_httpmask_disable: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+        let users = store.list_users().unwrap();
+        let compiled = compile_node_config(
+            &node,
+            &inbounds,
+            &users,
+            jiff::Timestamp::now().as_millisecond(),
+        )
+        .unwrap();
+
+        let tt = &compiled.config["inbounds"][0];
+        assert_eq!(tt["type"], "trusttunnel");
+        assert_eq!(tt["h3"], true);
+        assert_eq!(tt["udp_idle_timeout_secs"], 90);
+        assert_eq!(tt["users"][0]["name"], "bob");
+        assert_eq!(tt["security"]["kernel_tx"], true);
+        assert_eq!(tt["security"]["kernel_rx"], true);
+        assert!(tt["security"].get("ech").is_some());
+
+        let sr = &compiled.config["inbounds"][1];
+        assert_eq!(sr["type"], "sudoku");
+        assert!(sr["key"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(sr["aead_method"], "chacha20-poly1305");
+        assert_eq!(sr["table_type"], "prefer_entropy");
+        assert_eq!(sr["custom_table"], "xpxvvpvv");
+        assert_eq!(sr["padding_min"], 12);
+        assert_eq!(sr["padding_max"], 28);
+        assert_eq!(sr["enable_pure_downlink"], false);
+        assert_eq!(sr["httpmask"]["mode"], "stream");
+        assert_eq!(sr["httpmask"]["path_root"], "api/v1");
+        assert!(sr["httpmask"].get("disable").is_none());
+        assert_eq!(sr["fallbacks"][0]["dest"], "127.0.0.1:8080");
+        assert_eq!(sr["proxy_protocol"]["trusted_proxies"][0], "127.0.0.1/32");
+        assert!(sr.get("security").is_none());
+
+        let st = &compiled.config["inbounds"][2];
+        assert_eq!(st["type"], "sudoku");
+        assert_eq!(st["httpmask"]["disable"], true);
+        assert_eq!(st["httpmask"]["mode"], "legacy");
+        assert_eq!(st["security"]["type"], "tls");
     }
 
     #[test]

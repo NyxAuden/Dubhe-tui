@@ -710,6 +710,19 @@ fn draw_inbounds(f: &mut Frame, area: Rect, app: &AppState, ov: &OverviewRespons
                     i.params.dokodemo_port.unwrap_or(80),
                     i.params.dokodemo_network.as_deref().unwrap_or("tcp,udp")
                 ),
+                crate::models::InboundProtocol::TrustTunnel => format!(
+                    "SNI={} {}",
+                    i.params.sni.as_deref().unwrap_or("-"),
+                    if i.params.tt_h3 { "H3" } else { "H2" }
+                ),
+                crate::models::InboundProtocol::Sudoku => format!(
+                    "{} / {}",
+                    i.params
+                        .sudoku_table_type
+                        .as_deref()
+                        .unwrap_or("prefer_entropy"),
+                    i.params.sudoku_httpmask_mode.as_deref().unwrap_or("legacy")
+                ),
                 _ => format!("{}{tr_badge}", i.params.sni.as_deref().unwrap_or("-")),
             };
             let mut badges = Vec::new();

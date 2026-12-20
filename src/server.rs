@@ -1485,6 +1485,7 @@ async fn api_keygen(
         "ss2022_psk_32": generate_ss2022_psk(32),
         "nw3_key": generate_nw3_key(),
         "snell_psk": generate_snell_psk(),
+        "sudoku_key": crate::crypto::generate_sudoku_key(),
         "ech_config": ech.config_base64,
         "ech_config_pem": ech.config_pem,
         "ech_private_key": ech.private_key_base64,

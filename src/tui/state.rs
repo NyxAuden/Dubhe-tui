@@ -644,6 +644,13 @@ pub fn protocol_defaults(
             "",
             "转发目标 host:port（如 127.0.0.1:80）",
         ),
+        InboundProtocol::TrustTunnel => ("tt-in", "443", "example.com", "H3=开 (h3=true/false)"),
+        InboundProtocol::Sudoku => (
+            "sudoku-in",
+            "8443",
+            "",
+            "mode=legacy aead=chacha20-poly1305 table=prefer_entropy",
+        ),
     }
 }
 
@@ -1530,6 +1537,36 @@ impl AppState {
                     (Some(a), None) => a.clone(),
                     _ => String::new(),
                 }
+            }
+            InboundProtocol::TrustTunnel => {
+                if inb.params.tt_h3 {
+                    "h3=true".to_owned()
+                } else {
+                    "h3=false".to_owned()
+                }
+            }
+            InboundProtocol::Sudoku => {
+                let mut parts = Vec::new();
+                if let Some(m) = inb
+                    .params
+                    .sudoku_httpmask_mode
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("mode={m}"));
+                }
+                if let Some(a) = inb.params.sudoku_aead.as_deref().filter(|s| !s.is_empty()) {
+                    parts.push(format!("aead={a}"));
+                }
+                if let Some(t) = inb
+                    .params
+                    .sudoku_table_type
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("table={t}"));
+                }
+                parts.join(" ")
             }
             _ => String::new(),
         };

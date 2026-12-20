@@ -103,6 +103,11 @@ pub fn generate_snell_psk() -> String {
     hex::encode(buf)
 }
 
+/// 生成 Sudoku 密钥（UUID v4 100% 无歧义且兼容所有 Sudoku 客户端与服务端）。
+pub fn generate_sudoku_key() -> String {
+    generate_uuid()
+}
+
 /// 生成的 RFC 9849 TLS ECH 密钥对与分发格式。
 #[derive(Clone, Debug)]
 pub struct GeneratedEchKeyPair {

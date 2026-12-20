@@ -1150,6 +1150,32 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
             ..Default::default()
         },
     );
+    // 25. TrustTunnel + H3
+    add_ib(
+        "tt-in",
+        InboundProtocol::TrustTunnel,
+        20025,
+        InboundParams {
+            tls_cert_path: Some(cert_p.clone()),
+            tls_key_path: Some(key_p.clone()),
+            sni: Some("full.example.com".into()),
+            tt_h3: true,
+            tt_udp_idle_timeout_secs: Some(120),
+            ..Default::default()
+        },
+    );
+    // 26. Sudoku + HTTPMask
+    add_ib(
+        "sudoku-in",
+        InboundProtocol::Sudoku,
+        20026,
+        InboundParams {
+            sudoku_aead: Some("chacha20-poly1305".into()),
+            sudoku_table_type: Some("prefer_entropy".into()),
+            sudoku_httpmask_mode: Some("stream".into()),
+            ..Default::default()
+        },
+    );
 
     let user = store
         .create_user(CreateUserRequest {
@@ -1206,6 +1232,10 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
             .singbox_json
             .contains("\"default_domain_resolver\": \"dns-local\"")
     );
+    assert!(preview.clash_yaml.contains("type: trusttunnel"));
+    assert!(preview.clash_yaml.contains("type: sudoku"));
+    assert!(preview.clash_yaml.contains("httpmask:"));
+    assert!(preview.uris.iter().any(|u| u.starts_with("tt://?")));
     assert!(preview.xray_json.contains("\"network\": \"xhttp\""));
     assert!(preview.xray_json.contains("\"network\": \"kcp\""));
     assert!(preview.xray_json.contains("\"network\": \"quic\""));

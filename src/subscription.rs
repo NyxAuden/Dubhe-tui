@@ -3,7 +3,7 @@
 //! 并自动生成标准 `Subscription-Userinfo` 流量/到期响应头与 User-Agent 自动识别。
 
 use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
@@ -379,6 +379,64 @@ fn find_detour_inbound<'a>(
         .map(|(_, ib)| *ib)
 }
 
+fn push_quic_varint(buf: &mut Vec<u8>, value: u64) {
+    if value <= 63 {
+        buf.push(value as u8);
+    } else if value <= 16_383 {
+        buf.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+    } else if value <= 1_073_741_823 {
+        buf.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+    } else {
+        buf.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+    }
+}
+
+fn push_tt_tlv(buf: &mut Vec<u8>, tag: u64, value: &[u8]) {
+    push_quic_varint(buf, tag);
+    push_quic_varint(buf, value.len() as u64);
+    buf.extend_from_slice(value);
+}
+
+/// 编码官方 TrustTunnel Deep Link (`tt://?<base64url TLV>` v1，RFC 9000 VarInt)。
+fn encode_trusttunnel_deeplink(node: &Node, inbound: &Inbound, user: &User) -> String {
+    let p = &inbound.params;
+    let hostname = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+    let addr = format!(
+        "{}:{}",
+        host_port_bracket(&node.public_host),
+        inbound.client_port()
+    );
+    let display_name = proxy_display_name(node, inbound);
+
+    let mut payload = Vec::with_capacity(128);
+    // 0x00: version = VarInt 1
+    push_tt_tlv(&mut payload, 0x00, &[0x01]);
+    // 0x01: hostname
+    push_tt_tlv(&mut payload, 0x01, hostname.as_bytes());
+    // 0x02: addresses
+    push_tt_tlv(&mut payload, 0x02, addr.as_bytes());
+    // 0x03: custom_sni（仅在显式 sni 与 hostname 不同时填入）
+    if let Some(sni) = non_empty(p.sni.as_deref())
+        && sni != hostname
+    {
+        push_tt_tlv(&mut payload, 0x03, sni.as_bytes());
+    }
+    // 0x05: username
+    push_tt_tlv(&mut payload, 0x05, user.username.as_bytes());
+    // 0x06: password
+    push_tt_tlv(&mut payload, 0x06, user.password.as_bytes());
+    // 0x07: skip_verification（默认 false，仅 true 时编码）
+    if p.allow_insecure {
+        push_tt_tlv(&mut payload, 0x07, &[0x01]);
+    }
+    // 0x09: upstream_protocol (0x01 = http2, 0x02 = http3)
+    push_tt_tlv(&mut payload, 0x09, &[if p.tt_h3 { 0x02 } else { 0x01 }]);
+    // 0x0C: name
+    push_tt_tlv(&mut payload, 0x0C, display_name.as_bytes());
+
+    format!("tt://?{}", URL_SAFE_NO_PAD.encode(payload))
+}
+
 fn uri_transport_query(inbound: &Inbound, default_host: &str) -> String {
     let p = &inbound.params;
     match effective_transport_kind(inbound).as_deref() {
@@ -743,10 +801,12 @@ pub fn render_uris_with_info(
                     p.naive_h1_padding
                 )
             }
+            InboundProtocol::TrustTunnel => encode_trusttunnel_deeplink(node, inbound, user),
             InboundProtocol::Wireguard
             | InboundProtocol::Snell
             | InboundProtocol::ShadowTls
-            | InboundProtocol::DokodemoDoor => {
+            | InboundProtocol::DokodemoDoor
+            | InboundProtocol::Sudoku => {
                 // 无通用单行 URI 标准或为服务端透明/转发入站，改用专用客户端订阅格式。
                 continue;
             }
@@ -1397,6 +1457,85 @@ pub fn render_clash_yaml_full(
                     true
                 } else {
                     false
+                }
+            }
+            InboundProtocol::TrustTunnel => {
+                // Mihomo v1.19+ 原生支持 TrustTunnel；旧版 Clash Meta（?compat=legacy）不识别该类型。
+                if legacy {
+                    false
+                } else {
+                    let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                    let alpn = if p.tt_h3 { "h3" } else { "h2" };
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: trusttunnel\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    username: {}\n", yaml_quote(&user.username)));
+                    block.push_str(&format!("    password: {}\n", yaml_quote(&user.password)));
+                    block.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                    block.push_str(&format!("    skip-cert-verify: {}\n", p.allow_insecure));
+                    block.push_str("    udp: true\n");
+                    block.push_str("    health-check: true\n");
+                    block.push_str(&format!("    quic: {}\n", p.tt_h3));
+                    block.push_str(&format!("    alpn: [{}]\n", yaml_quote(alpn)));
+                    append_clash_ech(&mut block, inbound);
+                    true
+                }
+            }
+            InboundProtocol::Sudoku => {
+                // Mihomo v1.19+ 原生支持 Sudoku；旧版 Clash Meta（?compat=legacy）不识别该类型。
+                let key = non_empty(p.sudoku_client_key.as_deref())
+                    .or_else(|| non_empty(p.sudoku_key.as_deref()))
+                    .unwrap_or("");
+                if legacy || key.is_empty() {
+                    false
+                } else {
+                    let aead = non_empty(p.sudoku_aead.as_deref()).unwrap_or("chacha20-poly1305");
+                    let pad_min = p.sudoku_padding_min.unwrap_or(10);
+                    let pad_max = p.sudoku_padding_max.unwrap_or(30);
+                    let table_type =
+                        non_empty(p.sudoku_table_type.as_deref()).unwrap_or("prefer_entropy");
+                    let pure_downlink = p.sudoku_pure_downlink.unwrap_or(true);
+                    let hm_mode = non_empty(p.sudoku_httpmask_mode.as_deref()).unwrap_or("legacy");
+                    let hm_tls = p.sudoku_httpmask_tls || has_optional_tls(inbound);
+                    let hm_host = non_empty(p.sudoku_httpmask_host.as_deref()).or_else(|| {
+                        if hm_tls {
+                            non_empty(p.sni.as_deref())
+                        } else {
+                            None
+                        }
+                    });
+                    block.push_str(&format!("  - name: {}\n", yaml_quote(&name)));
+                    block.push_str("    type: sudoku\n");
+                    block.push_str(&format!("    server: {}\n", yaml_quote(host)));
+                    block.push_str(&format!("    port: {port}\n"));
+                    block.push_str(&format!("    key: {}\n", yaml_quote(key)));
+                    block.push_str(&format!("    aead-method: {}\n", yaml_quote(aead)));
+                    block.push_str(&format!("    padding-min: {pad_min}\n"));
+                    block.push_str(&format!("    padding-max: {pad_max}\n"));
+                    block.push_str(&format!("    table-type: {}\n", yaml_quote(table_type)));
+                    if let Some(custom_table) = non_empty(p.sudoku_custom_table.as_deref()) {
+                        block
+                            .push_str(&format!("    custom-table: {}\n", yaml_quote(custom_table)));
+                    }
+                    block.push_str(&format!("    enable-pure-downlink: {pure_downlink}\n"));
+                    block.push_str("    udp: true\n");
+                    block.push_str("    httpmask:\n");
+                    block.push_str(&format!("      disable: {}\n", p.sudoku_httpmask_disable));
+                    block.push_str(&format!("      mode: {}\n", yaml_quote(hm_mode)));
+                    block.push_str(&format!("      tls: {hm_tls}\n"));
+                    if let Some(hm_host) = hm_host {
+                        block.push_str(&format!("      host: {}\n", yaml_quote(hm_host)));
+                    }
+                    if let Some(path_root) = non_empty(p.sudoku_httpmask_path_root.as_deref()) {
+                        block.push_str(&format!("      path-root: {}\n", yaml_quote(path_root)));
+                    }
+                    if let Some(mux) = non_empty(p.sudoku_multiplex.as_deref())
+                        .filter(|m| !m.eq_ignore_ascii_case("off"))
+                    {
+                        block.push_str(&format!("      multiplex: {}\n", yaml_quote(mux)));
+                    }
+                    true
                 }
             }
             InboundProtocol::Nw3 | InboundProtocol::Naive | InboundProtocol::DokodemoDoor => false,
@@ -2101,7 +2240,10 @@ pub fn render_singbox_json_with_info(
                 }
                 obj
             }
-            InboundProtocol::Nw3 | InboundProtocol::DokodemoDoor => {
+            InboundProtocol::Nw3
+            | InboundProtocol::DokodemoDoor
+            | InboundProtocol::TrustTunnel
+            | InboundProtocol::Sudoku => {
                 continue;
             }
         };
@@ -4197,5 +4339,183 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn read_quic_varint(buf: &[u8], pos: &mut usize) -> u64 {
+        let first = buf[*pos];
+        let prefix = first >> 6;
+        let len = 1usize << prefix;
+        let mut val = (first & 0x3f) as u64;
+        for i in 1..len {
+            val = (val << 8) | buf[*pos + i] as u64;
+        }
+        *pos += len;
+        val
+    }
+
+    #[test]
+    fn trusttunnel_deeplink_and_clash_mihomo_and_sudoku_render_correctly() {
+        let store = crate::db::Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(crate::models::CreateNodeRequest {
+                name: "jp-tt".into(),
+                public_host: "2001:db8::1".into(),
+                group_name: "default".into(),
+                mode: crate::models::NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/jp.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let user = store
+            .create_user(crate::models::CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").unwrap();
+        store
+            .create_inbound(crate::models::CreateInboundRequest {
+                node_id: node.id,
+                tag: "tt-h3".into(),
+                protocol: InboundProtocol::TrustTunnel,
+                listen_ip: "::".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    sni: Some("tt.example.com".into()),
+                    allow_insecure: true,
+                    ech_config: Some(ech.config_base64.clone()),
+                    ech_private_key: Some(ech.private_key_base64.clone()),
+                    tt_h3: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        store
+            .create_inbound(crate::models::CreateInboundRequest {
+                node_id: node.id,
+                tag: "sudoku-in".into(),
+                protocol: InboundProtocol::Sudoku,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    sudoku_client_key: Some("client-override-key".into()),
+                    sudoku_aead: Some("aes-128-gcm".into()),
+                    sudoku_table_type: Some("up_ascii_down_entropy".into()),
+                    sudoku_custom_table: Some("xpxvvpvv".into()),
+                    sudoku_padding_min: Some(8),
+                    sudoku_padding_max: Some(24),
+                    sudoku_pure_downlink: Some(false),
+                    sudoku_httpmask_mode: Some("stream".into()),
+                    sudoku_httpmask_tls: true,
+                    sudoku_httpmask_host: Some("cdn.example.com".into()),
+                    sudoku_httpmask_path_root: Some("mask".into()),
+                    sudoku_multiplex: Some("auto".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+        let preview = build_user_preview(
+            &AppSettings::default(),
+            &user,
+            &[node],
+            &inbounds,
+            std::slice::from_ref(&user),
+        );
+
+        // 1. TrustTunnel tt:// TLV deep link decode verification; Sudoku omitted from URI list
+        assert_eq!(preview.uris.len(), 1);
+        let raw_b64 = preview.uris[0].strip_prefix("tt://?").unwrap();
+        assert!(!raw_b64.contains('='));
+        let payload = URL_SAFE_NO_PAD.decode(raw_b64).unwrap();
+        let mut pos = 0usize;
+        let mut tlvs = std::collections::HashMap::new();
+        while pos < payload.len() {
+            let tag = read_quic_varint(&payload, &mut pos);
+            let len = read_quic_varint(&payload, &mut pos) as usize;
+            let val = payload[pos..pos + len].to_vec();
+            pos += len;
+            tlvs.insert(tag, val);
+        }
+        assert_eq!(tlvs.get(&0x00).map(Vec::as_slice), Some(&[0x01][..]));
+        assert_eq!(std::str::from_utf8(&tlvs[&0x01]).unwrap(), "tt.example.com");
+        assert_eq!(
+            std::str::from_utf8(&tlvs[&0x02]).unwrap(),
+            "[2001:db8::1]:443"
+        );
+        assert_eq!(std::str::from_utf8(&tlvs[&0x05]).unwrap(), "alice");
+        assert_eq!(
+            std::str::from_utf8(&tlvs[&0x06]).unwrap(),
+            user.password.as_str()
+        );
+        assert_eq!(tlvs.get(&0x07).map(Vec::as_slice), Some(&[0x01][..]));
+        assert_eq!(tlvs.get(&0x09).map(Vec::as_slice), Some(&[0x02][..]));
+        assert_eq!(std::str::from_utf8(&tlvs[&0x0C]).unwrap(), "jp-tt-tt-h3");
+
+        // 2. Clash/Mihomo YAML verification
+        assert!(preview.clash_yaml.contains("type: trusttunnel"));
+        assert!(preview.clash_yaml.contains("sni: \"tt.example.com\""));
+        assert!(preview.clash_yaml.contains("health-check: true"));
+        assert!(preview.clash_yaml.contains("quic: true"));
+        assert!(preview.clash_yaml.contains("alpn: [\"h3\"]"));
+        assert!(preview.clash_yaml.contains("ech-opts:"));
+        assert!(!preview.clash_yaml.contains(
+            "type: trusttunnel\n    server: \"2001:db8::1\"\n    port: 443\n    tls: true"
+        ));
+
+        assert!(preview.clash_yaml.contains("type: sudoku"));
+        assert!(preview.clash_yaml.contains("key: \"client-override-key\""));
+        assert!(preview.clash_yaml.contains("aead-method: \"aes-128-gcm\""));
+        assert!(preview.clash_yaml.contains("padding-min: 8"));
+        assert!(preview.clash_yaml.contains("padding-max: 24"));
+        assert!(
+            preview
+                .clash_yaml
+                .contains("table-type: \"up_ascii_down_entropy\"")
+        );
+        assert!(preview.clash_yaml.contains("custom-table: \"xpxvvpvv\""));
+        assert!(preview.clash_yaml.contains("enable-pure-downlink: false"));
+        assert!(preview.clash_yaml.contains("httpmask:"));
+        assert!(preview.clash_yaml.contains("mode: \"stream\""));
+        assert!(preview.clash_yaml.contains("tls: true"));
+        assert!(preview.clash_yaml.contains("host: \"cdn.example.com\""));
+        assert!(preview.clash_yaml.contains("path-root: \"mask\""));
+        assert!(preview.clash_yaml.contains("multiplex: \"auto\""));
+
+        // 3. sing-box and Anywhere cleanly skip TrustTunnel and Sudoku
+        let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
+        let sb_obs = sb["outbounds"].as_array().unwrap();
+        assert!(
+            !sb_obs
+                .iter()
+                .any(|o| o["type"] == "trusttunnel" || o["type"] == "sudoku")
+        );
+
+        let aw: Value = serde_json::from_str(&preview.anywhere_json).unwrap();
+        let aw_proxies = aw["proxies"].as_array().unwrap();
+        assert!(aw_proxies.is_empty());
     }
 }

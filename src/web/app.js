@@ -24,6 +24,8 @@
     { value: "http", label: "HTTP", ech: true, ktls: true },
     { value: "mixed", label: "Mixed", ech: true, ktls: true },
     { value: "dokodemo_door", label: "Dokodemo-Door", ech: false, ktls: false },
+    { value: "trusttunnel", label: "TrustTunnel", ech: true, ktls: true },
+    { value: "sudoku", label: "Sudoku", ech: false, ktls: false },
   ];
 
   const PROTO_MAP = Object.fromEntries(PROTOCOLS.map((p) => [p.value, p]));
@@ -31,7 +33,7 @@
   const TAB_META = {
     dashboard: { title: "总览仪表盘", desc: "实时运行态、流量趋势与安全审计" },
     nodes: { title: "节点管理", desc: "节点健康监测、配置预览、实时日志、部署回滚与 REALITY 探测" },
-    inbounds: { title: "入站协议", desc: "17 种代理协议入站管理、一键密钥生成与 ECH 平滑轮换" },
+    inbounds: { title: "入站协议", desc: "19 种代理协议入站管理、一键密钥生成与 ECH 平滑轮换" },
     users: { title: "用户与订阅", desc: "流量配额、到期续期、批量操作与多客户端订阅二维码中心" },
     connections: { title: "实时连接", desc: "跨节点活跃代理会话观测与强制断开控制" },
     settings: { title: "系统与审计", desc: "全局参数、TLS 证书巡检、在线热备与访问审计日志" },
@@ -1533,6 +1535,12 @@
     if (ib.protocol === "snell" && p.snell_version) {
       chips.push(`<span class="badge badge-muted">v${p.snell_version}</span>`);
     }
+    if (ib.protocol === "trusttunnel") {
+      chips.push(`<span class="badge badge-muted">${p.tt_h3 ? "H3" : "H2"}</span>`);
+    }
+    if (ib.protocol === "sudoku") {
+      chips.push(`<span class="badge badge-muted">${esc(p.sudoku_table_type || "prefer_entropy")}/${esc(p.sudoku_httpmask_mode || "legacy")}</span>`);
+    }
     return chips.join(" ");
   }
 
@@ -1707,8 +1715,8 @@
           </div>
 
           <!-- TLS / kTLS / ECH -->
-          <div class="proto-sec stack-md" data-protos="vless_tls,trojan_tls,hysteria2,tuic,anytls,vmess_ws,naive,http,mixed">
-            <hr class="divider"><div class="section-label">TLS 证书、kTLS 卸载与 RFC 9849 ECH</div>
+          <div class="proto-sec stack-md" data-protos="vless_tls,trojan_tls,hysteria2,tuic,anytls,vmess_ws,naive,http,mixed,trusttunnel,sudoku">
+            <hr class="divider"><div class="section-label">TLS 证书、kTLS 卸载与 RFC 9849 ECH（Sudoku 证书可选）</div>
             <div class="field-row-3">
               <label class="field"><span>证书路径 cert.pem</span><input type="text" name="tls_cert_path" value="${esc(p.tls_cert_path || "")}" placeholder="/etc/letsencrypt/live/.../fullchain.pem"></label>
               <label class="field"><span>私钥路径 key.pem</span><input type="text" name="tls_key_path" value="${esc(p.tls_key_path || "")}" placeholder="/etc/letsencrypt/live/.../privkey.pem"></label>
@@ -1719,11 +1727,11 @@
               <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_tx" ${p.tls_kernel_tx ? "checked" : ""}><span>kTLS TX</span></label>
               <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_rx" ${p.tls_kernel_rx ? "checked" : ""}><span>kTLS RX</span></label>
             </div>
-            <div class="field-row">
+            <div class="field-row ech-opt">
               <label class="field"><span>ECH 外层公开域名（留空禁用 ECH）</span><input type="text" name="ech_public_name" value="${esc(p.ech_public_name || "")}" placeholder="例如 cloudflare-ech.com"></label>
               <label class="field"><span>ECH 自动轮换周期（天，0=手动）</span><input type="number" name="ech_rotate_days" min="0" max="365" value="${p.ech_rotate_days ?? ""}" placeholder="推荐 14"></label>
             </div>
-            <div class="field-row">
+            <div class="field-row ech-opt">
               <label class="field"><span>ECH Config (Base64)</span><input type="text" name="ech_config" value="${esc(p.ech_config || "")}" placeholder="填公开域名后自动生成或点击一键生成"></label>
               <label class="field"><span>ECH Private Key (Base64)</span><input type="text" name="ech_private_key" value="${esc(p.ech_private_key || "")}"></label>
             </div>
@@ -1903,6 +1911,79 @@
             </div>
           </div>
 
+          <!-- TrustTunnel -->
+          <div class="proto-sec stack-md" data-protos="trusttunnel">
+            <hr class="divider"><div class="section-label">TrustTunnel 参数</div>
+            <div class="field-row">
+              <label class="check-line"><input type="checkbox" name="tt_h3" ${p.tt_h3 ? "checked" : ""}><span>同端口启用 HTTP/3 (QUIC)</span></label>
+              <label class="field"><span>_udp2 UDP 空闲超时 (秒，默认 120)</span><input type="number" name="tt_udp_idle_timeout_secs" min="1" value="${p.tt_udp_idle_timeout_secs ?? ""}" placeholder="120"></label>
+            </div>
+          </div>
+
+          <!-- Sudoku -->
+          <div class="proto-sec stack-md" data-protos="sudoku">
+            <hr class="divider"><div class="section-label">Sudoku 参数</div>
+            <div class="field-row">
+              <label class="field"><span>服务端密钥 sudoku_key（空时自动生成 UUID）</span><input type="text" name="sudoku_key" value="${esc(p.sudoku_key || "")}" placeholder="点击上方「一键生成密钥」或留空自动生成"></label>
+              <label class="field"><span>客户端密钥覆写（可选，订阅下发用）</span><input type="text" name="sudoku_client_key" value="${esc(p.sudoku_client_key || "")}"></label>
+            </div>
+            <div class="field-row-3">
+              <label class="field">
+                <span>AEAD 算法</span>
+                <select name="sudoku_aead">
+                  ${["chacha20-poly1305", "aes-128-gcm", "none"]
+                    .map((v) => `<option value="${v}" ${(p.sudoku_aead || "chacha20-poly1305") === v ? "selected" : ""}>${v}</option>`)
+                    .join("")}
+                </select>
+              </label>
+              <label class="field">
+                <span>Table 类型</span>
+                <select name="sudoku_table_type">
+                  ${["prefer_entropy", "prefer_ascii", "up_ascii_down_entropy", "up_entropy_down_ascii"]
+                    .map((v) => `<option value="${v}" ${(p.sudoku_table_type || "prefer_entropy") === v ? "selected" : ""}>${v}</option>`)
+                    .join("")}
+                </select>
+              </label>
+              <label class="field"><span>自定义表 custom_table（8位 x/p/v）</span><input type="text" name="sudoku_custom_table" value="${esc(p.sudoku_custom_table || "")}" placeholder="xpxvvpvv"></label>
+            </div>
+            <div class="field-row-3">
+              <label class="field"><span>Padding Min</span><input type="number" name="sudoku_padding_min" min="0" max="255" value="${p.sudoku_padding_min ?? ""}" placeholder="10"></label>
+              <label class="field"><span>Padding Max</span><input type="number" name="sudoku_padding_max" min="0" max="255" value="${p.sudoku_padding_max ?? ""}" placeholder="30"></label>
+              <label class="field">
+                <span>Pure Downlink</span>
+                <select name="sudoku_pure_downlink">
+                  <option value="" ${p.sudoku_pure_downlink === undefined || p.sudoku_pure_downlink === null ? "selected" : ""}>默认 (true)</option>
+                  <option value="true" ${p.sudoku_pure_downlink === true ? "selected" : ""}>true</option>
+                  <option value="false" ${p.sudoku_pure_downlink === false ? "selected" : ""}>false</option>
+                </select>
+              </label>
+            </div>
+            <div class="field-row-3">
+              <label class="field">
+                <span>HTTPMask 模式</span>
+                <select name="sudoku_httpmask_mode">
+                  ${["legacy", "stream", "poll", "auto", "ws"]
+                    .map((v) => `<option value="${v}" ${(p.sudoku_httpmask_mode || "legacy") === v ? "selected" : ""}>${v}</option>`)
+                    .join("")}
+                </select>
+              </label>
+              <label class="field"><span>HTTPMask Path Root（可选）</span><input type="text" name="sudoku_httpmask_path_root" value="${esc(p.sudoku_httpmask_path_root || "")}" placeholder="mask"></label>
+              <label class="field"><span>HTTPMask Host（订阅可选）</span><input type="text" name="sudoku_httpmask_host" value="${esc(p.sudoku_httpmask_host || "")}" placeholder="cdn.example.com"></label>
+            </div>
+            <div class="field-row-3">
+              <label class="check-line"><input type="checkbox" name="sudoku_httpmask_disable" ${p.sudoku_httpmask_disable ? "checked" : ""}><span>禁用 HTTPMask</span></label>
+              <label class="check-line"><input type="checkbox" name="sudoku_httpmask_tls" ${p.sudoku_httpmask_tls ? "checked" : ""}><span>订阅拨号 HTTPMask TLS</span></label>
+              <label class="field">
+                <span>订阅多路复用 Multiplex</span>
+                <select name="sudoku_multiplex">
+                  ${["off", "auto", "on"]
+                    .map((v) => `<option value="${v}" ${(p.sudoku_multiplex || "off") === v ? "selected" : ""}>${v}</option>`)
+                    .join("")}
+                </select>
+              </label>
+            </div>
+          </div>
+
           <details class="details-box">
             <summary>Fallbacks 回落配置 JSON（VLESS / Trojan / AnyTLS 伪装站点回落）</summary>
             <div style="margin-top:10px;">
@@ -1927,6 +2008,8 @@
           });
           const allowKtls = Boolean(PROTO_MAP[proto]?.ktls);
           $$(".ktls-opt", body).forEach((el) => el.classList.toggle("hidden", !allowKtls));
+          const allowEch = Boolean(PROTO_MAP[proto]?.ech);
+          $$(".ech-opt", body).forEach((el) => el.classList.toggle("hidden", !allowEch));
         };
         protoSel.addEventListener("change", syncSections);
         syncSections();
@@ -1962,6 +2045,8 @@
               setVal("nw3_key", keys.nw3_key);
             } else if (proto === "snell") {
               setVal("snell_psk", keys.snell_psk);
+            } else if (proto === "sudoku") {
+              setVal("sudoku_key", keys.sudoku_key);
             } else if (proto === "hysteria2") {
               setVal("obfs_password", keys.password);
               setVal("ech_public_name", keys.ech_public_name);
@@ -2032,7 +2117,7 @@
               setOrDel("reality_mldsa65_verify", strOpt("reality_mldsa65_verify"));
             }
 
-            if (["vless_tls", "trojan_tls", "hysteria2", "tuic", "anytls", "vmess_ws", "naive", "http", "mixed"].includes(proto)) {
+            if (["vless_tls", "trojan_tls", "hysteria2", "tuic", "anytls", "vmess_ws", "naive", "http", "mixed", "trusttunnel", "sudoku"].includes(proto)) {
               setOrDel("tls_cert_path", strOpt("tls_cert_path"));
               setOrDel("tls_key_path", strOpt("tls_key_path"));
               setOrDel("sni", strOpt("sni"));
@@ -2044,17 +2129,19 @@
                 params.tls_kernel_tx = false;
                 params.tls_kernel_rx = false;
               }
-              const echPub = strOpt("ech_public_name");
-              const echCfg = strOpt("ech_config");
-              const echPriv = strOpt("ech_private_key");
-              setOrDel("ech_public_name", echPub);
-              setOrDel("ech_rotate_days", numOpt("ech_rotate_days"));
-              setOrDel("ech_config", echCfg);
-              setOrDel("ech_private_key", echPriv);
-              if (!echPub && !echCfg && !echPriv) {
-                delete params.ech_previous_config;
-                delete params.ech_previous_private_key;
-                delete params.ech_rotated_at_ms;
+              if (PROTO_MAP[proto]?.ech) {
+                const echPub = strOpt("ech_public_name");
+                const echCfg = strOpt("ech_config");
+                const echPriv = strOpt("ech_private_key");
+                setOrDel("ech_public_name", echPub);
+                setOrDel("ech_rotate_days", numOpt("ech_rotate_days"));
+                setOrDel("ech_config", echCfg);
+                setOrDel("ech_private_key", echPriv);
+                if (!echPub && !echCfg && !echPriv) {
+                  delete params.ech_previous_config;
+                  delete params.ech_previous_private_key;
+                  delete params.ech_rotated_at_ms;
+                }
               }
             }
 
@@ -2181,6 +2268,29 @@
               setOrDel("dokodemo_address", strOpt("dokodemo_address"));
               setOrDel("dokodemo_port", numOpt("dokodemo_port"));
               setOrDel("dokodemo_network", strOpt("dokodemo_network"));
+            } else if (proto === "trusttunnel") {
+              params.tt_h3 = fd.get("tt_h3") === "on";
+              setOrDel("tt_udp_idle_timeout_secs", numOpt("tt_udp_idle_timeout_secs"));
+            } else if (proto === "sudoku") {
+              setOrDel("sudoku_key", strOpt("sudoku_key"));
+              setOrDel("sudoku_client_key", strOpt("sudoku_client_key"));
+              setOrDel("sudoku_aead", strOpt("sudoku_aead"));
+              setOrDel("sudoku_table_type", strOpt("sudoku_table_type"));
+              setOrDel("sudoku_custom_table", strOpt("sudoku_custom_table"));
+              setOrDel("sudoku_padding_min", numOpt("sudoku_padding_min"));
+              setOrDel("sudoku_padding_max", numOpt("sudoku_padding_max"));
+              const pureRaw = strOpt("sudoku_pure_downlink");
+              if (pureRaw === "true") params.sudoku_pure_downlink = true;
+              else if (pureRaw === "false") params.sudoku_pure_downlink = false;
+              else delete params.sudoku_pure_downlink;
+              setOrDel("sudoku_httpmask_mode", strOpt("sudoku_httpmask_mode"));
+              params.sudoku_httpmask_disable = fd.get("sudoku_httpmask_disable") === "on";
+              setOrDel("sudoku_httpmask_path_root", strOpt("sudoku_httpmask_path_root"));
+              params.sudoku_httpmask_tls = fd.get("sudoku_httpmask_tls") === "on";
+              setOrDel("sudoku_httpmask_host", strOpt("sudoku_httpmask_host"));
+              const mux = strOpt("sudoku_multiplex");
+              if (mux && mux !== "off") params.sudoku_multiplex = mux;
+              else delete params.sudoku_multiplex;
             }
 
             const payload = {

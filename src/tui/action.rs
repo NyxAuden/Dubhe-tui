@@ -1083,6 +1083,33 @@ fn build_inbound_request<'a>(
                 }
             }
         }
+        InboundProtocol::TrustTunnel => {
+            if let Some(raw) = extra {
+                let low = raw.trim().to_ascii_lowercase();
+                params.tt_h3 = matches!(low.as_str(), "h3" | "h3=true" | "quic" | "true" | "1");
+            }
+        }
+        InboundProtocol::Sudoku => {
+            if let Some(raw) = extra {
+                for tok in raw.split_whitespace() {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        let v = v.trim();
+                        if v.is_empty() {
+                            continue;
+                        }
+                        match k.trim().to_ascii_lowercase().as_str() {
+                            "mode" | "httpmask" => params.sudoku_httpmask_mode = Some(v.to_owned()),
+                            "aead" => params.sudoku_aead = Some(v.to_owned()),
+                            "table" => params.sudoku_table_type = Some(v.to_owned()),
+                            "key" => params.sudoku_key = Some(v.to_owned()),
+                            _ => {}
+                        }
+                    } else if !tok.is_empty() {
+                        params.sudoku_httpmask_mode = Some(tok.to_owned());
+                    }
+                }
+            }
+        }
         _ => {}
     }
 

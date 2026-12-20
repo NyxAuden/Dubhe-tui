@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::crypto::{
     generate_nw3_key, generate_secret_token, generate_snell_psk, generate_ss2022_psk,
-    generate_uuid, generate_wireguard_keypair,
+    generate_sudoku_key, generate_uuid, generate_wireguard_keypair,
 };
 use crate::models::{
     AppSettings, CreateInboundRequest, CreateNodeRequest, CreateUserRequest, DailyTrafficPoint,
@@ -1773,6 +1773,38 @@ fn autofill_inbound_params(protocol: InboundProtocol, params: &mut InboundParams
             }
             if params.dokodemo_network.as_deref().unwrap_or("").is_empty() {
                 params.dokodemo_network = Some("tcp,udp".to_owned());
+            }
+        }
+        InboundProtocol::Sudoku => {
+            if params.sudoku_key.as_deref().unwrap_or("").trim().is_empty() {
+                params.sudoku_key = Some(generate_sudoku_key());
+            }
+            if params
+                .sudoku_aead
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                params.sudoku_aead = Some("chacha20-poly1305".to_owned());
+            }
+            if params
+                .sudoku_table_type
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                params.sudoku_table_type = Some("prefer_entropy".to_owned());
+            }
+            if params
+                .sudoku_httpmask_mode
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+            {
+                params.sudoku_httpmask_mode = Some("legacy".to_owned());
             }
         }
         _ => {}
