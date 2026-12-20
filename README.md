@@ -77,29 +77,29 @@ flowchart TB
 
 ## 协议支持与订阅引擎
 
-### 协议覆盖范围（16 种 Dubhe 入站协议 / 17 种入站模板）
+### 协议覆盖范围（18 种 Dubhe 入站协议 / 19 种入站模板）
 
-`dubhe-tui` 完整覆盖 Dubhe Schema v2 全部 16 种入站协议（在模板层将 `VLESS+REALITY` 与 `VLESS+TLS` 拆分为独立预设，共 17 种 `InboundProtocol` 模板）：
+`dubhe-tui` 完整覆盖 Dubhe Schema v2 全部 18 种入站协议（在模板层将 `VLESS+REALITY` 与 `VLESS+TLS` 拆分为独立预设，共 19 种 `InboundProtocol` 模板）：
 
 | 类别 | 入站模板 (`protocol`) | 关键特性支持 |
 | :--- | :--- | :--- |
 | **VLESS / VMess / Trojan** | `vless_reality` · `vless_tls` · `trojan_tls` · `vmess_ws` | 7 种具名正交传输（`ws` / `grpc` / `xhttp`(含 H3) / `httpupgrade` / `kcp` / `http` / `quic`）+ `raw` TCP；Vision、VLESS PQ Encryption、REALITY ML-DSA-65、`strict_fallback_sni: true`、XUDP、RAW TLS `fallbacks` |
-| **QUIC 与现代混淆** | `hysteria2` · `tuic` · `anytls` · `naive` | Hysteria2 Salamander/Gecko 混淆 + Brutal/BBR 档位 + UDP 端口跳跃（`hy2_ports` / `hy2_hop_interval`）+ Masquerade；TUIC v5 0-RTT & ALPN；AnyTLS 填充方案与回落；NaiveProxy H2/H3 & H1 填充 |
+| **QUIC 与现代混淆** | `hysteria2` · `tuic` · `anytls` · `naive` · `trusttunnel` · `sudoku` | Hysteria2 Salamander/Gecko + Brutal/BBR + 端口跳跃 + Masquerade；TUIC v5 0-RTT & ALPN；AnyTLS 填充方案与回落；NaiveProxy H2/H3 & H1 填充；**TrustTunnel** H2/H3 + `_udp2` + ECH/kTLS；**Sudoku** 4×4 隐写表 + PackedDownlink + HTTPMask (`legacy`/`stream`/`poll`/`auto`/`ws`) |
 | **经典与专用协议** | `shadowsocks` · `wireguard` · `nw3` · `snell` · `shadowtls` | SS AEAD 2017 / SS2022 EIH；WireGuard & **AmneziaWG (AWG v1.0 / v1.5 / v2.0)**；Nowhere NW3 v3.6（`grade`/`cipher`）；Snell v4/v5（obfs）/v6（per-user `userkey`）；ShadowTLS v3（detour / strict / wildcard SNI） |
 | **通用转发入站** | `socks5` · `http` · `mixed` · `dokodemo_door` | 多用户认证、可选 TLS（HTTP/Mixed）、固定目标转发与首包嗅探 |
-| **TLS 扩展与节点级覆写** | 全支持协议 & `NodeExtraConfig` | **RFC 9849 服务端 ECH**（9 种 TLS/QUIC 协议支持生成、平滑轮换 `previous_keys` 与 `ech_rotate_days` 定时轮换）、**Linux kTLS**（7 种 TCP+TLS 协议）、节点级 `outbounds`/`route`/`dns`/`sniffing`/`limits`/`services`/`geo` 原样透传 |
+| **TLS 扩展与节点级覆写** | 全支持协议 & `NodeExtraConfig` | **RFC 9849 服务端 ECH**（10 种 TLS/QUIC 协议支持生成、平滑轮换 `previous_keys` 与 `ech_rotate_days` 定时轮换）、**Linux kTLS**（8 种 TCP+TLS 协议）、节点级 `outbounds`/`route`/`dns`/`sniffing`/`limits`/`services`/`geo` 原样透传 |
 
 ### 多格式 URL 订阅服务 (`/sub/{token}`)
 
-客户端请求 `https://<sub-host>/sub/<token>` 时按 `User-Agent` 自动适配格式，或通过 `?format=` 显式指定（`?compat=legacy` 同时启用 **sing-box ≤ 1.10 WireGuard 兼容** 与 **旧版 Clash Meta / Clash Verge / Stash 降级模式**：自动跳过 Snell v6、XHTTP、Hy2 Gecko、AmneziaWG、VLESS Encryption 节点并剥离 `ech-opts` / `mldsa65-verify` / `ip-version`）：
+客户端请求 `https://<sub-host>/sub/<token>` 时按 `User-Agent` 自动适配格式，或通过 `?format=` 显式指定（`?compat=legacy` 同时启用 **sing-box ≤ 1.10 WireGuard 兼容** 与 **旧版 Clash Meta / Clash Verge / Stash 降级模式**：自动跳过 TrustTunnel、Sudoku、Snell v6、XHTTP、Hy2 Gecko、AmneziaWG、VLESS Encryption 节点并剥离 `ech-opts` / `mldsa65-verify` / `ip-version`）：
 
 | `?format=` | 适用客户端 | 输出特性 |
 | :--- | :--- | :--- |
-| `clash`（别名 `mihomo` / `yaml`） | FlClash / Mihomo / Clash Verge Rev / Stash | 覆盖 VLESS (Vision/XHTTP/PQ)、AnyTLS、Hy2 (Salamander/Gecko/跳跃端口)、TUIC、SS2022、Trojan、VMess、WG/AWG v2 (`amnezia-wg-option`)、Snell v4–v6（v6 含 `userkey`/`mode`）、ShadowTLS→SS；内置 `fake-ip` 防泄露 DNS、`ip-version: ipv4-prefer`、ECH `ech-opts` 与 MetaCubeX `.mrs` 规则集 |
+| `clash`（别名 `mihomo` / `yaml`） | FlClash / Mihomo / Clash Verge Rev / Stash | 覆盖 VLESS (Vision/XHTTP/PQ)、AnyTLS、Hy2 (Salamander/Gecko/跳跃端口)、TUIC、**TrustTunnel**（H2/H3 + `health-check` + ECH）、**Sudoku**（完整 `httpmask` 块）、SS2022、Trojan、VMess、WG/AWG v2 (`amnezia-wg-option`)、Snell v4–v6（v6 含 `userkey`/`mode`）、ShadowTLS→SS；内置 `fake-ip` 防泄露 DNS、`ip-version: ipv4-prefer`、ECH `ech-opts` 与 MetaCubeX `.mrs` 规则集 |
 | `singbox`（别名 `sing-box` / `sb`） | sing-box 1.11 / 1.12+ / SFA / SFI / Hiddify | 原生顶层 `endpoints[]` WireGuard、typed DNS + `default_domain_resolver`、ECH、Hy2 `server_ports`、Snell v4–v6、Naive H2/H3、ShadowTLS detour 与 `.srs` 规则集 |
 | `anywhere`（别名 `ajson`） | Anywhere | 完整对齐 `dubhe export --target anywhere`，原生支持 Nowhere NW3 v3.6、VLESS XHTTP/PQ、Hy2 Gecko、AnyTLS 与 ECH |
 | `xray`（别名 `v2ray`） | Xray-core / v2rayN | 支持全部 7 种正交传输、VLESS Encryption、REALITY `mldsa65Verify` 与 ECH `echConfigList` |
-| `base64` / `raw` | Shadowrocket / 通用导入 | 标准分享 URI 列表（含 `vless://`、`trojan://`、`hysteria2://`、`tuic://`、`ss://`、`anytls://`、`vmess://`、`nowhere://`、`naive+https://`、`naive+quic://`） |
+| `base64` / `raw` | Shadowrocket / TrustTunnel / 通用导入 | 标准分享 URI 列表（含 `vless://`、`trojan://`、`hysteria2://`、`tuic://`、`ss://`、`anytls://`、`vmess://`、`nowhere://`、`naive+https://`、`naive+quic://` 及官方 **`tt://?<TLV>`** Deep Link） |
 | `wg`（别名 `wireguard`） | WireGuard / AmneziaWG 客户端 | 自动分配子网 IP 并渲染 `.conf`（含 AWG 混淆参数段） |
 
 - **标准响应头**：`Subscription-Userinfo`、`Profile-Title: base64:...`、`Profile-Update-Interval: 12`、`Cache-Control: no-store`、`Content-Disposition`。
