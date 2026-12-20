@@ -904,8 +904,7 @@ pub fn validate_sudoku_params(tag: &str, p: &InboundParams) -> Result<()> {
         }
     }
 
-    let eff_min = p.sudoku_padding_min.unwrap_or(10);
-    let eff_max = p.sudoku_padding_max.unwrap_or(30);
+    let (eff_min, eff_max) = p.effective_sudoku_padding();
     if eff_min > 100 || eff_max > 100 || eff_min > eff_max {
         bail!(
             "Sudoku 入站 {tag} 的 padding_min/padding_max 必须满足 0 <= min <= max <= 100（当前生效 {eff_min}..={eff_max}）"
@@ -993,13 +992,7 @@ pub fn validate_sudoku_params(tag: &str, p: &InboundParams) -> Result<()> {
 }
 
 fn supports_proxy_protocol(inbound: &Inbound) -> bool {
-    if matches!(
-        inbound.protocol,
-        InboundProtocol::Nw3
-            | InboundProtocol::Hysteria2
-            | InboundProtocol::Tuic
-            | InboundProtocol::Wireguard
-    ) {
+    if !inbound.protocol.spec().supports_proxy_protocol {
         return false;
     }
     if matches!(

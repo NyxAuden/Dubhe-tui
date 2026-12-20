@@ -552,7 +552,7 @@ impl FormModal {
             f.set_default(tag, "节点内唯一标识");
         }
         if let Some(f) = self.fields.get_mut(1) {
-            f.set_default(port, "1-65535");
+            f.set_default(port.to_string(), "1-65535");
         }
         if let Some(f) = self.fields.get_mut(3) {
             f.set_default(sni, "REALITY 伪装目标或 TLS SNI");
@@ -565,93 +565,14 @@ impl FormModal {
 
 pub fn protocol_defaults(
     proto: InboundProtocol,
-) -> (&'static str, &'static str, &'static str, &'static str) {
-    match proto {
-        InboundProtocol::VlessReality => (
-            "reality-443",
-            "443",
-            "auto",
-            "REALITY 密钥与 ShortID 留空自动生成；目标填 auto 自动实测最近站点",
-        ),
-        InboundProtocol::VlessTls => (
-            "vless-tls",
-            "443",
-            "example.com",
-            "可选 WS 路径（如 /vless），留空走 Vision TCP",
-        ),
-        InboundProtocol::TrojanTls => ("trojan-443", "443", "example.com", "无需额外参数"),
-        InboundProtocol::Hysteria2 => (
-            "hy2-8443",
-            "8443",
-            "example.com",
-            "可选 Salamander 混淆密码（留空不混淆）",
-        ),
-        InboundProtocol::Tuic => ("tuic-8443", "8443", "example.com", "拥塞控制（默认 bbr）"),
-        InboundProtocol::Shadowsocks => (
-            "ss2022-8388",
-            "8388",
-            "",
-            "加密方式（默认 2022-blake3-aes-128-gcm）",
-        ),
-        InboundProtocol::Wireguard => (
-            "wg-51820",
-            "51820",
-            "",
-            "服务端内网子网 CIDR（默认 10.88.0.1/24）",
-        ),
-        InboundProtocol::AnyTls => ("anytls-9443", "9443", "example.com", "无需额外参数"),
-        InboundProtocol::VmessWs => (
-            "vmess-ws",
-            "10086",
-            "example.com",
-            "传输路径（默认 /ws，可切 grpc/xhttp 等）",
-        ),
-        InboundProtocol::Socks5 => ("socks5-1080", "1080", "", "无需额外参数"),
-        InboundProtocol::Http => ("http-8081", "8081", "", "无需额外参数"),
-        InboundProtocol::Mixed => (
-            "mixed-1080",
-            "1080",
-            "",
-            "SOCKS5+HTTP 混合入站（可选填证书开启 TLS）",
-        ),
-        InboundProtocol::Nw3 => (
-            "nw3-8443",
-            "8443",
-            "",
-            "默认 full:chacha（兼容 Anywhere），配 TLS 证书启用 CA 校验，密钥自动生成",
-        ),
-        InboundProtocol::Snell => (
-            "snell-6160",
-            "6160",
-            "",
-            "版本:模式（如 6:default / 5:tls / 4:http），PSK 自动生成",
-        ),
-        InboundProtocol::Naive => (
-            "naive-8443",
-            "8443",
-            "example.com",
-            "填 h3 启用 HTTP/3 QUIC，留空走 HTTP/2",
-        ),
-        InboundProtocol::ShadowTls => (
-            "shadowtls-443",
-            "443",
-            "auto",
-            "必填：同节点后端 detour 入站 Tag（如 ss2022-8388）；目标填 auto 自动优选",
-        ),
-        InboundProtocol::DokodemoDoor => (
-            "doko-12345",
-            "12345",
-            "",
-            "转发目标 host:port（如 127.0.0.1:80）",
-        ),
-        InboundProtocol::TrustTunnel => ("tt-in", "443", "example.com", "h3=true/false idle=120"),
-        InboundProtocol::Sudoku => (
-            "sudoku-in",
-            "8443",
-            "",
-            "mode=legacy aead=chacha20-poly1305 table=prefer_entropy [custom= pad= pure= path= tls= mux= disable=]",
-        ),
-    }
+) -> (&'static str, u16, &'static str, &'static str) {
+    let spec = proto.spec();
+    (
+        spec.default_tag,
+        spec.default_port,
+        spec.default_sni,
+        spec.extra_hint,
+    )
 }
 
 #[derive(Clone, Debug)]
@@ -1584,8 +1505,7 @@ impl AppState {
                 if inb.params.sudoku_padding_min.is_some()
                     || inb.params.sudoku_padding_max.is_some()
                 {
-                    let min = inb.params.sudoku_padding_min.unwrap_or(10);
-                    let max = inb.params.sudoku_padding_max.unwrap_or(30);
+                    let (min, max) = inb.params.effective_sudoku_padding();
                     parts.push(format!("pad={min}-{max}"));
                 }
                 if inb.params.sudoku_pure_downlink == Some(false) {

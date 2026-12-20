@@ -1017,13 +1017,7 @@ fn build_inbound_request<'a>(
     params.tls_cert_path = cert;
     params.tls_key_path = key;
     params.sni = sni.clone();
-    if matches!(
-        protocol,
-        InboundProtocol::VlessReality
-            | InboundProtocol::VlessTls
-            | InboundProtocol::TrojanTls
-            | InboundProtocol::VmessWs
-    ) {
+    if protocol.supports_transport() {
         params.transport_type = transport_choice.map(str::to_owned);
     }
     match protocol {

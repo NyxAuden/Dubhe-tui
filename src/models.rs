@@ -289,6 +289,29 @@ pub enum InboundProtocol {
     Sudoku,
 }
 
+/// 单点真相协议能力描述符（供编译器、订阅渲染、TUI 默认表单与 `/api/v1/meta/protocols` 共用）。
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct ProtocolSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_tag: &'static str,
+    pub default_port: u16,
+    pub default_sni: &'static str,
+    pub extra_hint: &'static str,
+    /// `"required"` | `"optional"` | `"none"`（对应 TLS 证书表单与校验）。
+    pub tls_mode: &'static str,
+    pub supports_ech: bool,
+    pub supports_ktls: bool,
+    pub supports_transport: bool,
+    pub supports_proxy_protocol: bool,
+    pub supports_fallbacks: bool,
+    pub supports_uri: bool,
+    pub supports_clash: bool,
+    pub supports_singbox: bool,
+    pub supports_xray: bool,
+    pub supports_anywhere: bool,
+}
+
 impl InboundProtocol {
     pub const ALL: &'static [Self] = &[
         Self::VlessReality,
@@ -312,52 +335,383 @@ impl InboundProtocol {
         Self::Sudoku,
     ];
 
-    pub fn as_str(self) -> &'static str {
+    pub const fn spec(self) -> &'static ProtocolSpec {
         match self {
-            Self::VlessReality => "vless_reality",
-            Self::VlessTls => "vless_tls",
-            Self::TrojanTls => "trojan_tls",
-            Self::Hysteria2 => "hysteria2",
-            Self::Tuic => "tuic",
-            Self::Shadowsocks => "shadowsocks",
-            Self::Wireguard => "wireguard",
-            Self::AnyTls => "anytls",
-            Self::VmessWs => "vmess_ws",
-            Self::Socks5 => "socks5",
-            Self::Http => "http",
-            Self::Mixed => "mixed",
-            Self::Nw3 => "nw3",
-            Self::Snell => "snell",
-            Self::Naive => "naive",
-            Self::ShadowTls => "shadowtls",
-            Self::DokodemoDoor => "dokodemo_door",
-            Self::TrustTunnel => "trusttunnel",
-            Self::Sudoku => "sudoku",
+            Self::VlessReality => &ProtocolSpec {
+                id: "vless_reality",
+                label: "VLESS+REALITY",
+                default_tag: "reality-443",
+                default_port: 443,
+                default_sni: "auto",
+                extra_hint: "REALITY 密钥与 ShortID 留空自动生成；目标填 auto 自动实测最近站点",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: true,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: true,
+            },
+            Self::VlessTls => &ProtocolSpec {
+                id: "vless_tls",
+                label: "VLESS+TLS",
+                default_tag: "vless-tls",
+                default_port: 443,
+                default_sni: "example.com",
+                extra_hint: "可选 WS 路径（如 /vless），留空走 Vision TCP",
+                tls_mode: "optional",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: true,
+                supports_proxy_protocol: true,
+                supports_fallbacks: true,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: true,
+            },
+            Self::TrojanTls => &ProtocolSpec {
+                id: "trojan_tls",
+                label: "Trojan+TLS",
+                default_tag: "trojan-443",
+                default_port: 443,
+                default_sni: "example.com",
+                extra_hint: "无需额外参数",
+                tls_mode: "optional",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: true,
+                supports_proxy_protocol: true,
+                supports_fallbacks: true,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: true,
+            },
+            Self::Hysteria2 => &ProtocolSpec {
+                id: "hysteria2",
+                label: "Hysteria2",
+                default_tag: "hy2-8443",
+                default_port: 8443,
+                default_sni: "example.com",
+                extra_hint: "可选 Salamander 混淆密码（留空不混淆）",
+                tls_mode: "required",
+                supports_ech: true,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: false,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: true,
+            },
+            Self::Tuic => &ProtocolSpec {
+                id: "tuic",
+                label: "TUIC v5",
+                default_tag: "tuic-8443",
+                default_port: 8443,
+                default_sni: "example.com",
+                extra_hint: "拥塞控制（默认 bbr）",
+                tls_mode: "required",
+                supports_ech: true,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: false,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::Shadowsocks => &ProtocolSpec {
+                id: "shadowsocks",
+                label: "Shadowsocks",
+                default_tag: "ss2022-8388",
+                default_port: 8388,
+                default_sni: "",
+                extra_hint: "加密方式（默认 2022-blake3-aes-128-gcm）",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: true,
+            },
+            Self::Wireguard => &ProtocolSpec {
+                id: "wireguard",
+                label: "WireGuard",
+                default_tag: "wg-51820",
+                default_port: 51820,
+                default_sni: "",
+                extra_hint: "服务端内网子网 CIDR（默认 10.88.0.1/24）",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: false,
+                supports_fallbacks: false,
+                supports_uri: false,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::AnyTls => &ProtocolSpec {
+                id: "anytls",
+                label: "AnyTLS",
+                default_tag: "anytls-9443",
+                default_port: 9443,
+                default_sni: "example.com",
+                extra_hint: "无需额外参数",
+                tls_mode: "required",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: true,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: true,
+            },
+            Self::VmessWs => &ProtocolSpec {
+                id: "vmess_ws",
+                label: "VMess",
+                default_tag: "vmess-ws",
+                default_port: 10086,
+                default_sni: "example.com",
+                extra_hint: "传输路径（默认 /ws，可切 grpc/xhttp 等）",
+                tls_mode: "optional",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: true,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: false,
+            },
+            Self::Socks5 => &ProtocolSpec {
+                id: "socks5",
+                label: "SOCKS5",
+                default_tag: "socks5-1080",
+                default_port: 1080,
+                default_sni: "",
+                extra_hint: "无需额外参数",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: false,
+            },
+            Self::Http => &ProtocolSpec {
+                id: "http",
+                label: "HTTP",
+                default_tag: "http-8081",
+                default_port: 8081,
+                default_sni: "",
+                extra_hint: "无需额外参数",
+                tls_mode: "optional",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: false,
+            },
+            Self::Mixed => &ProtocolSpec {
+                id: "mixed",
+                label: "Mixed",
+                default_tag: "mixed-1080",
+                default_port: 1080,
+                default_sni: "",
+                extra_hint: "SOCKS5+HTTP 混合入站（可选填证书开启 TLS）",
+                tls_mode: "optional",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: true,
+                supports_anywhere: false,
+            },
+            Self::Nw3 => &ProtocolSpec {
+                id: "nw3",
+                label: "NW3 (Nowhere)",
+                default_tag: "nw3-8443",
+                default_port: 8443,
+                default_sni: "",
+                extra_hint: "默认 full:chacha（兼容 Anywhere），配 TLS 证书启用 CA 校验，密钥自动生成",
+                tls_mode: "optional",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: false,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: false,
+                supports_singbox: false,
+                supports_xray: false,
+                supports_anywhere: true,
+            },
+            Self::Snell => &ProtocolSpec {
+                id: "snell",
+                label: "Snell v4/v5/v6",
+                default_tag: "snell-6160",
+                default_port: 6160,
+                default_sni: "",
+                extra_hint: "版本:模式（如 6:default / 5:tls / 4:http），PSK 自动生成",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: false,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::Naive => &ProtocolSpec {
+                id: "naive",
+                label: "NaiveProxy",
+                default_tag: "naive-8443",
+                default_port: 8443,
+                default_sni: "example.com",
+                extra_hint: "填 h3 启用 HTTP/3 QUIC，留空走 HTTP/2",
+                tls_mode: "required",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: false,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::ShadowTls => &ProtocolSpec {
+                id: "shadowtls",
+                label: "ShadowTLS v3",
+                default_tag: "shadowtls-443",
+                default_port: 443,
+                default_sni: "auto",
+                extra_hint: "必填：同节点后端 detour 入站 Tag（如 ss2022-8388）；目标填 auto 自动优选",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: false,
+                supports_clash: true,
+                supports_singbox: true,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::DokodemoDoor => &ProtocolSpec {
+                id: "dokodemo_door",
+                label: "Dokodemo-Door",
+                default_tag: "doko-12345",
+                default_port: 12345,
+                default_sni: "",
+                extra_hint: "转发目标 host:port（如 127.0.0.1:80）",
+                tls_mode: "none",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: false,
+                supports_clash: false,
+                supports_singbox: false,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::TrustTunnel => &ProtocolSpec {
+                id: "trusttunnel",
+                label: "TrustTunnel",
+                default_tag: "tt-in",
+                default_port: 443,
+                default_sni: "example.com",
+                extra_hint: "h3=true/false idle=120",
+                tls_mode: "required",
+                supports_ech: true,
+                supports_ktls: true,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: false,
+                supports_uri: true,
+                supports_clash: true,
+                supports_singbox: false,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
+            Self::Sudoku => &ProtocolSpec {
+                id: "sudoku",
+                label: "Sudoku",
+                default_tag: "sudoku-in",
+                default_port: 8443,
+                default_sni: "",
+                extra_hint: "mode=legacy aead=chacha20-poly1305 table=prefer_entropy [custom= pad= pure= path= tls= mux= disable=]",
+                tls_mode: "optional",
+                supports_ech: false,
+                supports_ktls: false,
+                supports_transport: false,
+                supports_proxy_protocol: true,
+                supports_fallbacks: true,
+                supports_uri: false,
+                supports_clash: true,
+                supports_singbox: false,
+                supports_xray: false,
+                supports_anywhere: false,
+            },
         }
     }
 
+    /// 返回全部 19 种协议的单点真相能力描述符（顺序与 `Self::ALL` 一致）。
+    pub fn all_specs() -> Vec<&'static ProtocolSpec> {
+        Self::ALL.iter().map(|p| p.spec()).collect()
+    }
+
+    pub fn as_str(self) -> &'static str {
+        self.spec().id
+    }
+
     pub fn label(self) -> &'static str {
-        match self {
-            Self::VlessReality => "VLESS+REALITY",
-            Self::VlessTls => "VLESS+TLS",
-            Self::TrojanTls => "Trojan+TLS",
-            Self::Hysteria2 => "Hysteria2",
-            Self::Tuic => "TUIC v5",
-            Self::Shadowsocks => "Shadowsocks",
-            Self::Wireguard => "WireGuard",
-            Self::AnyTls => "AnyTLS",
-            Self::VmessWs => "VMess",
-            Self::Socks5 => "SOCKS5",
-            Self::Http => "HTTP",
-            Self::Mixed => "Mixed",
-            Self::Nw3 => "NW3 (Nowhere)",
-            Self::Snell => "Snell v4/v5/v6",
-            Self::Naive => "NaiveProxy",
-            Self::ShadowTls => "ShadowTLS v3",
-            Self::DokodemoDoor => "Dokodemo-Door",
-            Self::TrustTunnel => "TrustTunnel",
-            Self::Sudoku => "Sudoku",
-        }
+        self.spec().label
     }
 
     pub fn parse(value: &str) -> anyhow::Result<Self> {
@@ -387,34 +741,27 @@ impl InboundProtocol {
 
     /// 是否支持 RFC 9849 服务端 TLS ECH（基于 rustls TLS/QUIC 证书终止的入站）。
     pub fn supports_ech(self) -> bool {
-        matches!(
-            self,
-            Self::VlessTls
-                | Self::TrojanTls
-                | Self::Hysteria2
-                | Self::Tuic
-                | Self::AnyTls
-                | Self::VmessWs
-                | Self::Naive
-                | Self::TrustTunnel
-                | Self::Http
-                | Self::Mixed
-        )
+        self.spec().supports_ech
     }
 
     /// 是否支持 Linux TCP kTLS 内核加解密卸载（TCP+TLS 协议，不含 QUIC/UDP）。
     pub fn supports_ktls(self) -> bool {
-        matches!(
-            self,
-            Self::VlessTls
-                | Self::TrojanTls
-                | Self::AnyTls
-                | Self::VmessWs
-                | Self::Naive
-                | Self::TrustTunnel
-                | Self::Http
-                | Self::Mixed
-        )
+        self.spec().supports_ktls
+    }
+
+    /// 是否支持正交传输层（raw/ws/grpc/xhttp/httpupgrade/kcp/http/quic）。
+    pub fn supports_transport(self) -> bool {
+        self.spec().supports_transport
+    }
+
+    /// 是否支持认证失败回落（`fallbacks`）。
+    pub fn supports_fallbacks(self) -> bool {
+        self.spec().supports_fallbacks
+    }
+
+    /// 是否支持 TLS 证书配置（`tls_mode` 为 `required` 或 `optional`）。
+    pub fn supports_tls_cert(self) -> bool {
+        self.spec().tls_mode != "none"
     }
 }
 
@@ -792,6 +1139,30 @@ pub struct InboundParams {
     /// 订阅客户端多路复用: "off"（默认）| "auto" | "on"
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sudoku_multiplex: Option<String>,
+}
+
+impl InboundParams {
+    /// 只读视图：生效的 Sudoku 填充区间 `(padding_min, padding_max)`（默认 `(10, 30)`）。
+    pub fn effective_sudoku_padding(&self) -> (u8, u8) {
+        (
+            self.sudoku_padding_min.unwrap_or(10),
+            self.sudoku_padding_max.unwrap_or(30),
+        )
+    }
+
+    /// 只读视图：订阅客户端下发的有效 Sudoku 密钥（优先 `sudoku_client_key`，回退 `sudoku_key`）。
+    pub fn effective_sudoku_client_key(&self) -> Option<&str> {
+        self.sudoku_client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.sudoku_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

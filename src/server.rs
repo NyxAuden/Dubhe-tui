@@ -29,7 +29,7 @@ use crate::crypto::{
 use crate::db::Store;
 use crate::models::{
     AgentLogsResponse, AppSettings, BatchUsersRequest, CreateInboundRequest, CreateNodeRequest,
-    CreateUserRequest, InboundProtocol, Node, NodeExtraConfig, OverviewResponse,
+    CreateUserRequest, InboundProtocol, Node, NodeExtraConfig, OverviewResponse, ProtocolSpec,
     RealityProbeRequest, RenewUserRequest, UpdateUserRequest, User, UserStatus,
 };
 use crate::reality_probe::{fallback_diverse_target, is_auto_target};
@@ -395,6 +395,7 @@ pub fn build_admin_router_with_mount(state: ControlState, mount: WebMountContext
         .route("/api/v1/qr.svg", get(api_qr_svg))
         .route("/metrics", get(api_metrics))
         .route("/api/v1/health", get(api_health))
+        .route("/api/v1/meta/protocols", get(api_meta_protocols))
         .route("/api/v1/overview", get(api_overview))
         .route("/api/v1/analytics/daily", get(api_daily_analytics))
         .route("/api/v1/sub-logs", get(api_sub_logs))
@@ -1017,6 +1018,14 @@ async fn api_health(
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
     Ok(Json(json!({ "status": "ok" })))
+}
+
+async fn api_meta_protocols(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<&'static ProtocolSpec>>, ApiErr> {
+    auth(&headers, &state)?;
+    Ok(Json(InboundProtocol::all_specs()))
 }
 
 async fn api_overview(
@@ -2745,5 +2754,41 @@ mod tests {
             !throttle.should_log("192.0.2.3"),
             "map full within active window should reject new entries"
         );
+    }
+
+    #[tokio::test]
+    async fn meta_protocols_endpoint_requires_auth_and_returns_all_19_specs() {
+        let store = Store::open_in_memory().unwrap();
+        let sync = SyncEngine::new(store.clone());
+        let token = "SuperSecretAdminToken123456";
+        let state = ControlState::new(store, sync, token.into());
+        let router = build_admin_router(state);
+
+        let (unauth_status, _, _) =
+            send_in_memory_http(router.clone(), "GET", "/api/v1/meta/protocols", &[], None).await;
+        assert_eq!(unauth_status, 401);
+
+        let bearer = format!("Bearer {token}");
+        let (status, _, body) = send_in_memory_http(
+            router,
+            "GET",
+            "/api/v1/meta/protocols",
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let specs: Vec<Value> = serde_json::from_str(&body).unwrap();
+        assert_eq!(specs.len(), 19);
+        assert!(specs.iter().any(|s| s["id"] == "trusttunnel"));
+        assert!(specs.iter().any(|s| s["id"] == "sudoku"));
+        let tt = specs.iter().find(|s| s["id"] == "trusttunnel").unwrap();
+        assert_eq!(tt["supports_ech"], json!(true));
+        assert_eq!(tt["supports_ktls"], json!(true));
+        assert_eq!(tt["tls_mode"], json!("required"));
+        let sudoku = specs.iter().find(|s| s["id"] == "sudoku").unwrap();
+        assert_eq!(sudoku["supports_ech"], json!(false));
+        assert_eq!(sudoku["supports_fallbacks"], json!(true));
+        assert_eq!(sudoku["tls_mode"], json!("optional"));
     }
 }
