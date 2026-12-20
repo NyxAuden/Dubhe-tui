@@ -822,22 +822,23 @@ fn compile_inbound(
             let mut hm = serde_json::Map::new();
             if p.sudoku_httpmask_disable {
                 hm.insert("disable".to_owned(), json!(true));
-            }
-            if let Some(mode) = p
-                .sudoku_httpmask_mode
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                hm.insert("mode".to_owned(), json!(mode));
-            }
-            if let Some(path_root) = p
-                .sudoku_httpmask_path_root
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                hm.insert("path_root".to_owned(), json!(path_root));
+            } else {
+                if let Some(mode) = p
+                    .sudoku_httpmask_mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    hm.insert("mode".to_owned(), json!(mode));
+                }
+                if let Some(path_root) = p
+                    .sudoku_httpmask_path_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    hm.insert("path_root".to_owned(), json!(path_root));
+                }
             }
             if !hm.is_empty() {
                 out["httpmask"] = Value::Object(hm);
@@ -1754,7 +1755,7 @@ mod tests {
         let st = &compiled.config["inbounds"][2];
         assert_eq!(st["type"], "sudoku");
         assert_eq!(st["httpmask"]["disable"], true);
-        assert_eq!(st["httpmask"]["mode"], "legacy");
+        assert!(st["httpmask"].get("mode").is_none());
         assert_eq!(st["security"]["type"], "tls");
     }
 
