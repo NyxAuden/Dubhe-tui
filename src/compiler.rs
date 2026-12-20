@@ -741,6 +741,21 @@ fn compile_inbound(
             out
         }
         InboundProtocol::TrustTunnel => {
+            if p.tt_udp_idle_timeout_secs == Some(0) {
+                bail!(
+                    "TrustTunnel 入站 {} 的 tt_udp_idle_timeout_secs 不得为 0",
+                    inbound.tag
+                );
+            }
+            for u in active_users {
+                if u.username.contains(':') {
+                    bail!(
+                        "TrustTunnel 入站 {} 的用户名 {:?} 不得包含 ':'",
+                        inbound.tag,
+                        u.username
+                    );
+                }
+            }
             let users = password_users(node, inbound, active_users);
             let mut out = json!({
                 "type": "trusttunnel",
@@ -758,6 +773,7 @@ fn compile_inbound(
             out
         }
         InboundProtocol::Sudoku => {
+            validate_sudoku_params(&inbound.tag, p)?;
             let key = p
                 .sudoku_key
                 .as_deref()
@@ -844,6 +860,136 @@ fn compile_inbound(
     }
 
     Ok(obj)
+}
+
+/// 校验 Sudoku 入站参数（对齐 Dubhe `crates/dubhe-config/src/sudoku.rs`）。
+pub fn validate_sudoku_params(tag: &str, p: &InboundParams) -> Result<()> {
+    if let Some(aead) = p
+        .sudoku_aead
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !matches!(aead, "chacha20-poly1305" | "aes-128-gcm" | "none")
+    {
+        bail!(
+            "Sudoku 入站 {tag} 的 sudoku_aead 必须是 chacha20-poly1305、aes-128-gcm 或 none，当前为 {aead:?}"
+        );
+    }
+
+    if let Some(table_type) = p
+        .sudoku_table_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = table_type.to_ascii_lowercase();
+        let valid_direct = matches!(
+            raw.as_str(),
+            "prefer_entropy" | "entropy" | "prefer_ascii" | "ascii"
+        );
+        let valid_asym = raw
+            .strip_prefix("up_")
+            .and_then(|rest| rest.split_once("_down_"))
+            .is_some_and(|(up, down)| {
+                let valid_tok = |t: &str| {
+                    matches!(
+                        t.trim(),
+                        "ascii" | "prefer_ascii" | "entropy" | "prefer_entropy"
+                    )
+                };
+                valid_tok(up) && valid_tok(down)
+            });
+        if !valid_direct && !valid_asym {
+            bail!("Sudoku 入站 {tag} 的 sudoku_table_type 无效: {table_type:?}");
+        }
+    }
+
+    let eff_min = p.sudoku_padding_min.unwrap_or(10);
+    let eff_max = p.sudoku_padding_max.unwrap_or(30);
+    if eff_min > 100 || eff_max > 100 || eff_min > eff_max {
+        bail!(
+            "Sudoku 入站 {tag} 的 padding_min/padding_max 必须满足 0 <= min <= max <= 100（当前生效 {eff_min}..={eff_max}）"
+        );
+    }
+
+    if let Some(pattern) = p
+        .sudoku_custom_table
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cleaned: String = pattern
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if !cleaned.is_empty() {
+            if cleaned.len() != 8 {
+                bail!("Sudoku 入站 {tag} 的 sudoku_custom_table 必须是恰好 8 个字符");
+            }
+            let (mut x, mut pc, mut v) = (0usize, 0usize, 0usize);
+            for ch in cleaned.chars() {
+                match ch {
+                    'x' => x += 1,
+                    'p' => pc += 1,
+                    'v' => v += 1,
+                    _ => bail!(
+                        "Sudoku 入站 {tag} 的 sudoku_custom_table 包含非法字符 {ch:?}（仅允许 x/p/v）"
+                    ),
+                }
+            }
+            if x != 2 || pc != 2 || v != 4 {
+                bail!(
+                    "Sudoku 入站 {tag} 的 sudoku_custom_table 必须恰好包含 2 个 x、2 个 p 和 4 个 v"
+                );
+            }
+        }
+    }
+
+    if let Some(mode) = p
+        .sudoku_httpmask_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let low = mode.to_ascii_lowercase();
+        if !matches!(low.as_str(), "legacy" | "stream" | "poll" | "auto" | "ws") {
+            bail!("Sudoku 入站 {tag} 的 sudoku_httpmask_mode 无效: {mode:?}");
+        }
+    }
+
+    if let Some(root) = p
+        .sudoku_httpmask_path_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let trimmed = root.trim_matches('/');
+        if !trimmed.is_empty()
+            && (trimmed.contains('/')
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        {
+            bail!(
+                "Sudoku 入站 {tag} 的 sudoku_httpmask_path_root 必须是仅含 [A-Za-z0-9_-] 的单段路径: {root:?}"
+            );
+        }
+    }
+
+    if let Some(mux) = p
+        .sudoku_multiplex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let low = mux.to_ascii_lowercase();
+        if !matches!(low.as_str(), "off" | "auto" | "on") {
+            bail!("Sudoku 入站 {tag} 的 sudoku_multiplex 必须是 off、auto 或 on: {mux:?}");
+        }
+    }
+
+    Ok(())
 }
 
 fn supports_proxy_protocol(inbound: &Inbound) -> bool {
@@ -1550,7 +1696,7 @@ mod tests {
                     sudoku_padding_max: Some(28),
                     sudoku_pure_downlink: Some(false),
                     sudoku_httpmask_mode: Some("stream".into()),
-                    sudoku_httpmask_path_root: Some("api/v1".into()),
+                    sudoku_httpmask_path_root: Some("cdn_mask".into()),
                     fallbacks: vec![json!({ "dest": "127.0.0.1:8080" })],
                     proxy_protocol_trusted: vec!["127.0.0.1/32".into()],
                     ..Default::default()
@@ -1606,7 +1752,7 @@ mod tests {
         assert_eq!(sr["padding_max"], 28);
         assert_eq!(sr["enable_pure_downlink"], false);
         assert_eq!(sr["httpmask"]["mode"], "stream");
-        assert_eq!(sr["httpmask"]["path_root"], "api/v1");
+        assert_eq!(sr["httpmask"]["path_root"], "cdn_mask");
         assert!(sr["httpmask"].get("disable").is_none());
         assert_eq!(sr["fallbacks"][0]["dest"], "127.0.0.1:8080");
         assert_eq!(sr["proxy_protocol"]["trusted_proxies"][0], "127.0.0.1/32");
@@ -1617,6 +1763,186 @@ mod tests {
         assert_eq!(st["httpmask"]["disable"], true);
         assert_eq!(st["httpmask"]["mode"], "legacy");
         assert_eq!(st["security"]["type"], "tls");
+    }
+
+    #[test]
+    fn compiler_rejects_invalid_sudoku_and_trusttunnel_params() {
+        let make_env = |username: &str, protocol: InboundProtocol, params: InboundParams| {
+            let store = Store::open_in_memory().unwrap();
+            let node = store
+                .create_node(CreateNodeRequest {
+                    name: "val-node".into(),
+                    public_host: "val.example.com".into(),
+                    group_name: "default".into(),
+                    mode: NodeMode::Local,
+                    enabled: true,
+                    traffic_multiplier: 1.0,
+                    quota_bytes: None,
+                    reset_day: None,
+                    dubhe_bin: "dubhe".into(),
+                    dubhe_config_path: "/tmp/val.json".into(),
+                    dubhe_api_addr: "127.0.0.1:9090".into(),
+                    dubhe_api_token: "token_0123456789abcd".into(),
+                    dubhe_pid_file: None,
+                    agent_url: None,
+                    agent_token: None,
+                    agent_ca_cert: None,
+                    extra_config: None,
+                })
+                .unwrap();
+            store
+                .create_user(CreateUserRequest {
+                    username: username.into(),
+                    note: String::new(),
+                    enabled: true,
+                    allowed_groups: vec![],
+                    quota_bytes: 0,
+                    expires_at_ms: None,
+                    reset_day: None,
+                })
+                .unwrap();
+            store
+                .create_inbound(CreateInboundRequest {
+                    node_id: node.id,
+                    tag: "val-in".into(),
+                    protocol,
+                    listen_ip: "0.0.0.0".into(),
+                    listen_port: 8443,
+                    public_port: None,
+                    enabled: true,
+                    params,
+                })
+                .unwrap();
+            let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+            let users = store.list_users().unwrap();
+            compile_node_config(
+                &node,
+                &inbounds,
+                &users,
+                jiff::Timestamp::now().as_millisecond(),
+            )
+        };
+
+        let base_sudoku = || InboundParams {
+            sudoku_key: Some("01234567-89ab-4def-8123-456789abcdef".into()),
+            ..Default::default()
+        };
+
+        // 非法 path_root（含内部 /）
+        let mut p = base_sudoku();
+        p.sudoku_httpmask_path_root = Some("api/v1".into());
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        // padding_min > 100
+        let mut p = base_sudoku();
+        p.sudoku_padding_min = Some(101);
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        // padding_min > padding_max（含单边缺省 def_max=30）
+        let mut p = base_sudoku();
+        p.sudoku_padding_min = Some(40);
+        p.sudoku_padding_max = None;
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        let mut p = base_sudoku();
+        p.sudoku_padding_min = Some(25);
+        p.sudoku_padding_max = Some(20);
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        // 非法 custom_table
+        for bad in ["xpxvvpv", "xpxvvpvvx", "xpxvvpvz", "xxxxpppp"] {
+            let mut p = base_sudoku();
+            p.sudoku_custom_table = Some(bad.into());
+            assert!(
+                make_env("bob", InboundProtocol::Sudoku, p).is_err(),
+                "custom_table={bad} 应被拦截"
+            );
+        }
+
+        // 非法 aead / table_type / httpmask_mode / multiplex
+        let mut p = base_sudoku();
+        p.sudoku_aead = Some("invalid-aead".into());
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        let mut p = base_sudoku();
+        p.sudoku_table_type = Some("up_bad_down_ascii".into());
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        let mut p = base_sudoku();
+        p.sudoku_httpmask_mode = Some("grpc".into());
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        let mut p = base_sudoku();
+        p.sudoku_multiplex = Some("force".into());
+        assert!(make_env("bob", InboundProtocol::Sudoku, p).is_err());
+
+        // TrustTunnel udp_idle_timeout_secs == 0
+        let tt_params = || InboundParams {
+            tls_cert_path: Some("/tmp/cert.pem".into()),
+            tls_key_path: Some("/tmp/key.pem".into()),
+            ..Default::default()
+        };
+        let mut p = tt_params();
+        p.tt_udp_idle_timeout_secs = Some(0);
+        assert!(make_env("bob", InboundProtocol::TrustTunnel, p).is_err());
+
+        // TrustTunnel 活跃用户名包含 ':'（模拟绕过创建校验的历史脏数据直达编译层）
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "val-node".into(),
+                public_host: "val.example.com".into(),
+                group_name: "default".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/val.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let base_user = store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let mut evil_user = base_user;
+        evil_user.username = "bob:evil".into();
+        let tt_ib = store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "tt-evil".into(),
+                protocol: InboundProtocol::TrustTunnel,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: tt_params(),
+            })
+            .unwrap();
+        assert!(
+            compile_node_config(
+                &node,
+                &[tt_ib],
+                &[evil_user],
+                jiff::Timestamp::now().as_millisecond(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

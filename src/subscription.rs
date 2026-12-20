@@ -326,10 +326,7 @@ fn has_optional_tls(inbound: &Inbound) -> bool {
 }
 
 fn inbound_ech_b64(inbound: &Inbound) -> Option<String> {
-    if matches!(
-        inbound.protocol,
-        InboundProtocol::Nw3 | InboundProtocol::VlessReality
-    ) {
+    if !inbound.protocol.supports_ech() {
         return None;
     }
     non_empty(inbound.params.ech_private_key.as_deref())?;
@@ -400,7 +397,20 @@ fn push_tt_tlv(buf: &mut Vec<u8>, tag: u64, value: &[u8]) {
 /// 编码官方 TrustTunnel Deep Link (`tt://?<base64url TLV>` v1，RFC 9000 VarInt)。
 fn encode_trusttunnel_deeplink(node: &Node, inbound: &Inbound, user: &User) -> String {
     let p = &inbound.params;
-    let hostname = non_empty(p.sni.as_deref()).unwrap_or(&node.public_host);
+    let sni_opt = non_empty(p.sni.as_deref());
+    let public_host_is_ip = node
+        .public_host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .parse::<std::net::IpAddr>()
+        .is_ok();
+    let (hostname, custom_sni) = match sni_opt {
+        Some(sni) if !public_host_is_ip && !sni.eq_ignore_ascii_case(node.public_host.trim()) => {
+            (node.public_host.as_str(), Some(sni))
+        }
+        Some(sni) => (sni, None),
+        None => (node.public_host.as_str(), None),
+    };
     let addr = format!(
         "{}:{}",
         host_port_bracket(&node.public_host),
@@ -415,10 +425,8 @@ fn encode_trusttunnel_deeplink(node: &Node, inbound: &Inbound, user: &User) -> S
     push_tt_tlv(&mut payload, 0x01, hostname.as_bytes());
     // 0x02: addresses
     push_tt_tlv(&mut payload, 0x02, addr.as_bytes());
-    // 0x03: custom_sni（仅在显式 sni 与 hostname 不同时填入）
-    if let Some(sni) = non_empty(p.sni.as_deref())
-        && sni != hostname
-    {
+    // 0x03: custom_sni（仅在 public_host 为域名且显式 sni 与其不同时填入）
+    if let Some(sni) = custom_sni {
         push_tt_tlv(&mut payload, 0x03, sni.as_bytes());
     }
     // 0x05: username
@@ -1520,20 +1528,31 @@ pub fn render_clash_yaml_full(
                     }
                     block.push_str(&format!("    enable-pure-downlink: {pure_downlink}\n"));
                     block.push_str("    udp: true\n");
-                    block.push_str("    httpmask:\n");
-                    block.push_str(&format!("      disable: {}\n", p.sudoku_httpmask_disable));
-                    block.push_str(&format!("      mode: {}\n", yaml_quote(hm_mode)));
-                    block.push_str(&format!("      tls: {hm_tls}\n"));
-                    if let Some(hm_host) = hm_host {
-                        block.push_str(&format!("      host: {}\n", yaml_quote(hm_host)));
-                    }
-                    if let Some(path_root) = non_empty(p.sudoku_httpmask_path_root.as_deref()) {
-                        block.push_str(&format!("      path-root: {}\n", yaml_quote(path_root)));
-                    }
-                    if let Some(mux) = non_empty(p.sudoku_multiplex.as_deref())
-                        .filter(|m| !m.eq_ignore_ascii_case("off"))
-                    {
-                        block.push_str(&format!("      multiplex: {}\n", yaml_quote(mux)));
+                    if p.sudoku_httpmask_disable {
+                        block.push_str("    httpmask:\n");
+                        block.push_str("      disable: true\n");
+                        if let Some(mux) = non_empty(p.sudoku_multiplex.as_deref())
+                            .filter(|m| !m.eq_ignore_ascii_case("off"))
+                        {
+                            block.push_str(&format!("    multiplex: {}\n", yaml_quote(mux)));
+                        }
+                    } else {
+                        block.push_str("    httpmask:\n");
+                        block.push_str("      disable: false\n");
+                        block.push_str(&format!("      mode: {}\n", yaml_quote(hm_mode)));
+                        block.push_str(&format!("      tls: {hm_tls}\n"));
+                        if let Some(hm_host) = hm_host {
+                            block.push_str(&format!("      host: {}\n", yaml_quote(hm_host)));
+                        }
+                        if let Some(path_root) = non_empty(p.sudoku_httpmask_path_root.as_deref()) {
+                            block
+                                .push_str(&format!("      path-root: {}\n", yaml_quote(path_root)));
+                        }
+                        if let Some(mux) = non_empty(p.sudoku_multiplex.as_deref())
+                            .filter(|m| !m.eq_ignore_ascii_case("off"))
+                        {
+                            block.push_str(&format!("      multiplex: {}\n", yaml_quote(mux)));
+                        }
                     }
                     true
                 }
@@ -4517,5 +4536,128 @@ mod tests {
         let aw: Value = serde_json::from_str(&preview.anywhere_json).unwrap();
         let aw_proxies = aw["proxies"].as_array().unwrap();
         assert!(aw_proxies.is_empty());
+    }
+
+    #[test]
+    fn trusttunnel_deeplink_encodes_custom_sni_for_domain_host_and_ech_uses_supports_ech() {
+        let store = crate::db::Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(crate::models::CreateNodeRequest {
+                name: "dom-tt".into(),
+                public_host: "vpn.example.com".into(),
+                group_name: "default".into(),
+                mode: crate::models::NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/dom.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "token_0123456789abcd".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let user = store
+            .create_user(crate::models::CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").unwrap();
+        let tt_ib = store
+            .create_inbound(crate::models::CreateInboundRequest {
+                node_id: node.id,
+                tag: "tt-dom".into(),
+                protocol: InboundProtocol::TrustTunnel,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    sni: Some("sni.example.com".into()),
+                    ech_config: Some(ech.config_base64.clone()),
+                    ech_private_key: Some(ech.private_key_base64.clone()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        let sudoku_ib = store
+            .create_inbound(crate::models::CreateInboundRequest {
+                node_id: node.id,
+                tag: "sudoku-off".into(),
+                protocol: InboundProtocol::Sudoku,
+                listen_ip: "0.0.0.0".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: crate::models::InboundParams {
+                    ech_config: Some(ech.config_base64),
+                    ech_private_key: Some(ech.private_key_base64),
+                    sudoku_httpmask_disable: true,
+                    sudoku_httpmask_mode: Some("stream".into()),
+                    sudoku_httpmask_tls: true,
+                    sudoku_httpmask_host: Some("cdn.example.com".into()),
+                    sudoku_httpmask_path_root: Some("mask".into()),
+                    sudoku_multiplex: Some("auto".into()),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+
+        // 统一真源：supports_ech() 为 false 的协议绝不导出 ECH
+        assert!(inbound_ech_b64(&tt_ib).is_some());
+        assert!(inbound_ech_b64(&sudoku_ib).is_none());
+
+        // public_host 为域名且与 sni 不同时：0x01=public_host, 0x03=custom_sni
+        let uri = encode_trusttunnel_deeplink(&node, &tt_ib, &user);
+        let raw_b64 = uri.strip_prefix("tt://?").unwrap();
+        let payload = URL_SAFE_NO_PAD.decode(raw_b64).unwrap();
+        let mut pos = 0usize;
+        let mut tlvs = std::collections::HashMap::new();
+        while pos < payload.len() {
+            let tag = read_quic_varint(&payload, &mut pos);
+            let len = read_quic_varint(&payload, &mut pos) as usize;
+            let val = payload[pos..pos + len].to_vec();
+            pos += len;
+            tlvs.insert(tag, val);
+        }
+        assert_eq!(
+            std::str::from_utf8(&tlvs[&0x01]).unwrap(),
+            "vpn.example.com"
+        );
+        assert_eq!(
+            std::str::from_utf8(&tlvs[&0x03]).unwrap(),
+            "sni.example.com"
+        );
+
+        // Sudoku httpmask.disable: true 仅输出 disable: true，且保留顶层 multiplex
+        let preview = build_user_preview(
+            &AppSettings::default(),
+            &user,
+            &[node],
+            &[tt_ib, sudoku_ib],
+            std::slice::from_ref(&user),
+        );
+        let sudoku_section = preview.clash_yaml.split("type: sudoku").nth(1).unwrap();
+        assert!(
+            sudoku_section
+                .contains("    httpmask:\n      disable: true\n    multiplex: \"auto\"\n")
+        );
+        assert!(!sudoku_section.contains("      mode:"));
+        assert!(!sudoku_section.contains("      tls:"));
+        assert!(!sudoku_section.contains("      host:"));
+        assert!(!sudoku_section.contains("      path-root:"));
     }
 }

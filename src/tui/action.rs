@@ -1017,7 +1017,15 @@ fn build_inbound_request<'a>(
     params.tls_cert_path = cert;
     params.tls_key_path = key;
     params.sni = sni.clone();
-    params.transport_type = transport_choice.map(str::to_owned);
+    if matches!(
+        protocol,
+        InboundProtocol::VlessReality
+            | InboundProtocol::VlessTls
+            | InboundProtocol::TrojanTls
+            | InboundProtocol::VmessWs
+    ) {
+        params.transport_type = transport_choice.map(str::to_owned);
+    }
     match protocol {
         InboundProtocol::VlessReality => {
             params.reality_target = sni.clone();
@@ -1063,8 +1071,23 @@ fn build_inbound_request<'a>(
         }
         InboundProtocol::Naive => {
             if let Some(raw) = extra {
-                let low = raw.trim().to_ascii_lowercase();
-                params.naive_h3 = matches!(low.as_str(), "h3" | "quic" | "true" | "1");
+                let tokens = tokenize_kv(&raw);
+                if tokens.len() > 1 {
+                    anyhow::bail!("Naive 参数格式无效: {raw}");
+                }
+                let tok = tokens[0].trim().to_ascii_lowercase();
+                if let Some((k, v)) = tok.split_once('=') {
+                    if k.trim() != "h3" {
+                        anyhow::bail!("Naive 不支持的参数键: {}", k.trim());
+                    }
+                    params.naive_h3 = parse_tui_bool(v.trim(), "h3")?;
+                } else if matches!(tok.as_str(), "h3" | "quic") {
+                    params.naive_h3 = true;
+                } else {
+                    params.naive_h3 = parse_tui_bool(&tok, "h3")?;
+                }
+            } else {
+                params.naive_h3 = false;
             }
         }
         InboundProtocol::ShadowTls => {
@@ -1073,39 +1096,156 @@ fn build_inbound_request<'a>(
         }
         InboundProtocol::DokodemoDoor => {
             if let Some(raw) = extra {
-                if let Some((host, port_str)) = raw.rsplit_once(':')
-                    && let Ok(p) = port_str.trim().parse::<u16>()
+                let trimmed = raw.trim();
+                if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+                    params.dokodemo_address = Some(sock.ip().to_string());
+                    params.dokodemo_port = Some(sock.port());
+                } else if let Some(rest) = trimmed.strip_prefix('[') {
+                    let (host, after) = rest.split_once(']').ok_or_else(|| {
+                        anyhow::anyhow!("Dokodemo-Door IPv6 地址缺少 ']': {trimmed}")
+                    })?;
+                    params.dokodemo_address = Some(host.trim().to_owned());
+                    if let Some(port_str) = after.strip_prefix(':') {
+                        let p = port_str.trim().parse::<u16>().map_err(|_| {
+                            anyhow::anyhow!("Dokodemo-Door 目标端口无效: {port_str}")
+                        })?;
+                        params.dokodemo_port = Some(p);
+                    } else if !after.trim().is_empty() {
+                        anyhow::bail!("Dokodemo-Door 地址格式无效: {trimmed}");
+                    }
+                } else if trimmed.parse::<std::net::IpAddr>().is_ok() {
+                    // 无端口的纯 IPv6/IPv4 地址，避免裸 rsplit_once(':') 误切分 IPv6
+                    params.dokodemo_address = Some(trimmed.to_owned());
+                } else if let Some((host, port_str)) = trimmed.rsplit_once(':')
+                    && !host.contains(':')
                 {
+                    let p = port_str
+                        .trim()
+                        .parse::<u16>()
+                        .map_err(|_| anyhow::anyhow!("Dokodemo-Door 目标端口无效: {port_str}"))?;
                     params.dokodemo_address = Some(host.trim().to_owned());
                     params.dokodemo_port = Some(p);
                 } else {
-                    params.dokodemo_address = Some(raw);
+                    params.dokodemo_address = Some(trimmed.to_owned());
                 }
             }
         }
         InboundProtocol::TrustTunnel => {
             if let Some(raw) = extra {
-                let low = raw.trim().to_ascii_lowercase();
-                params.tt_h3 = matches!(low.as_str(), "h3" | "h3=true" | "quic" | "true" | "1");
+                for tok in tokenize_kv(&raw) {
+                    if let Some((k, v)) = tok.split_once('=') {
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        match key.as_str() {
+                            "h3" => params.tt_h3 = parse_tui_bool(val, "h3")?,
+                            "idle" | "udp_idle" | "udp_idle_timeout_secs" => {
+                                if val.is_empty() {
+                                    params.tt_udp_idle_timeout_secs = None;
+                                } else {
+                                    let secs: u64 = val.parse().map_err(|_| {
+                                        anyhow::anyhow!(
+                                            "TrustTunnel idle 超时必须为正整数秒: {val}"
+                                        )
+                                    })?;
+                                    if secs == 0 {
+                                        anyhow::bail!("TrustTunnel idle 超时不得为 0");
+                                    }
+                                    params.tt_udp_idle_timeout_secs = Some(secs);
+                                }
+                            }
+                            other => anyhow::bail!("TrustTunnel 不支持的参数键: {other}"),
+                        }
+                    } else {
+                        let low = tok.trim().to_ascii_lowercase();
+                        match low.as_str() {
+                            "h3" | "quic" => params.tt_h3 = true,
+                            _ => params.tt_h3 = parse_tui_bool(&low, "h3")?,
+                        }
+                    }
+                }
             }
         }
         InboundProtocol::Sudoku => {
             if let Some(raw) = extra {
-                for tok in raw.split_whitespace() {
+                for tok in tokenize_kv(&raw) {
                     if let Some((k, v)) = tok.split_once('=') {
-                        let v = v.trim();
-                        if v.is_empty() {
-                            continue;
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim();
+                        match key.as_str() {
+                            "mode" | "httpmask" => {
+                                params.sudoku_httpmask_mode =
+                                    (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            "aead" => {
+                                params.sudoku_aead = (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            "table" => {
+                                params.sudoku_table_type =
+                                    (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            "custom" => {
+                                params.sudoku_custom_table =
+                                    (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            "pad" | "padding" => {
+                                if val.is_empty() {
+                                    params.sudoku_padding_min = None;
+                                    params.sudoku_padding_max = None;
+                                } else {
+                                    let (min_s, max_s) = val.split_once('-').ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "Sudoku pad 格式必须为 min-max（如 pad=10-30）: {val}"
+                                        )
+                                    })?;
+                                    let min: u8 = min_s.trim().parse().map_err(|_| {
+                                        anyhow::anyhow!("Sudoku padding_min 无效: {min_s}")
+                                    })?;
+                                    let max: u8 = max_s.trim().parse().map_err(|_| {
+                                        anyhow::anyhow!("Sudoku padding_max 无效: {max_s}")
+                                    })?;
+                                    if min > 100 || max > 100 || min > max {
+                                        anyhow::bail!(
+                                            "Sudoku pad 必须满足 0 <= min <= max <= 100: {val}"
+                                        );
+                                    }
+                                    params.sudoku_padding_min = Some(min);
+                                    params.sudoku_padding_max = Some(max);
+                                }
+                            }
+                            "pure" => {
+                                params.sudoku_pure_downlink = Some(parse_tui_bool(val, "pure")?);
+                            }
+                            "path" | "path_root" => {
+                                params.sudoku_httpmask_path_root =
+                                    (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            "tls" => {
+                                params.sudoku_httpmask_tls = parse_tui_bool(val, "tls")?;
+                            }
+                            "mux" | "multiplex" => {
+                                params.sudoku_multiplex = (!val.is_empty()
+                                    && !val.eq_ignore_ascii_case("off"))
+                                .then(|| val.to_owned());
+                            }
+                            "disable" => {
+                                params.sudoku_httpmask_disable = parse_tui_bool(val, "disable")?;
+                            }
+                            "key" => {
+                                params.sudoku_key = (!val.is_empty()).then(|| val.to_owned());
+                            }
+                            other => anyhow::bail!(
+                                "Sudoku 不支持的参数键: {other}（支持 mode/aead/table/custom/pad/pure/path/tls/mux/disable/key）"
+                            ),
                         }
-                        match k.trim().to_ascii_lowercase().as_str() {
-                            "mode" | "httpmask" => params.sudoku_httpmask_mode = Some(v.to_owned()),
-                            "aead" => params.sudoku_aead = Some(v.to_owned()),
-                            "table" => params.sudoku_table_type = Some(v.to_owned()),
-                            "key" => params.sudoku_key = Some(v.to_owned()),
-                            _ => {}
+                    } else {
+                        let low = tok.trim().to_ascii_lowercase();
+                        if matches!(low.as_str(), "legacy" | "stream" | "poll" | "auto" | "ws") {
+                            params.sudoku_httpmask_mode = Some(low);
+                        } else {
+                            anyhow::bail!(
+                                "Sudoku 无效参数片段: {tok}（应为 key=value 或合法模式）"
+                            );
                         }
-                    } else if !tok.is_empty() {
-                        params.sudoku_httpmask_mode = Some(tok.to_owned());
                     }
                 }
             }
@@ -1232,6 +1372,47 @@ fn assign_transport_path(params: &mut InboundParams, transport: Option<&str>, pa
     }
 }
 
+fn tokenize_kv(raw: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut iter = raw.split_whitespace();
+    while let Some(tok) = iter.next() {
+        if tok == "=" {
+            if let (Some(prev), Some(next)) = (out.last_mut(), iter.next()) {
+                prev.push('=');
+                prev.push_str(next);
+            } else {
+                out.push(tok.to_owned());
+            }
+        } else if tok.ends_with('=') {
+            let mut combined = tok.to_owned();
+            if let Some(next) = iter.next() {
+                combined.push_str(next);
+            }
+            out.push(combined);
+        } else if let Some(rest) = tok.strip_prefix('=') {
+            if let Some(prev) = out.last_mut() {
+                prev.push('=');
+                prev.push_str(rest);
+            } else {
+                out.push(tok.to_owned());
+            }
+        } else {
+            out.push(tok.to_owned());
+        }
+    }
+    out
+}
+
+fn parse_tui_bool(raw: &str, field: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Ok(true),
+        "false" | "0" | "off" | "no" => Ok(false),
+        other => {
+            anyhow::bail!("{field} 参数值无效: {other:?}（支持 true/false/1/0/on/off/yes/no）")
+        }
+    }
+}
+
 fn parse_groups(raw: &str) -> Vec<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "*" {
@@ -1242,4 +1423,161 @@ fn parse_groups(raw: &str) -> Vec<String> {
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty() && s != "*")
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_with_extra(
+        protocol: InboundProtocol,
+        transport_choice: Option<&str>,
+        extra: &str,
+        base_params: InboundParams,
+    ) -> Result<CreateInboundRequest> {
+        let fields = ["test-in", "8443", "", "", "", "", extra, "", "", "", ""];
+        build_inbound_request(
+            1,
+            protocol,
+            transport_choice,
+            "0.0.0.0",
+            true,
+            base_params,
+            |idx| fields.get(idx).copied().unwrap_or(""),
+        )
+    }
+
+    #[test]
+    fn dokodemo_parses_ipv6_and_host_port_safely() {
+        let req = build_with_extra(
+            InboundProtocol::DokodemoDoor,
+            None,
+            "[2001:db8::1]:80",
+            InboundParams::default(),
+        )
+        .unwrap();
+        assert_eq!(req.params.dokodemo_address.as_deref(), Some("2001:db8::1"));
+        assert_eq!(req.params.dokodemo_port, Some(80));
+
+        // 无端口纯 IPv6 不得误切分为 host="2001:db8:" port=1
+        let req = build_with_extra(
+            InboundProtocol::DokodemoDoor,
+            None,
+            "2001:db8::1",
+            InboundParams::default(),
+        )
+        .unwrap();
+        assert_eq!(req.params.dokodemo_address.as_deref(), Some("2001:db8::1"));
+        assert_eq!(req.params.dokodemo_port, None);
+
+        let req = build_with_extra(
+            InboundProtocol::DokodemoDoor,
+            None,
+            "backend.internal:443",
+            InboundParams::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            req.params.dokodemo_address.as_deref(),
+            Some("backend.internal")
+        );
+        assert_eq!(req.params.dokodemo_port, Some(443));
+    }
+
+    #[test]
+    fn sudoku_parses_kv_tokens_and_rejects_unknown_keys() {
+        let req = build_with_extra(
+            InboundProtocol::Sudoku,
+            Some("ws"),
+            "mode = stream aead=aes-128-gcm table=prefer_ascii custom=xpxvvpvv pad=10-30 pure=false path=cdn_mask tls=true mux=auto disable=false key=my-key",
+            InboundParams::default(),
+        )
+        .unwrap();
+        let p = &req.params;
+        // 非传输协议不得被无条件覆写 transport_type
+        assert_eq!(p.transport_type, None);
+        assert_eq!(p.sudoku_httpmask_mode.as_deref(), Some("stream"));
+        assert_eq!(p.sudoku_aead.as_deref(), Some("aes-128-gcm"));
+        assert_eq!(p.sudoku_table_type.as_deref(), Some("prefer_ascii"));
+        assert_eq!(p.sudoku_custom_table.as_deref(), Some("xpxvvpvv"));
+        assert_eq!(p.sudoku_padding_min, Some(10));
+        assert_eq!(p.sudoku_padding_max, Some(30));
+        assert_eq!(p.sudoku_pure_downlink, Some(false));
+        assert_eq!(p.sudoku_httpmask_path_root.as_deref(), Some("cdn_mask"));
+        assert!(p.sudoku_httpmask_tls);
+        assert_eq!(p.sudoku_multiplex.as_deref(), Some("auto"));
+        assert!(!p.sudoku_httpmask_disable);
+        assert_eq!(p.sudoku_key.as_deref(), Some("my-key"));
+
+        // 未知键与无效片段均应报错
+        assert!(
+            build_with_extra(
+                InboundProtocol::Sudoku,
+                None,
+                "mode=stream bogus=1",
+                InboundParams::default()
+            )
+            .is_err()
+        );
+        assert!(
+            build_with_extra(
+                InboundProtocol::Sudoku,
+                None,
+                "not_a_mode",
+                InboundParams::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn trusttunnel_and_naive_parse_bool_and_idle_strictly() {
+        let req = build_with_extra(
+            InboundProtocol::TrustTunnel,
+            Some("grpc"),
+            "h3=on idle=90",
+            InboundParams::default(),
+        )
+        .unwrap();
+        assert_eq!(req.params.transport_type, None);
+        assert!(req.params.tt_h3);
+        assert_eq!(req.params.tt_udp_idle_timeout_secs, Some(90));
+
+        assert!(
+            build_with_extra(
+                InboundProtocol::TrustTunnel,
+                None,
+                "h3=maybe",
+                InboundParams::default()
+            )
+            .is_err()
+        );
+        assert!(
+            build_with_extra(
+                InboundProtocol::TrustTunnel,
+                None,
+                "idle=0",
+                InboundParams::default()
+            )
+            .is_err()
+        );
+
+        let req = build_with_extra(
+            InboundProtocol::Naive,
+            None,
+            "h3=yes",
+            InboundParams::default(),
+        )
+        .unwrap();
+        assert!(req.params.naive_h3);
+        assert!(
+            build_with_extra(
+                InboundProtocol::Naive,
+                None,
+                "h3=invalid",
+                InboundParams::default()
+            )
+            .is_err()
+        );
+    }
 }

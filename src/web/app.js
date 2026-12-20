@@ -1947,8 +1947,8 @@
               <label class="field"><span>自定义表 custom_table（8位 x/p/v）</span><input type="text" name="sudoku_custom_table" value="${esc(p.sudoku_custom_table || "")}" placeholder="xpxvvpvv"></label>
             </div>
             <div class="field-row-3">
-              <label class="field"><span>Padding Min</span><input type="number" name="sudoku_padding_min" min="0" max="255" value="${p.sudoku_padding_min ?? ""}" placeholder="10"></label>
-              <label class="field"><span>Padding Max</span><input type="number" name="sudoku_padding_max" min="0" max="255" value="${p.sudoku_padding_max ?? ""}" placeholder="30"></label>
+              <label class="field"><span>Padding Min</span><input type="number" name="sudoku_padding_min" min="0" max="100" value="${p.sudoku_padding_min ?? ""}" placeholder="10"></label>
+              <label class="field"><span>Padding Max</span><input type="number" name="sudoku_padding_max" min="0" max="100" value="${p.sudoku_padding_max ?? ""}" placeholder="30"></label>
               <label class="field">
                 <span>Pure Downlink</span>
                 <select name="sudoku_pure_downlink">
@@ -1985,7 +1985,7 @@
           </div>
 
           <details class="details-box">
-            <summary>Fallbacks 回落配置 JSON（VLESS / Trojan / AnyTLS 伪装站点回落）</summary>
+            <summary>Fallbacks 回落配置 JSON（VLESS / Trojan / AnyTLS / Sudoku 伪装站点回落）</summary>
             <div style="margin-top:10px;">
               <textarea name="fallbacks" rows="4" placeholder='[{"dest":"127.0.0.1:8088"}]'>${esc(p.fallbacks && p.fallbacks.length ? JSON.stringify(p.fallbacks, null, 2) : "")}</textarea>
             </div>
@@ -2013,6 +2013,20 @@
         };
         protoSel.addEventListener("change", syncSections);
         syncSections();
+
+        const hmDisableEl = form.elements.sudoku_httpmask_disable;
+        const syncSudokuHttpmask = () => {
+          const disabled = Boolean(hmDisableEl?.checked);
+          ["sudoku_httpmask_mode", "sudoku_httpmask_path_root", "sudoku_httpmask_host", "sudoku_httpmask_tls"].forEach((name) => {
+            const el = form.elements[name];
+            if (!el) return;
+            el.disabled = disabled;
+            const wrapper = el.closest(".field, .check-line");
+            if (wrapper) wrapper.style.opacity = disabled ? "0.45" : "";
+          });
+        };
+        if (hmDisableEl) hmDisableEl.addEventListener("change", syncSudokuHttpmask);
+        syncSudokuHttpmask();
 
         $("#ib-keygen-btn", body).addEventListener("click", async () => {
           const btn = $("#ib-keygen-btn", body);
@@ -2079,15 +2093,49 @@
           try {
             const fd = new FormData(form);
             const proto = String(fd.get("protocol"));
-            // Clone existing params so untouched fields are preserved on edit
-            const params = JSON.parse(JSON.stringify(p || {}));
+            const protoChanged = isEdit && ib.protocol !== proto;
+            const TLS_PROTOS = ["vless_tls", "trojan_tls", "hysteria2", "tuic", "anytls", "vmess_ws", "naive", "http", "mixed", "trusttunnel", "sudoku"];
+            const TRANSPORT_PROTOS = ["vless_reality", "vless_tls", "trojan_tls", "vmess_ws"];
+            const ECH_KEYS = ["ech_public_name", "ech_rotate_days", "ech_config", "ech_private_key", "ech_previous_config", "ech_previous_private_key", "ech_rotated_at_ms"];
+            const KTLS_KEYS = ["tls_kernel_tx", "tls_kernel_rx"];
+            const TRANSPORT_KEYS = [
+              "transport_type", "vless_flow", "vless_decryption", "vless_encryption",
+              "xudp", "packetaddr", "allow_insecure_transport",
+              "ws_path", "ws_host", "grpc_path", "grpc_multi_path",
+              "xhttp_path", "xhttp_host", "xhttp_mode", "xhttp_h3",
+              "httpupgrade_path", "httpupgrade_host",
+              "kcp_mtu", "kcp_tti", "kcp_seed", "kcp_header",
+              "http_path", "http_hosts",
+            ];
+            const TLS_COMMON_KEYS = ["tls_cert_path", "tls_key_path", "sni", "allow_insecure"];
+
+            // 切换协议时以干净对象重建，仅保留对新协议仍有意义的通用字段，避免旧协议脏键残留
+            let params;
+            if (protoChanged) {
+              params = {};
+              const keepKeys = TLS_PROTOS.includes(proto)
+                ? ["proxy_protocol_trusted", "fallbacks", ...TLS_COMMON_KEYS]
+                : ["proxy_protocol_trusted", "fallbacks"];
+              for (const k of keepKeys) {
+                if (p && p[k] !== undefined) params[k] = JSON.parse(JSON.stringify(p[k]));
+              }
+            } else {
+              params = JSON.parse(JSON.stringify(p || {}));
+            }
+            if (!PROTO_MAP[proto]?.ech) ECH_KEYS.forEach((k) => delete params[k]);
+            if (!PROTO_MAP[proto]?.ktls) KTLS_KEYS.forEach((k) => delete params[k]);
+            if (!TRANSPORT_PROTOS.includes(proto)) TRANSPORT_KEYS.forEach((k) => delete params[k]);
+            if (!TLS_PROTOS.includes(proto)) TLS_COMMON_KEYS.forEach((k) => delete params[k]);
+
             const strOpt = (key) => {
               const v = String(fd.get(key) || "").trim();
               return v ? v : undefined;
             };
             const numOpt = (key) => {
               const v = String(fd.get(key) || "").trim();
-              return v === "" ? undefined : Number(v);
+              if (v === "") return undefined;
+              const n = Number(v);
+              return Number.isFinite(n) ? n : undefined;
             };
             const setOrDel = (k, val) => {
               if (val === undefined || val === null || val === "") delete params[k];
@@ -2126,8 +2174,8 @@
                 params.tls_kernel_tx = fd.get("tls_kernel_tx") === "on";
                 params.tls_kernel_rx = fd.get("tls_kernel_rx") === "on";
               } else {
-                params.tls_kernel_tx = false;
-                params.tls_kernel_rx = false;
+                delete params.tls_kernel_tx;
+                delete params.tls_kernel_rx;
               }
               if (PROTO_MAP[proto]?.ech) {
                 const echPub = strOpt("ech_public_name");
@@ -2269,25 +2317,64 @@
               setOrDel("dokodemo_port", numOpt("dokodemo_port"));
               setOrDel("dokodemo_network", strOpt("dokodemo_network"));
             } else if (proto === "trusttunnel") {
+              const ttIdle = numOpt("tt_udp_idle_timeout_secs");
+              if (ttIdle !== undefined && ttIdle <= 0) {
+                throw new Error("TrustTunnel UDP 空闲超时必须大于 0 秒");
+              }
               params.tt_h3 = fd.get("tt_h3") === "on";
-              setOrDel("tt_udp_idle_timeout_secs", numOpt("tt_udp_idle_timeout_secs"));
+              setOrDel("tt_udp_idle_timeout_secs", ttIdle);
             } else if (proto === "sudoku") {
+              const padMin = numOpt("sudoku_padding_min");
+              const padMax = numOpt("sudoku_padding_max");
+              const effMin = padMin ?? 10;
+              const effMax = padMax ?? 30;
+              if (effMin < 0 || effMin > 100 || effMax < 0 || effMax > 100 || effMin > effMax) {
+                throw new Error(`Sudoku Padding 必须满足 0 <= min <= max <= 100（当前生效 ${effMin}..=${effMax}）`);
+              }
+              const customTable = strOpt("sudoku_custom_table");
+              if (customTable) {
+                const cleaned = customTable.replace(/\s+/g, "").toLowerCase();
+                if (cleaned.length !== 8 || /[^xpv]/.test(cleaned)) {
+                  throw new Error("Sudoku custom_table 必须是恰好 8 个字符且仅含 x/p/v");
+                }
+                const cntX = (cleaned.match(/x/g) || []).length;
+                const cntP = (cleaned.match(/p/g) || []).length;
+                const cntV = (cleaned.match(/v/g) || []).length;
+                if (cntX !== 2 || cntP !== 2 || cntV !== 4) {
+                  throw new Error("Sudoku custom_table 必须恰好包含 2 个 x、2 个 p 和 4 个 v");
+                }
+              }
+              const hmDisable = fd.get("sudoku_httpmask_disable") === "on";
+              const pathRoot = strOpt("sudoku_httpmask_path_root");
+              if (!hmDisable && pathRoot) {
+                const trimmed = pathRoot.replace(/^\/+|\/+$/g, "");
+                if (trimmed && !/^[A-Za-z0-9_-]+$/.test(trimmed)) {
+                  throw new Error("Sudoku HTTPMask Path Root 必须是仅含 [A-Za-z0-9_-] 的单段路径（不能包含 /）");
+                }
+              }
               setOrDel("sudoku_key", strOpt("sudoku_key"));
               setOrDel("sudoku_client_key", strOpt("sudoku_client_key"));
               setOrDel("sudoku_aead", strOpt("sudoku_aead"));
               setOrDel("sudoku_table_type", strOpt("sudoku_table_type"));
-              setOrDel("sudoku_custom_table", strOpt("sudoku_custom_table"));
-              setOrDel("sudoku_padding_min", numOpt("sudoku_padding_min"));
-              setOrDel("sudoku_padding_max", numOpt("sudoku_padding_max"));
+              setOrDel("sudoku_custom_table", customTable);
+              setOrDel("sudoku_padding_min", padMin);
+              setOrDel("sudoku_padding_max", padMax);
               const pureRaw = strOpt("sudoku_pure_downlink");
               if (pureRaw === "true") params.sudoku_pure_downlink = true;
               else if (pureRaw === "false") params.sudoku_pure_downlink = false;
               else delete params.sudoku_pure_downlink;
-              setOrDel("sudoku_httpmask_mode", strOpt("sudoku_httpmask_mode"));
-              params.sudoku_httpmask_disable = fd.get("sudoku_httpmask_disable") === "on";
-              setOrDel("sudoku_httpmask_path_root", strOpt("sudoku_httpmask_path_root"));
-              params.sudoku_httpmask_tls = fd.get("sudoku_httpmask_tls") === "on";
-              setOrDel("sudoku_httpmask_host", strOpt("sudoku_httpmask_host"));
+              params.sudoku_httpmask_disable = hmDisable;
+              if (!hmDisable) {
+                setOrDel("sudoku_httpmask_mode", strOpt("sudoku_httpmask_mode"));
+                setOrDel("sudoku_httpmask_path_root", pathRoot);
+                params.sudoku_httpmask_tls = fd.get("sudoku_httpmask_tls") === "on";
+                setOrDel("sudoku_httpmask_host", strOpt("sudoku_httpmask_host"));
+              } else if (protoChanged) {
+                delete params.sudoku_httpmask_mode;
+                delete params.sudoku_httpmask_path_root;
+                params.sudoku_httpmask_tls = false;
+                delete params.sudoku_httpmask_host;
+              }
               const mux = strOpt("sudoku_multiplex");
               if (mux && mux !== "off") params.sudoku_multiplex = mux;
               else delete params.sudoku_multiplex;

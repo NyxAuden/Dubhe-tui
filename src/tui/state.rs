@@ -644,12 +644,12 @@ pub fn protocol_defaults(
             "",
             "转发目标 host:port（如 127.0.0.1:80）",
         ),
-        InboundProtocol::TrustTunnel => ("tt-in", "443", "example.com", "H3=开 (h3=true/false)"),
+        InboundProtocol::TrustTunnel => ("tt-in", "443", "example.com", "h3=true/false idle=120"),
         InboundProtocol::Sudoku => (
             "sudoku-in",
             "8443",
             "",
-            "mode=legacy aead=chacha20-poly1305 table=prefer_entropy",
+            "mode=legacy aead=chacha20-poly1305 table=prefer_entropy [custom= pad= pure= path= tls= mux= disable=]",
         ),
     }
 }
@@ -1533,17 +1533,24 @@ impl AppState {
             InboundProtocol::ShadowTls => inb.params.shadowtls_detour.clone().unwrap_or_default(),
             InboundProtocol::DokodemoDoor => {
                 match (&inb.params.dokodemo_address, inb.params.dokodemo_port) {
+                    (Some(a), Some(p)) if a.contains(':') && !a.starts_with('[') => {
+                        format!("[{a}]:{p}")
+                    }
                     (Some(a), Some(p)) => format!("{a}:{p}"),
                     (Some(a), None) => a.clone(),
                     _ => String::new(),
                 }
             }
             InboundProtocol::TrustTunnel => {
-                if inb.params.tt_h3 {
+                let mut parts = vec![if inb.params.tt_h3 {
                     "h3=true".to_owned()
                 } else {
                     "h3=false".to_owned()
+                }];
+                if let Some(idle) = inb.params.tt_udp_idle_timeout_secs.filter(|s| *s > 0) {
+                    parts.push(format!("idle={idle}"));
                 }
+                parts.join(" ")
             }
             InboundProtocol::Sudoku => {
                 let mut parts = Vec::new();
@@ -1565,6 +1572,46 @@ impl AppState {
                     .filter(|s| !s.is_empty())
                 {
                     parts.push(format!("table={t}"));
+                }
+                if let Some(c) = inb
+                    .params
+                    .sudoku_custom_table
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("custom={c}"));
+                }
+                if inb.params.sudoku_padding_min.is_some()
+                    || inb.params.sudoku_padding_max.is_some()
+                {
+                    let min = inb.params.sudoku_padding_min.unwrap_or(10);
+                    let max = inb.params.sudoku_padding_max.unwrap_or(30);
+                    parts.push(format!("pad={min}-{max}"));
+                }
+                if inb.params.sudoku_pure_downlink == Some(false) {
+                    parts.push("pure=false".to_owned());
+                }
+                if let Some(path) = inb
+                    .params
+                    .sudoku_httpmask_path_root
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(format!("path={path}"));
+                }
+                if inb.params.sudoku_httpmask_tls {
+                    parts.push("tls=true".to_owned());
+                }
+                if inb.params.sudoku_httpmask_disable {
+                    parts.push("disable=true".to_owned());
+                }
+                if let Some(mux) = inb
+                    .params
+                    .sudoku_multiplex
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
+                {
+                    parts.push(format!("mux={mux}"));
                 }
                 parts.join(" ")
             }
