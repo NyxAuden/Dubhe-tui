@@ -120,4 +120,39 @@ mod tests {
         assert!(normalize_web_secret_path("p/../abcdef12").is_err());
         assert!(normalize_web_secret_path("p//abcdef1234").is_err());
     }
+
+    #[test]
+    fn app_js_uses_protocol_metadata_and_csp_safe_markup() {
+        assert!(APP_JS.contains("const API_BASE = \"./api/v1\";"));
+        assert!(APP_JS.contains("apiFetch(\"/meta/protocols\")"));
+        assert!(!APP_JS.contains("19 种代理协议"));
+        assert!(!APP_JS.contains("TLS_PROTOS"));
+        assert!(!APP_JS.contains("TRANSPORT_PROTOS"));
+        for cap in ["tls", "ech", "ktls", "transport", "fallbacks"] {
+            assert!(
+                APP_JS.contains(&format!("data-cap=\"{cap}\"")),
+                "missing data-cap={cap}"
+            );
+        }
+        // Only single-protocol sections may use data-protos
+        for (idx, _) in APP_JS.match_indices("data-protos=\"") {
+            let rest = &APP_JS[idx + "data-protos=\"".len()..];
+            let end = rest.find('"').expect("unterminated data-protos attribute");
+            assert!(
+                !rest[..end].contains(','),
+                "multi-protocol data-protos found: {}",
+                &rest[..end]
+            );
+        }
+        for bad in ["onclick=", "onchange=", "oninput=", "onsubmit="] {
+            assert!(
+                !APP_JS.contains(bad),
+                "inline handler found in app.js: {bad}"
+            );
+            assert!(
+                !INDEX_HTML.contains(bad),
+                "inline handler found in index.html: {bad}"
+            );
+        }
+    }
 }

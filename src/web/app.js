@@ -6,34 +6,90 @@
   const POLL_INTERVAL_MS = 10000;
   const LOG_POLL_INTERVAL_MS = 4000;
 
-  const PROTOCOLS = [
-    { value: "vless_reality", label: "VLESS+REALITY", ech: false, ktls: false },
-    { value: "vless_tls", label: "VLESS+TLS", ech: true, ktls: true },
-    { value: "trojan_tls", label: "Trojan+TLS", ech: true, ktls: true },
-    { value: "hysteria2", label: "Hysteria2", ech: true, ktls: false },
-    { value: "tuic", label: "TUIC v5", ech: true, ktls: false },
-    { value: "anytls", label: "AnyTLS", ech: true, ktls: true },
-    { value: "nw3", label: "NW3 (Nowhere)", ech: false, ktls: false },
-    { value: "shadowsocks", label: "Shadowsocks", ech: false, ktls: false },
-    { value: "wireguard", label: "WireGuard / AWG", ech: false, ktls: false },
-    { value: "vmess_ws", label: "VMess", ech: true, ktls: true },
-    { value: "snell", label: "Snell v4/v5/v6", ech: false, ktls: false },
-    { value: "naive", label: "NaiveProxy", ech: true, ktls: true },
-    { value: "shadowtls", label: "ShadowTLS v3", ech: false, ktls: false },
-    { value: "socks5", label: "SOCKS5", ech: false, ktls: false },
-    { value: "http", label: "HTTP", ech: true, ktls: true },
-    { value: "mixed", label: "Mixed", ech: true, ktls: true },
-    { value: "dokodemo_door", label: "Dokodemo-Door", ech: false, ktls: false },
-    { value: "trusttunnel", label: "TrustTunnel", ech: true, ktls: true },
-    { value: "sudoku", label: "Sudoku", ech: false, ktls: false },
+  const FALLBACK_PROTOCOLS = [
+    { id: "vless_reality", label: "VLESS+REALITY", default_tag: "reality-443", default_port: 443, default_sni: "auto", extra_hint: "REALITY 密钥与 ShortID 留空自动生成；目标填 auto 自动实测最近站点", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
+    { id: "vless_tls", label: "VLESS+TLS", default_tag: "vless-tls", default_port: 443, default_sni: "example.com", extra_hint: "可选 WS 路径（如 /vless），留空走 Vision TCP", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
+    { id: "trojan_tls", label: "Trojan+TLS", default_tag: "trojan-443", default_port: 443, default_sni: "example.com", extra_hint: "无需额外参数", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
+    { id: "hysteria2", label: "Hysteria2", default_tag: "hy2-8443", default_port: 8443, default_sni: "example.com", extra_hint: "可选 Salamander 混淆密码（留空不混淆）", tls_mode: "required", supports_ech: true, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: true },
+    { id: "tuic", label: "TUIC v5", default_tag: "tuic-8443", default_port: 8443, default_sni: "example.com", extra_hint: "拥塞控制（默认 bbr）", tls_mode: "required", supports_ech: true, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
+    { id: "shadowsocks", label: "Shadowsocks", default_tag: "ss2022-8388", default_port: 8388, default_sni: "", extra_hint: "加密方式（默认 2022-blake3-aes-128-gcm）", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
+    { id: "wireguard", label: "WireGuard", default_tag: "wg-51820", default_port: 51820, default_sni: "", extra_hint: "服务端内网子网 CIDR（默认 10.88.0.1/24）", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: false, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
+    { id: "anytls", label: "AnyTLS", default_tag: "anytls-9443", default_port: 9443, default_sni: "example.com", extra_hint: "无需额外参数", tls_mode: "required", supports_ech: true, supports_ktls: true, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: true },
+    { id: "vmess_ws", label: "VMess", default_tag: "vmess-ws", default_port: 10086, default_sni: "example.com", extra_hint: "传输路径（默认 /ws，可切 grpc/xhttp 等）", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: false },
+    { id: "nw3", label: "NW3 (Nowhere)", default_tag: "nw3-8443", default_port: 8443, default_sni: "", extra_hint: "默认 full:chacha（兼容 Anywhere），配 TLS 证书启用 CA 校验，密钥自动生成", tls_mode: "optional", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: false, supports_singbox: false, supports_xray: false, supports_anywhere: true },
+    { id: "snell", label: "Snell v4/v5/v6", default_tag: "snell-6160", default_port: 6160, default_sni: "", extra_hint: "版本:模式（如 6:default / 5:tls / 4:http），PSK 自动生成", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: false, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
+    { id: "naive", label: "NaiveProxy", default_tag: "naive-8443", default_port: 8443, default_sni: "example.com", extra_hint: "填 h3 启用 HTTP/3 QUIC，留空走 HTTP/2", tls_mode: "required", supports_ech: true, supports_ktls: true, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: false, supports_singbox: true, supports_xray: false, supports_anywhere: false },
+    { id: "shadowtls", label: "ShadowTLS v3", default_tag: "shadowtls-443", default_port: 443, default_sni: "auto", extra_hint: "必填：同节点后端 detour 入站 Tag（如 ss2022-8388）；目标填 auto 自动优选", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: false, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
+    { id: "socks5", label: "SOCKS5", default_tag: "socks5-1080", default_port: 1080, default_sni: "", extra_hint: "无需额外参数", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: false },
+    { id: "http", label: "HTTP", default_tag: "http-8081", default_port: 8081, default_sni: "", extra_hint: "无需额外参数", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: false },
+    { id: "mixed", label: "Mixed", default_tag: "mixed-1080", default_port: 1080, default_sni: "", extra_hint: "SOCKS5+HTTP 混合入站（可选填证书开启 TLS）", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: false },
+    { id: "dokodemo_door", label: "Dokodemo-Door", default_tag: "doko-12345", default_port: 12345, default_sni: "", extra_hint: "转发目标 host:port（如 127.0.0.1:80）", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: false, supports_clash: false, supports_singbox: false, supports_xray: false, supports_anywhere: false },
+    { id: "trusttunnel", label: "TrustTunnel", default_tag: "tt-in", default_port: 443, default_sni: "example.com", extra_hint: "h3=true/false idle=120", tls_mode: "required", supports_ech: true, supports_ktls: true, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: false, supports_xray: false, supports_anywhere: false },
+    { id: "sudoku", label: "Sudoku", default_tag: "sudoku-in", default_port: 8443, default_sni: "", extra_hint: "mode=legacy aead=chacha20-poly1305 table=prefer_entropy [custom= pad= pure= path= tls= mux= disable=]", tls_mode: "optional", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: false, supports_clash: true, supports_singbox: false, supports_xray: false, supports_anywhere: false },
   ];
 
-  const PROTO_MAP = Object.fromEntries(PROTOCOLS.map((p) => [p.value, p]));
+  let PROTOCOLS = FALLBACK_PROTOCOLS.slice();
+  let PROTO_MAP = Object.fromEntries(PROTOCOLS.map((p) => [p.id, p]));
+  let protocolsLoaded = false;
+
+  function getProtoSpec(proto) {
+    return PROTO_MAP[proto] || null;
+  }
+
+  function protoSupports(proto, cap) {
+    const spec = getProtoSpec(proto);
+    if (!spec) return false;
+    switch (cap) {
+      case "tls":
+        return spec.tls_mode !== "none";
+      case "ech":
+        return Boolean(spec.supports_ech);
+      case "ktls":
+        return Boolean(spec.supports_ktls);
+      case "transport":
+        return Boolean(spec.supports_transport);
+      case "fallbacks":
+        return Boolean(spec.supports_fallbacks);
+      case "proxy_protocol":
+        return Boolean(spec.supports_proxy_protocol);
+      default:
+        return false;
+    }
+  }
+
+  function applyProtocolSpecs(specs) {
+    if (!Array.isArray(specs) || specs.length === 0) return false;
+    const valid = specs.filter((s) => s && typeof s.id === "string" && s.id.trim());
+    if (valid.length === 0) return false;
+    PROTOCOLS = valid.slice();
+    PROTO_MAP = Object.fromEntries(PROTOCOLS.map((p) => [p.id, p]));
+    protocolsLoaded = true;
+    const descEl = $("#page-desc");
+    if (descEl && state.tab === "inbounds") {
+      descEl.textContent = TAB_META.inbounds.desc;
+    }
+    return true;
+  }
+
+  async function ensureProtocolMeta() {
+    if (protocolsLoaded || !state.authenticated) return;
+    try {
+      const specs = await apiFetch("/meta/protocols");
+      applyProtocolSpecs(specs);
+    } catch {
+      // 保留内置兜底元信息，下次刷新时重试
+    }
+  }
 
   const TAB_META = {
     dashboard: { title: "总览仪表盘", desc: "实时运行态、流量趋势与安全审计" },
     nodes: { title: "节点管理", desc: "节点健康监测、配置预览、实时日志、部署回滚与 REALITY 探测" },
-    inbounds: { title: "入站协议", desc: "19 种代理协议入站管理、一键密钥生成与 ECH 平滑轮换" },
+    inbounds: {
+      title: "入站协议",
+      get desc() {
+        return `${PROTOCOLS.length} 种代理协议入站管理、一键密钥生成与 ECH 平滑轮换`;
+      },
+    },
     users: { title: "用户与订阅", desc: "流量配额、到期续期、批量操作与多客户端订阅二维码中心" },
     connections: { title: "实时连接", desc: "跨节点活跃代理会话观测与强制断开控制" },
     settings: { title: "系统与审计", desc: "全局参数、TLS 证书巡检、在线热备与访问审计日志" },
@@ -370,6 +426,7 @@
 
   function handleLoggedOut(msg = "") {
     state.authenticated = false;
+    protocolsLoaded = false;
     stopPolling();
     closeModal();
     showLoginView(msg);
@@ -462,7 +519,7 @@
     if (!state.authenticated || state.isRefreshing) return;
     state.isRefreshing = true;
     try {
-      const ov = await apiFetch("/overview");
+      const [ov] = await Promise.all([apiFetch("/overview"), ensureProtocolMeta()]);
       state.overview = ov;
       if (state.dailyDays === 7) {
         state.dailySeries = ov.daily_traffic || [];
@@ -1591,7 +1648,9 @@
                     ${filtered
                       .map((ib) => {
                         const node = nodeMap[ib.node_id];
-                        const pmeta = PROTO_MAP[ib.protocol] || { label: ib.protocol, ech: false };
+                        const pmeta = getProtoSpec(ib.protocol);
+                        const protoLabel = pmeta?.label || ib.protocol;
+                        const canEch = Boolean(pmeta?.supports_ech);
                         return `
                         <tr>
                           <td>
@@ -1602,7 +1661,7 @@
                             </div>
                           </td>
                           <td>${esc(node ? node.name : `#${ib.node_id}`)}</td>
-                          <td><span class="badge badge-accent">${esc(pmeta.label)}</span></td>
+                          <td><span class="badge badge-accent">${esc(protoLabel)}</span></td>
                           <td class="mono">
                             ${esc(ib.listen_ip)}:${ib.listen_port}
                             ${ib.public_port && ib.public_port !== ib.listen_port ? `<div class="muted" style="font-size:11.5px;">公网 :${ib.public_port}</div>` : ""}
@@ -1611,7 +1670,7 @@
                           <td>
                             <div class="row-actions">
                               <button type="button" class="btn btn-ghost btn-xs" data-action="inbound-toggle" data-id="${ib.id}">${ib.enabled ? "停用" : "启用"}</button>
-                              ${pmeta.ech ? `<button type="button" class="btn btn-ghost btn-xs" data-action="inbound-rotate-ech" data-id="${ib.id}">轮换ECH</button>` : ""}
+                              ${canEch ? `<button type="button" class="btn btn-ghost btn-xs" data-action="inbound-rotate-ech" data-id="${ib.id}">轮换ECH</button>` : ""}
                               <button type="button" class="btn btn-ghost btn-xs" data-action="inbound-edit" data-id="${ib.id}">编辑</button>
                               <button type="button" class="btn btn-danger btn-xs" data-action="inbound-delete" data-id="${ib.id}">删除</button>
                             </div>
@@ -1634,17 +1693,23 @@
       return;
     }
     const isEdit = Boolean(existing);
+    const defaultProto = "vless_reality";
+    const defaultSpec = getProtoSpec(defaultProto);
     const ib = existing || {
       node_id: nodes[0].id,
       tag: "",
-      protocol: "vless_reality",
+      protocol: defaultProto,
       listen_ip: "0.0.0.0",
-      listen_port: 443,
+      listen_port: defaultSpec?.default_port || 443,
       public_port: null,
       enabled: true,
       params: {},
     };
     const p = ib.params || {};
+    const curSpec = getProtoSpec(ib.protocol);
+    const fallbackProtoLabels = PROTOCOLS.filter((pr) => pr.supports_fallbacks)
+      .map((pr) => pr.label)
+      .join(" / ");
 
     openModal({
       title: isEdit ? `编辑入站 · ${ib.tag}` : "新建协议入站",
@@ -1652,7 +1717,7 @@
       bodyHtml: `
         <form id="inbound-form" class="stack-md">
           <div class="toolbar">
-            <span class="muted" style="font-size:12.5px;">根据所选协议动态展示参数；点击右侧按钮一键生成加密密钥对</span>
+            <span class="muted" id="ib-proto-hint" style="font-size:12.5px;">根据所选协议动态展示参数；点击右侧按钮一键生成加密密钥对</span>
             <button type="button" class="btn btn-secondary btn-xs" id="ib-keygen-btn">⚡ 一键生成密钥</button>
           </div>
 
@@ -1665,12 +1730,12 @@
             </label>
             <label class="field">
               <span>入站 Tag *</span>
-              <input type="text" name="tag" value="${esc(ib.tag)}" placeholder="例如 vless-reality-01" required>
+              <input type="text" name="tag" value="${esc(ib.tag)}" placeholder="${esc(curSpec?.default_tag || "例如 reality-443")}" required>
             </label>
             <label class="field">
               <span>入站协议 *</span>
               <select name="protocol" id="ib-proto-select">
-                ${PROTOCOLS.map((pr) => `<option value="${pr.value}" ${pr.value === ib.protocol ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
+                ${PROTOCOLS.map((pr) => `<option value="${esc(pr.id)}" ${pr.id === ib.protocol ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
               </select>
             </label>
           </div>
@@ -1715,8 +1780,8 @@
           </div>
 
           <!-- TLS / kTLS / ECH -->
-          <div class="proto-sec stack-md" data-protos="vless_tls,trojan_tls,hysteria2,tuic,anytls,vmess_ws,naive,http,mixed,trusttunnel,sudoku">
-            <hr class="divider"><div class="section-label">TLS 证书、kTLS 卸载与 RFC 9849 ECH（Sudoku 证书可选）</div>
+          <div class="stack-md" data-cap="tls">
+            <hr class="divider"><div class="section-label">TLS 证书、kTLS 卸载与 RFC 9849 ECH <span id="ib-tls-mode-hint" class="muted"></span></div>
             <div class="field-row-3">
               <label class="field"><span>证书路径 cert.pem</span><input type="text" name="tls_cert_path" value="${esc(p.tls_cert_path || "")}" placeholder="/etc/letsencrypt/live/.../fullchain.pem"></label>
               <label class="field"><span>私钥路径 key.pem</span><input type="text" name="tls_key_path" value="${esc(p.tls_key_path || "")}" placeholder="/etc/letsencrypt/live/.../privkey.pem"></label>
@@ -1724,21 +1789,21 @@
             </div>
             <div class="toolbar-group">
               <label class="check-line"><input type="checkbox" name="allow_insecure" ${p.allow_insecure ? "checked" : ""}><span>客户端允许自签证书 (skip-cert-verify)</span></label>
-              <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_tx" ${p.tls_kernel_tx ? "checked" : ""}><span>kTLS TX</span></label>
-              <label class="check-line ktls-opt"><input type="checkbox" name="tls_kernel_rx" ${p.tls_kernel_rx ? "checked" : ""}><span>kTLS RX</span></label>
+              <label class="check-line" data-cap="ktls"><input type="checkbox" name="tls_kernel_tx" ${p.tls_kernel_tx ? "checked" : ""}><span>kTLS TX</span></label>
+              <label class="check-line" data-cap="ktls"><input type="checkbox" name="tls_kernel_rx" ${p.tls_kernel_rx ? "checked" : ""}><span>kTLS RX</span></label>
             </div>
-            <div class="field-row ech-opt">
+            <div class="field-row" data-cap="ech">
               <label class="field"><span>ECH 外层公开域名（留空禁用 ECH）</span><input type="text" name="ech_public_name" value="${esc(p.ech_public_name || "")}" placeholder="例如 cloudflare-ech.com"></label>
               <label class="field"><span>ECH 自动轮换周期（天，0=手动）</span><input type="number" name="ech_rotate_days" min="0" max="365" value="${p.ech_rotate_days ?? ""}" placeholder="推荐 14"></label>
             </div>
-            <div class="field-row ech-opt">
+            <div class="field-row" data-cap="ech">
               <label class="field"><span>ECH Config (Base64)</span><input type="text" name="ech_config" value="${esc(p.ech_config || "")}" placeholder="填公开域名后自动生成或点击一键生成"></label>
               <label class="field"><span>ECH Private Key (Base64)</span><input type="text" name="ech_private_key" value="${esc(p.ech_private_key || "")}"></label>
             </div>
           </div>
 
-          <!-- VLESS / VMess / Trojan Transport -->
-          <div class="proto-sec stack-md" data-protos="vless_reality,vless_tls,trojan_tls,vmess_ws">
+          <!-- Transport -->
+          <div class="stack-md" data-cap="transport">
             <hr class="divider"><div class="section-label">传输层与 VLESS / VMess 扩展</div>
             <div class="field-row-3">
               <label class="field">
@@ -1984,8 +2049,8 @@
             </div>
           </div>
 
-          <details class="details-box">
-            <summary>Fallbacks 回落配置 JSON（VLESS / Trojan / AnyTLS / Sudoku 伪装站点回落）</summary>
+          <details class="details-box" data-cap="fallbacks">
+            <summary>Fallbacks 回落配置 JSON（${esc(fallbackProtoLabels || "支持回落的协议")} 伪装站点回落）</summary>
             <div style="margin-top:10px;">
               <textarea name="fallbacks" rows="4" placeholder='[{"dest":"127.0.0.1:8088"}]'>${esc(p.fallbacks && p.fallbacks.length ? JSON.stringify(p.fallbacks, null, 2) : "")}</textarea>
             </div>
@@ -2000,18 +2065,76 @@
         const form = $("#inbound-form", body);
         const protoSel = $("#ib-proto-select", body);
 
-        const syncSections = () => {
-          const proto = protoSel.value;
+        let prevProto = protoSel.value;
+
+        const applyCreateDefaults = (fromProto, toProto) => {
+          if (isEdit) return;
+          const prevSpec = getProtoSpec(fromProto);
+          const nextSpec = getProtoSpec(toProto);
+          if (!nextSpec) return;
+
+          const tagEl = form.elements.tag;
+          if (tagEl) {
+            const curTag = tagEl.value.trim();
+            if (!curTag || curTag === (prevSpec?.default_tag || "")) {
+              tagEl.value = nextSpec.default_tag || "";
+            }
+            tagEl.placeholder = nextSpec.default_tag || "例如 reality-443";
+          }
+
+          const portEl = form.elements.listen_port;
+          if (portEl && nextSpec.default_port) {
+            const curPort = portEl.value.trim();
+            if (!curPort || Number(curPort) === Number(prevSpec?.default_port)) {
+              portEl.value = String(nextSpec.default_port);
+            }
+          }
+
+          const sniEl = form.elements.sni;
+          if (sniEl) {
+            const curSni = sniEl.value.trim();
+            const prevDefaultSni = prevSpec?.default_sni || "";
+            if (!curSni || curSni === prevDefaultSni) {
+              sniEl.value = nextSpec.tls_mode !== "none" ? nextSpec.default_sni || "" : "";
+            }
+          }
+        };
+
+        const syncSections = (proto = protoSel.value) => {
+          const spec = getProtoSpec(proto);
           $$(".proto-sec", body).forEach((sec) => {
-            const allowed = (sec.dataset.protos || "").split(",");
+            const allowed = (sec.dataset.protos || "")
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
             sec.classList.toggle("hidden", !allowed.includes(proto));
           });
-          const allowKtls = Boolean(PROTO_MAP[proto]?.ktls);
-          $$(".ktls-opt", body).forEach((el) => el.classList.toggle("hidden", !allowKtls));
-          const allowEch = Boolean(PROTO_MAP[proto]?.ech);
-          $$(".ech-opt", body).forEach((el) => el.classList.toggle("hidden", !allowEch));
+          $$("[data-cap]", body).forEach((el) => {
+            el.classList.toggle("hidden", !protoSupports(proto, el.dataset.cap));
+          });
+          const hintEl = $("#ib-proto-hint", body);
+          if (hintEl) {
+            hintEl.textContent = spec?.extra_hint
+              ? `${spec.extra_hint}；点击右侧按钮一键生成加密密钥对`
+              : "根据所选协议动态展示参数；点击右侧按钮一键生成加密密钥对";
+          }
+          const tlsHintEl = $("#ib-tls-mode-hint", body);
+          if (tlsHintEl) {
+            if (spec?.tls_mode === "required") tlsHintEl.textContent = "（此协议证书必填）";
+            else if (spec?.tls_mode === "optional") tlsHintEl.textContent = "（此协议证书可选）";
+            else tlsHintEl.textContent = "";
+          }
+          const tagEl = form.elements.tag;
+          if (tagEl && spec?.default_tag) {
+            tagEl.placeholder = spec.default_tag;
+          }
         };
-        protoSel.addEventListener("change", syncSections);
+        protoSel.addEventListener("change", () => {
+          const nextProto = protoSel.value;
+          applyCreateDefaults(prevProto, nextProto);
+          prevProto = nextProto;
+          syncSections(nextProto);
+        });
         syncSections();
 
         const hmDisableEl = form.elements.sudoku_httpmask_disable;
@@ -2066,7 +2189,7 @@
               setVal("ech_public_name", keys.ech_public_name);
               setVal("ech_config", keys.ech_config);
               setVal("ech_private_key", keys.ech_private_key);
-            } else if (PROTO_MAP[proto]?.ech) {
+            } else if (protoSupports(proto, "ech")) {
               if (proto === "vless_tls") {
                 setVal("vless_decryption", keys.vless_decryption);
                 setVal("vless_encryption", keys.vless_encryption);
@@ -2094,8 +2217,12 @@
             const fd = new FormData(form);
             const proto = String(fd.get("protocol"));
             const protoChanged = isEdit && ib.protocol !== proto;
-            const TLS_PROTOS = ["vless_tls", "trojan_tls", "hysteria2", "tuic", "anytls", "vmess_ws", "naive", "http", "mixed", "trusttunnel", "sudoku"];
-            const TRANSPORT_PROTOS = ["vless_reality", "vless_tls", "trojan_tls", "vmess_ws"];
+            const allowTls = protoSupports(proto, "tls");
+            const allowEch = protoSupports(proto, "ech");
+            const allowKtls = protoSupports(proto, "ktls");
+            const allowTransport = protoSupports(proto, "transport");
+            const allowFallbacks = protoSupports(proto, "fallbacks");
+            const allowProxyProtocol = protoSupports(proto, "proxy_protocol");
             const ECH_KEYS = ["ech_public_name", "ech_rotate_days", "ech_config", "ech_private_key", "ech_previous_config", "ech_previous_private_key", "ech_rotated_at_ms"];
             const KTLS_KEYS = ["tls_kernel_tx", "tls_kernel_rx"];
             const TRANSPORT_KEYS = [
@@ -2113,19 +2240,22 @@
             let params;
             if (protoChanged) {
               params = {};
-              const keepKeys = TLS_PROTOS.includes(proto)
-                ? ["proxy_protocol_trusted", "fallbacks", ...TLS_COMMON_KEYS]
-                : ["proxy_protocol_trusted", "fallbacks"];
+              const keepKeys = [];
+              if (allowProxyProtocol) keepKeys.push("proxy_protocol_trusted");
+              if (allowFallbacks) keepKeys.push("fallbacks");
+              if (allowTls) keepKeys.push(...TLS_COMMON_KEYS);
               for (const k of keepKeys) {
                 if (p && p[k] !== undefined) params[k] = JSON.parse(JSON.stringify(p[k]));
               }
             } else {
               params = JSON.parse(JSON.stringify(p || {}));
             }
-            if (!PROTO_MAP[proto]?.ech) ECH_KEYS.forEach((k) => delete params[k]);
-            if (!PROTO_MAP[proto]?.ktls) KTLS_KEYS.forEach((k) => delete params[k]);
-            if (!TRANSPORT_PROTOS.includes(proto)) TRANSPORT_KEYS.forEach((k) => delete params[k]);
-            if (!TLS_PROTOS.includes(proto)) TLS_COMMON_KEYS.forEach((k) => delete params[k]);
+            if (!allowEch) ECH_KEYS.forEach((k) => delete params[k]);
+            if (!allowKtls) KTLS_KEYS.forEach((k) => delete params[k]);
+            if (!allowTransport) TRANSPORT_KEYS.forEach((k) => delete params[k]);
+            if (!allowTls) TLS_COMMON_KEYS.forEach((k) => delete params[k]);
+            if (!allowFallbacks) delete params.fallbacks;
+            if (!allowProxyProtocol) delete params.proxy_protocol_trusted;
 
             const strOpt = (key) => {
               const v = String(fd.get(key) || "").trim();
@@ -2143,15 +2273,17 @@
             };
 
             // Fallbacks JSON
-            const fbRaw = String(fd.get("fallbacks") || "").trim();
-            if (fbRaw) {
-              try {
-                params.fallbacks = JSON.parse(fbRaw);
-              } catch (e) {
-                throw new Error(`Fallbacks JSON 格式错误: ${e.message}`);
+            if (allowFallbacks) {
+              const fbRaw = String(fd.get("fallbacks") || "").trim();
+              if (fbRaw) {
+                try {
+                  params.fallbacks = JSON.parse(fbRaw);
+                } catch (e) {
+                  throw new Error(`Fallbacks JSON 格式错误: ${e.message}`);
+                }
+              } else {
+                delete params.fallbacks;
               }
-            } else {
-              delete params.fallbacks;
             }
 
             if (proto === "vless_reality") {
@@ -2165,19 +2297,19 @@
               setOrDel("reality_mldsa65_verify", strOpt("reality_mldsa65_verify"));
             }
 
-            if (["vless_tls", "trojan_tls", "hysteria2", "tuic", "anytls", "vmess_ws", "naive", "http", "mixed", "trusttunnel", "sudoku"].includes(proto)) {
+            if (allowTls) {
               setOrDel("tls_cert_path", strOpt("tls_cert_path"));
               setOrDel("tls_key_path", strOpt("tls_key_path"));
               setOrDel("sni", strOpt("sni"));
               params.allow_insecure = fd.get("allow_insecure") === "on";
-              if (PROTO_MAP[proto]?.ktls) {
+              if (allowKtls) {
                 params.tls_kernel_tx = fd.get("tls_kernel_tx") === "on";
                 params.tls_kernel_rx = fd.get("tls_kernel_rx") === "on";
               } else {
                 delete params.tls_kernel_tx;
                 delete params.tls_kernel_rx;
               }
-              if (PROTO_MAP[proto]?.ech) {
+              if (allowEch) {
                 const echPub = strOpt("ech_public_name");
                 const echCfg = strOpt("ech_config");
                 const echPriv = strOpt("ech_private_key");
@@ -2193,7 +2325,7 @@
               }
             }
 
-            if (["vless_reality", "vless_tls", "trojan_tls", "vmess_ws"].includes(proto)) {
+            if (allowTransport) {
               const tt = strOpt("transport_type");
               setOrDel("transport_type", tt);
               setOrDel("vless_flow", strOpt("vless_flow"));
