@@ -64,6 +64,19 @@ fn find_dubhe_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+fn require_dubhe_binary(test_name: &str) -> Option<PathBuf> {
+    if let Some(p) = find_dubhe_binary() {
+        return Some(p);
+    }
+    let required = std::env::var("DUBHE_E2E_REQUIRED")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if required {
+        panic!("DUBHE_E2E_REQUIRED=1 但未找到 dubhe 二进制（可通过 DUBHE_BIN 指定）: {test_name}");
+    }
+    eprintln!("跳过 {test_name}：未找到预构建 dubhe 二进制");
+    None
+}
+
 async fn wait_health(url: &str, token: &str) {
     ensure_crypto_provider();
     let http = Client::builder().no_proxy().build().unwrap();
@@ -81,8 +94,9 @@ async fn wait_health(url: &str, token: &str) {
 
 #[tokio::test]
 async fn multi_node_local_and_ca_pinned_https_agent_full_production_flow() {
-    let Some(dubhe_bin) = find_dubhe_binary() else {
-        eprintln!("跳过真实内核 e2e 测试：未找到预构建 dubhe 二进制");
+    let Some(dubhe_bin) =
+        require_dubhe_binary("multi_node_local_and_ca_pinned_https_agent_full_production_flow")
+    else {
         return;
     };
     let dubhe_bin_str = dubhe_bin.to_string_lossy().into_owned();
@@ -794,8 +808,9 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
     use dubhe_tui::subscription::build_user_preview;
     use serde_json::json;
 
-    let Some(dubhe_bin) = find_dubhe_binary() else {
-        eprintln!("跳过全协议 dubhe check 测试：未找到预构建 dubhe 二进制");
+    let Some(dubhe_bin) = require_dubhe_binary(
+        "all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check",
+    ) else {
         return;
     };
 

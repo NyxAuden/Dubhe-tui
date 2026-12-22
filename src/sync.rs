@@ -113,12 +113,32 @@ impl SyncEngine {
                 continue;
             }
             let engine = self.clone();
-            handles.push(tokio::spawn(async move {
-                let _ = engine.sync_single_node(node.id, force_apply).await;
-            }));
+            let node_id = node.id;
+            let node_name = node.name.clone();
+            handles.push((
+                node_id,
+                node_name,
+                tokio::spawn(async move { engine.sync_single_node(node_id, force_apply).await }),
+            ));
         }
-        for handle in handles {
-            let _ = handle.await;
+        let mut failures = Vec::new();
+        for (node_id, node_name, handle) in handles {
+            match handle.await {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(node_id, node = %node_name, %err, "节点同步失败");
+                    failures.push(format!("{node_name} (#{node_id}): {err}"));
+                }
+                Err(join_err) => {
+                    tracing::error!(node_id, node = %node_name, %join_err, "节点同步任务异常终止");
+                    failures.push(format!(
+                        "{node_name} (#{node_id}): task join error: {join_err}"
+                    ));
+                }
+            }
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("{} 个节点同步失败: {}", failures.len(), failures.join("; "));
         }
         Ok(())
     }
@@ -151,9 +171,10 @@ impl SyncEngine {
                 None,
                 None,
             );
-            // 若要求强制写入配置，即使 dubhe 尚未启动也允许落盘初始配置。
-            if force_apply {
-                return self.compile_and_apply(&node, true).await;
+            // 若要求强制写入配置，即使 dubhe 尚未启动也允许落盘初始配置；
+            // 但若因无启用入站被跳过（未实际下发），仍须向上报告 healthz 失败。
+            if force_apply && let Some(resp) = self.compile_and_apply(&node, true).await? {
+                return Ok(Some(resp));
             }
             return Err(err);
         }
@@ -819,5 +840,67 @@ mod tests {
                 .is_none()
         );
         assert_eq!(warn_events(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_all_nodes_reports_partial_node_failures() {
+        let store = Store::open_in_memory().unwrap();
+        let failed = store
+            .create_node(CreateNodeRequest {
+                name: "broken-hk".to_owned(),
+                public_host: "hk.example.com".to_owned(),
+                group_name: "hk".to_owned(),
+                mode: NodeMode::Agent,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: String::new(),
+                dubhe_config_path: String::new(),
+                dubhe_api_addr: String::new(),
+                dubhe_api_token: String::new(),
+                dubhe_pid_file: None,
+                agent_url: Some("http://127.0.0.1:1".to_owned()),
+                agent_token: Some("tok-broken".to_owned()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let _disabled = store
+            .create_node(CreateNodeRequest {
+                name: "disabled-node".to_owned(),
+                public_host: "off.example.com".to_owned(),
+                group_name: "off".to_owned(),
+                mode: NodeMode::Agent,
+                enabled: false,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: String::new(),
+                dubhe_config_path: String::new(),
+                dubhe_api_addr: String::new(),
+                dubhe_api_token: String::new(),
+                dubhe_pid_file: None,
+                agent_url: Some("http://127.0.0.1:2".to_owned()),
+                agent_token: Some("tok-off".to_owned()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+
+        let engine = SyncEngine::new(store.clone());
+        let err = engine
+            .sync_all_nodes(false)
+            .await
+            .expect_err("不可达启用节点必须返回失败而非静默成功");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("broken-hk") && msg.contains(&format!("#{}", failed.id)),
+            "错误信息应包含失败节点名称与 ID: {msg}"
+        );
+        assert!(
+            !msg.contains("disabled-node"),
+            "禁用节点不应参与同步报错: {msg}"
+        );
     }
 }

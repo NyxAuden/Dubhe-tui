@@ -40,6 +40,34 @@ jobs:
       - name: Release build
         run: cargo build --locked --release --bin dubhe-tui
 
+  e2e:
+    name: e2e-real-dubhe (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: dubhe-tui
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NyxAuden/Dubhe
+          path: Dubhe
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            dubhe-tui
+            Dubhe
+          key: e2e-v1
+      - name: Build Dubhe kernel
+        working-directory: Dubhe
+        run: cargo +stable build --locked --bin dubhe
+      - name: Run real-kernel E2E suite
+        working-directory: dubhe-tui
+        env:
+          DUBHE_BIN: ${{ github.workspace }}/Dubhe/target/debug/dubhe
+          DUBHE_E2E_REQUIRED: "1"
+        run: cargo test --locked --test e2e_real_dubhe
+
   supply-chain:
     name: supply-chain
     runs-on: ubuntu-24.04

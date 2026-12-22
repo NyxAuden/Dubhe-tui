@@ -749,8 +749,30 @@ async fn handle_subscription(
         return (StatusCode::FORBIDDEN, msg).into_response();
     }
 
-    let (settings, nodes, inbounds, all_users) =
-        state.store.load_subscription_context().unwrap_or_default();
+    let (settings, nodes, inbounds, all_users) = match state.store.load_subscription_context() {
+        Ok(ctx) => ctx,
+        Err(err) => {
+            tracing::error!(
+                user_id = user.id,
+                username = %user.username,
+                %err,
+                "failed to load subscription context; refusing to serve empty subscription"
+            );
+            let _ = state.store.record_sub_access(
+                Some(user.id),
+                &user.username,
+                &client_ip,
+                ua,
+                fmt.as_str(),
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "subscription temporarily unavailable",
+            )
+                .into_response();
+        }
+    };
 
     let compat_legacy = query
         .compat
@@ -1204,7 +1226,12 @@ async fn api_sync_all_nodes(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    state.sync.sync_all_nodes(true).await.map_err(bad_req)?;
+    state.sync.sync_all_nodes(true).await.map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": err.to_string() })),
+        )
+    })?;
     Ok(Json(json!({ "synced": true })))
 }
 
@@ -2790,5 +2817,92 @@ mod tests {
         assert_eq!(sudoku["supports_ech"], json!(false));
         assert_eq!(sudoku["supports_fallbacks"], json!(true));
         assert_eq!(sudoku["tls_mode"], json!("optional"));
+    }
+
+    #[tokio::test]
+    async fn subscription_returns_503_instead_of_empty_200_on_db_context_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("sub_err.db");
+        let store = Store::open(&db_path).unwrap();
+        let alice = store
+            .create_user(CreateUserRequest {
+                username: "alice".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+        let sync = SyncEngine::new(store.clone());
+        let state = ControlState::new(store, sync, "SuperSecretAdminToken123456".into());
+        let router = build_subscription_router(state);
+
+        // 模拟 SQLite 结构/读取故障：删除 nodes 表，使令牌校验仍通过但上下文读取失败。
+        let raw_conn = rusqlite::Connection::open(&db_path).unwrap();
+        raw_conn
+            .execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE nodes;")
+            .unwrap();
+        drop(raw_conn);
+
+        let (status, _, body) = send_in_memory_http(
+            router,
+            "GET",
+            &format!("/sub/{}?format=clash", alice.sub_token),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(status, 503);
+        assert!(body.contains("temporarily unavailable"));
+    }
+
+    #[tokio::test]
+    async fn api_sync_all_nodes_returns_502_when_any_enabled_node_fails() {
+        let store = Store::open_in_memory().unwrap();
+        store
+            .create_node(CreateNodeRequest {
+                name: "unreachable-node".into(),
+                public_host: "down.example.com".into(),
+                group_name: "down".into(),
+                mode: crate::models::NodeMode::Agent,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: String::new(),
+                dubhe_config_path: String::new(),
+                dubhe_api_addr: String::new(),
+                dubhe_api_token: String::new(),
+                dubhe_pid_file: None,
+                agent_url: Some("http://127.0.0.1:1".into()),
+                agent_token: Some("tok-down".into()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let sync = SyncEngine::new(store.clone());
+        let token = "SuperSecretAdminToken123456";
+        let state = ControlState::new(store, sync, token.into());
+        let router = build_admin_router(state);
+        let bearer = format!("Bearer {token}");
+
+        let (status, _, body) = send_in_memory_http(
+            router,
+            "POST",
+            "/api/v1/nodes/sync-all",
+            &[("Authorization", &bearer)],
+            None,
+        )
+        .await;
+        assert_eq!(status, 502);
+        let payload: Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("unreachable-node")),
+            "expected error mentioning failed node, got: {body}"
+        );
     }
 }
