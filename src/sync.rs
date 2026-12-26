@@ -181,10 +181,7 @@ impl SyncEngine {
 
         let status = self.client.status(&node).await.ok();
         let stats = self.client.stats(&node).await.ok();
-        let user_stats = self.client.user_stats(&node).await.unwrap_or_default();
-
-        // 2. 重启安全增量记账（按节点倍率计费，记账后用户可能恰好触发超额！）。
-        let _ = self.store.ingest_user_stats(node.id, &user_stats)?;
+        let user_stats_res = self.client.user_stats(&node).await;
 
         let active_dep = status
             .as_ref()
@@ -194,17 +191,50 @@ impl SyncEngine {
             .as_ref()
             .and_then(|s| s.last_apply.as_ref().map(|r| r.result.as_str()));
 
-        self.store.update_node_runtime(
-            node.id,
-            true,
-            None,
-            active_dep,
-            active_rev,
-            last_apply,
-            stats.as_ref().map(|s| s.connections as i64),
-            stats.as_ref().map(|s| s.uplink as i64),
-            stats.as_ref().map(|s| s.downlink as i64),
-        )?;
+        let user_stats = match user_stats_res {
+            Ok(user_stats) => {
+                // 2. 重启安全增量记账（按节点倍率计费，记账后用户可能恰好触发超额！）。
+                let _ = self.store.ingest_user_stats(node.id, &user_stats)?;
+
+                self.store.update_node_runtime(
+                    node.id,
+                    true,
+                    None,
+                    active_dep,
+                    active_rev,
+                    last_apply,
+                    stats.as_ref().map(|s| s.connections as i64),
+                    stats.as_ref().map(|s| s.uplink as i64),
+                    stats.as_ref().map(|s| s.downlink as i64),
+                )?;
+                user_stats
+            }
+            Err(stats_err) => {
+                tracing::warn!(
+                    node_id = node.id,
+                    node = %node.name,
+                    %stats_err,
+                    "user_stats 拉取失败，跳过流量记账与软限额推送以防误封活跃用户"
+                );
+                let err_msg = format!("user_stats 拉取失败: {stats_err}");
+                self.store.update_node_runtime(
+                    node.id,
+                    true,
+                    Some(&err_msg),
+                    active_dep,
+                    active_rev,
+                    last_apply,
+                    stats.as_ref().map(|s| s.connections as i64),
+                    stats.as_ref().map(|s| s.uplink as i64),
+                    stats.as_ref().map(|s| s.downlink as i64),
+                )?;
+                if force_apply {
+                    let refreshed_node = self.store.get_node(node.id)?.unwrap_or(node);
+                    self.compile_and_apply(&refreshed_node, true).await?;
+                }
+                return Err(stats_err);
+            }
+        };
 
         // 3. 重新读取记账后的最新节点与用户，决定是否需要下发新配置。
         let refreshed_node = self.store.get_node(node.id)?.unwrap_or(node);
@@ -901,6 +931,152 @@ mod tests {
         assert!(
             !msg.contains("disabled-node"),
             "禁用节点不应参与同步报错: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_single_node_skips_soft_limits_when_user_stats_fails() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use axum::{Json, Router};
+        use serde_json::json;
+
+        let limit_calls = Arc::new(AtomicUsize::new(0));
+        let limit_calls_srv = Arc::clone(&limit_calls);
+        let limit_calls_srv_alt = Arc::clone(&limit_calls);
+
+        let app = Router::new()
+            .route("/healthz", get(|| async { StatusCode::OK }))
+            .route(
+                "/status",
+                get(|| async {
+                    Json(json!({
+                        "api_version": 1,
+                        "instance_id": "mock-inst",
+                        "active_revision": 1,
+                        "active_deployment_id": "dep-1",
+                        "last_apply": null
+                    }))
+                }),
+            )
+            .route(
+                "/stats",
+                get(|| async {
+                    Json(json!({
+                        "connections": 1,
+                        "tcp_flows": 1,
+                        "udp_associations": 0,
+                        "grpc_streams": 0,
+                        "xhttp_sessions": 0,
+                        "uplink": 100,
+                        "downlink": 200,
+                        "dropped": 0,
+                        "rejected": 0
+                    }))
+                }),
+            )
+            .route(
+                "/stats/users",
+                get(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .route(
+                "/stats/users/limits",
+                post(move || {
+                    let counter = Arc::clone(&limit_calls_srv);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "updated": 1 }))
+                    }
+                }),
+            )
+            .route(
+                "/stats/users/limit",
+                post(move || {
+                    let counter = Arc::clone(&limit_calls_srv_alt);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "updated": 1 }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "mock-stats-fail".to_owned(),
+                public_host: "mock.example.com".to_owned(),
+                group_name: "default".to_owned(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: "/nonexistent/dubhe".to_owned(),
+                dubhe_config_path: "/tmp/dubhe-stats-fail.json".to_owned(),
+                dubhe_api_addr: addr.to_string(),
+                dubhe_api_token: "test-token-0123456789".to_owned(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "vless-1".to_owned(),
+                protocol: InboundProtocol::VlessReality,
+                listen_ip: "::".to_owned(),
+                listen_port: 443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        store
+            .create_user(crate::models::CreateUserRequest {
+                username: "alice".to_owned(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 10 * GIB as i64,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        let engine = SyncEngine::new(store.clone());
+        let res = engine.sync_single_node(node.id, false).await;
+        srv.abort();
+
+        assert!(
+            res.is_err(),
+            "user_stats 拉取失败时 sync_single_node 应返回 Err"
+        );
+        assert_eq!(
+            limit_calls.load(Ordering::SeqCst),
+            0,
+            "user_stats 失败时严禁调用 /stats/users/limit(s) 推空统计软限额"
+        );
+        let updated = store.get_node(node.id).unwrap().unwrap();
+        assert!(updated.online);
+        assert!(
+            updated
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("user_stats 拉取失败")),
+            "应记录 user_stats 失败原因，实际: {:?}",
+            updated.last_error
         );
     }
 }

@@ -285,7 +285,8 @@ pub async fn apply_local_config_with_client(
         bail!("dubhe check 校验失败: {} {}", stdout.trim(), stderr.trim());
     }
 
-    // 2. 校验通过后再原子替换正式配置文件（0600）。
+    // 2. 校验通过前备份旧配置，校验通过后原子替换正式配置文件（0600）。
+    let previous = tokio::fs::read(config_path).await.ok();
     write_private_atomic(config_path, rendered.as_bytes())?;
 
     // 3. 定位 dubhe PID 并发送 SIGHUP。
@@ -304,7 +305,10 @@ pub async fn apply_local_config_with_client(
         });
     };
 
-    send_sighup(pid)?;
+    if let Err(err) = send_sighup(pid) {
+        let rollback_note = restore_previous_config(config_path, previous.as_deref());
+        return Err(err.context(format!("发送 SIGHUP 失败{rollback_note}")));
+    }
 
     // 4. 轮询回环 `/status` 等待 `deployment_id` 落地确认（优先复用既有连接池）。
     let owned_client;
@@ -339,13 +343,17 @@ pub async fn apply_local_config_with_client(
                 && rec.requested_deployment_id.as_deref() == Some(deployment_id)
                 && matches!(rec.result.as_str(), "rejected" | "rolled_back")
             {
+                let rollback_note = restore_previous_config(config_path, previous.as_deref());
                 return Ok(AgentApplyResponse {
                     applied: false,
                     mode: rec.mode.clone(),
                     result: rec.result.clone(),
                     active_deployment_id: status.active_deployment_id,
                     active_revision: status.active_revision,
-                    message: format!("内核未采用新配置: {} ({:?})", rec.result, rec.error_code),
+                    message: format!(
+                        "内核未采用新配置: {} ({:?}){rollback_note}",
+                        rec.result, rec.error_code
+                    ),
                 });
             }
             last_status = Some(status);
@@ -353,6 +361,7 @@ pub async fn apply_local_config_with_client(
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
+    let rollback_note = restore_previous_config(config_path, previous.as_deref());
     Ok(AgentApplyResponse {
         applied: false,
         mode: "timeout".into(),
@@ -361,8 +370,20 @@ pub async fn apply_local_config_with_client(
             .as_ref()
             .and_then(|s| s.active_deployment_id.clone()),
         active_revision: last_status.map(|s| s.active_revision).unwrap_or(0),
-        message: "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id".into(),
+        message: format!(
+            "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id{rollback_note}"
+        ),
     })
+}
+
+fn restore_previous_config(config_path: &Path, previous: Option<&[u8]>) -> String {
+    let Some(prev) = previous else {
+        return String::new();
+    };
+    match write_private_atomic(config_path, prev) {
+        Ok(()) => "（已自动回滚磁盘配置）".to_owned(),
+        Err(err) => format!("（警告：磁盘旧配置回滚失败: {err}）"),
+    }
 }
 
 /// 发现本机运行中的 `dubhe` PID（优先读取 pid_file，其次用 `pgrep -f` 匹配配置路径）。
@@ -439,4 +460,97 @@ pub fn send_sighup(pid: u32) -> Result<()> {
 #[cfg(not(unix))]
 pub fn send_sighup(_pid: u32) -> Result<()> {
     bail!("当前非 Unix 平台不支持 SIGHUP 热重载")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_local_config_restores_previous_file_on_kernel_reject() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        let original = r#"{"old":true}"#;
+        std::fs::write(&config_path, original).unwrap();
+
+        let mock_dubhe = dir.path().join("mock-dubhe");
+        std::fs::write(&mock_dubhe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_dubhe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 启动忽略 SIGHUP 的轻量占位进程，避免向测试进程自身发信号
+        let dummy = ChildGuard(
+            Command::new("sh")
+                .args(["-c", "trap '' HUP; sleep 10"])
+                .spawn()
+                .unwrap(),
+        );
+        let dummy_pid = dummy.0.id();
+
+        let dep_id = "dep-reject-test";
+        let app = Router::new().route(
+            "/status",
+            get(move || async move {
+                Json(json!({
+                    "api_version": 1,
+                    "instance_id": "mock-dubhe",
+                    "active_revision": 3,
+                    "active_deployment_id": "dep-old",
+                    "last_apply": {
+                        "attempt": 4,
+                        "requested_deployment_id": dep_id,
+                        "mode": "hot",
+                        "result": "rejected",
+                        "error_code": "invalid_config"
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let new_cfg = json!({ "new": true });
+        let resp = apply_local_config_with_client(
+            mock_dubhe.to_str().unwrap(),
+            &config_path,
+            &addr.to_string(),
+            "test-token-0123456789",
+            None,
+            Some(dummy_pid),
+            dep_id,
+            &new_cfg,
+            None,
+        )
+        .await
+        .unwrap();
+
+        srv.abort();
+        drop(dummy);
+
+        assert!(!resp.applied);
+        assert_eq!(resp.result, "rejected");
+        assert!(
+            resp.message.contains("已自动回滚磁盘配置"),
+            "消息应包含回滚确认，实际: {}",
+            resp.message
+        );
+        let disk_after = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(disk_after, original);
+    }
 }

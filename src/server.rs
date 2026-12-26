@@ -329,19 +329,10 @@ impl ControlState {
 struct ClientIp(String);
 
 fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    // 仅当连接来自本机回环反代（Nginx/Caddy）时才信任 X-Forwarded-For / X-Real-IP，
+    // 仅当连接来自本机回环反代（Nginx/Caddy）时才信任 X-Real-IP / X-Forwarded-For，
     // 防止公网直连攻击者伪造请求头绕过限流与污染审计日志。
     let trust_forwarded = peer.is_some_and(|addr| addr.ip().to_canonical().is_loopback());
     if trust_forwarded {
-        if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return xff.to_owned();
-        }
         if let Some(xri) = headers
             .get("x-real-ip")
             .and_then(|v| v.to_str().ok())
@@ -349,6 +340,13 @@ fn extract_client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
             .filter(|s| !s.is_empty())
         {
             return xri.to_owned();
+        }
+        if let Some(xff) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').rev().map(str::trim).find(|s| !s.is_empty()))
+        {
+            return xff.to_owned();
         }
     }
     if let Some(addr) = peer {
@@ -2007,26 +2005,51 @@ mod tests {
     #[test]
     fn client_ip_ignores_spoofed_forwarded_headers_from_public_peers() {
         let mut headers = HeaderMap::new();
-        headers.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
-        headers.insert("x-real-ip", HeaderValue::from_static("5.6.7.8"));
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9"),
+        );
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
 
-        let public_peer: SocketAddr = "203.0.113.9:54321".parse().unwrap();
+        let public_peer: SocketAddr = "198.51.100.7:54321".parse().unwrap();
         assert_eq!(
             extract_client_ip(&headers, Some(public_peer)),
-            "203.0.113.9"
+            "198.51.100.7"
         );
 
-        let v4_mapped_public: SocketAddr = "[::ffff:203.0.113.9]:54321".parse().unwrap();
+        let v4_mapped_public: SocketAddr = "[::ffff:198.51.100.7]:54321".parse().unwrap();
         assert_eq!(
             extract_client_ip(&headers, Some(v4_mapped_public)),
+            "198.51.100.7"
+        );
+
+        // 回环反代下优先使用 X-Real-IP，不被最左侧伪造 X-Forwarded-For 覆盖
+        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
+        assert_eq!(
+            extract_client_ip(&headers, Some(loopback_peer)),
             "203.0.113.9"
         );
 
-        let loopback_peer: SocketAddr = "127.0.0.1:54321".parse().unwrap();
-        assert_eq!(extract_client_ip(&headers, Some(loopback_peer)), "1.2.3.4");
-
         let loopback_v6: SocketAddr = "[::1]:54321".parse().unwrap();
-        assert_eq!(extract_client_ip(&headers, Some(loopback_v6)), "1.2.3.4");
+        assert_eq!(
+            extract_client_ip(&headers, Some(loopback_v6)),
+            "203.0.113.9"
+        );
+
+        // 无 X-Real-IP 时取 X-Forwarded-For 最右侧非空项，忽略左侧伪造值
+        let mut xff_only = HeaderMap::new();
+        xff_only.insert(
+            "x-forwarded-for",
+            HeaderValue::from_static("1.2.3.4, 203.0.113.9, "),
+        );
+        assert_eq!(
+            extract_client_ip(&xff_only, Some(loopback_peer)),
+            "203.0.113.9"
+        );
+        assert_eq!(
+            extract_client_ip(&xff_only, Some(public_peer)),
+            "198.51.100.7"
+        );
     }
 
     #[test]

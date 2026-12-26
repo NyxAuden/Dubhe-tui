@@ -551,7 +551,9 @@ impl Store {
         {
             bail!("节点自动重置日必须在 1..=28 之间");
         }
-        let now_ms = Timestamp::now().as_millisecond();
+        let now = Timestamp::now();
+        let now_ms = now.as_millisecond();
+        let last_reset_ym = initial_reset_ym_for_day(reset_day, now);
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
         } else {
@@ -565,8 +567,8 @@ impl Store {
                     name, public_host, group_name, mode, enabled, traffic_multiplier,
                     dubhe_bin, dubhe_config_path, dubhe_api_addr, dubhe_api_token, dubhe_pid_file,
                     agent_url, agent_token, agent_ca_cert, created_at_ms, extra_config_json,
-                    quota_bytes, reset_day
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    quota_bytes, reset_day, last_reset_ym
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     name,
                     host,
@@ -598,6 +600,7 @@ impl Store {
                     extra_json,
                     quota_bytes,
                     reset_day.map(i64::from),
+                    last_reset_ym,
                 ],
             )
             .context("创建节点失败（名称可能重复）")?;
@@ -662,6 +665,11 @@ impl Store {
             }
             None => existing.reset_day,
         };
+        let last_reset_ym = if reset_day != existing.reset_day {
+            initial_reset_ym_for_day(reset_day, Timestamp::now()).or(existing.last_reset_ym)
+        } else {
+            existing.last_reset_ym
+        };
         let group = if req.group_name.trim().is_empty() {
             "default".to_owned()
         } else {
@@ -677,8 +685,9 @@ impl Store {
                     traffic_multiplier = ?6, dubhe_bin = ?7, dubhe_config_path = ?8,
                     dubhe_api_addr = ?9, dubhe_api_token = ?10, dubhe_pid_file = ?11,
                     agent_url = ?12, agent_token = ?13, agent_ca_cert = ?14,
-                    extra_config_json = ?15, quota_bytes = ?16, reset_day = ?17
-                 WHERE id = ?18",
+                    extra_config_json = ?15, quota_bytes = ?16, reset_day = ?17,
+                    last_reset_ym = ?18
+                 WHERE id = ?19",
                 params![
                     name,
                     host,
@@ -703,6 +712,7 @@ impl Store {
                     extra_json,
                     quota_bytes,
                     reset_day.map(i64::from),
+                    last_reset_ym,
                     id,
                 ],
             )?;
@@ -1204,7 +1214,9 @@ impl Store {
         {
             bail!("自动重置日必须在 1..=28 之间");
         }
-        let now_ms = Timestamp::now().as_millisecond();
+        let now = Timestamp::now();
+        let now_ms = now.as_millisecond();
+        let last_reset_ym = initial_reset_ym_for_day(req.reset_day, now);
         let uuid = generate_uuid();
         let password = generate_secret_token(18);
         let ss16 = generate_ss2022_psk(16);
@@ -1221,8 +1233,8 @@ impl Store {
                 "INSERT INTO users (
                     username, note, enabled, uuid, password, ss2022_psk_16, ss2022_psk_32,
                     wg_private_key, wg_public_key, sub_token, allowed_groups,
-                    quota_bytes, expires_at_ms, reset_day, created_at_ms, updated_at_ms
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+                    quota_bytes, expires_at_ms, reset_day, last_reset_ym, created_at_ms, updated_at_ms
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
                 params![
                     username,
                     req.note.trim(),
@@ -1238,6 +1250,7 @@ impl Store {
                     quota,
                     expires,
                     req.reset_day.map(i64::from),
+                    last_reset_ym,
                     now_ms,
                 ],
             )
@@ -1268,6 +1281,7 @@ impl Store {
         if let Some(expires) = req.expires_at_ms {
             user.expires_at_ms = expires.filter(|v| *v > 0);
         }
+        let old_reset_day = user.reset_day;
         if let Some(day) = req.reset_day {
             if let Some(d) = day
                 && !(1..=28).contains(&d)
@@ -1276,14 +1290,21 @@ impl Store {
             }
             user.reset_day = day;
         }
-        let now_ms = Timestamp::now().as_millisecond();
+        let now = Timestamp::now();
+        if user.reset_day != old_reset_day
+            && let Some(ym) = initial_reset_ym_for_day(user.reset_day, now)
+        {
+            user.last_reset_ym = Some(ym);
+        }
+        let now_ms = now.as_millisecond();
         let groups_json = serde_json::to_string(&user.allowed_groups)?;
         {
             let conn = self.lock();
             conn.execute(
                 "UPDATE users SET note = ?1, enabled = ?2, allowed_groups = ?3,
-                    quota_bytes = ?4, expires_at_ms = ?5, reset_day = ?6, updated_at_ms = ?7
-                 WHERE id = ?8",
+                    quota_bytes = ?4, expires_at_ms = ?5, reset_day = ?6, last_reset_ym = ?7,
+                    updated_at_ms = ?8
+                 WHERE id = ?9",
                 params![
                     user.note,
                     i64::from(user.enabled),
@@ -1291,6 +1312,7 @@ impl Store {
                     user.quota_bytes,
                     user.expires_at_ms,
                     user.reset_day.map(i64::from),
+                    user.last_reset_ym,
                     now_ms,
                     id,
                 ],
@@ -1629,6 +1651,19 @@ impl Store {
             );
         }
         Ok(reset_users.len() + reset_nodes.len())
+    }
+}
+
+fn initial_reset_ym_for_day(reset_day: Option<u8>, now: Timestamp) -> Option<String> {
+    let day = reset_day?;
+    if !(1..=28).contains(&day) {
+        return None;
+    }
+    let dt = now.to_zoned(TimeZone::UTC);
+    if dt.day() >= day as i8 {
+        Some(format!("{:04}-{:02}", dt.year(), dt.month()))
+    } else {
+        None
     }
 }
 
@@ -2147,14 +2182,20 @@ mod tests {
             1200
         );
 
-        // 月度自动重置幂等性。
-        let d14 = date(2026, 12, 14)
+        // 月度自动重置幂等性（动态取下个自然月，避免依赖运行日期）。
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        let (next_year, next_month) = if today.month() == 12 {
+            (today.year() + 1, 1)
+        } else {
+            (today.year(), today.month() + 1)
+        };
+        let d14 = date(next_year, next_month, 14)
             .at(12, 0, 0, 0)
             .to_zoned(TimeZone::UTC)
             .unwrap()
             .timestamp();
         assert_eq!(store.run_billing_resets(d14).unwrap(), 0);
-        let d15 = date(2026, 12, 15)
+        let d15 = date(next_year, next_month, 15)
             .at(0, 5, 0, 0)
             .to_zoned(TimeZone::UTC)
             .unwrap()
@@ -2289,8 +2330,14 @@ mod tests {
         assert_eq!(eps.len(), 1);
         assert_eq!(eps[0].0.id, us.id);
 
-        // 12月20日仅重置 HK 节点并恢复，US 与用户暂不重置！
-        let d20 = date(2026, 12, 20)
+        // 动态取下个自然月：20 日仅重置 HK 节点并恢复，US 与用户暂不重置！
+        let today = Timestamp::now().to_zoned(TimeZone::UTC).date();
+        let (next_year, next_month) = if today.month() == 12 {
+            (today.year() + 1, 1)
+        } else {
+            (today.year(), today.month() + 1)
+        };
+        let d20 = date(next_year, next_month, 20)
             .at(0, 10, 0, 0)
             .to_zoned(TimeZone::UTC)
             .unwrap()
@@ -2304,8 +2351,8 @@ mod tests {
             1_600
         );
 
-        // 12月22日重置 US 节点与 default 用户，HK 幂等不重复重置！
-        let d22 = date(2026, 12, 22)
+        // 下个月 22 日重置 US 节点与 default 用户，HK 幂等不重复重置！
+        let d22 = date(next_year, next_month, 22)
             .at(0, 10, 0, 0)
             .to_zoned(TimeZone::UTC)
             .unwrap()
@@ -2443,5 +2490,134 @@ mod tests {
             .unwrap();
         assert_eq!(event_count_after, 1000);
         assert_eq!(sub_count_after, 1000);
+    }
+
+    #[test]
+    fn setting_reset_day_after_current_day_does_not_wipe_existing_usage() {
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "jp-billing".into(),
+                public_host: "jp.example.com".into(),
+                group_name: "JP".into(),
+                mode: NodeMode::Local,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: Some(1_000_000),
+                reset_day: None,
+                dubhe_bin: "dubhe".into(),
+                dubhe_config_path: "/tmp/jp.json".into(),
+                dubhe_api_addr: "127.0.0.1:9090".into(),
+                dubhe_api_token: "0123456789abcdef0123".into(),
+                dubhe_pid_file: None,
+                agent_url: None,
+                agent_token: None,
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        let user = store
+            .create_user(CreateUserRequest {
+                username: "bob".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 1_000_000,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .unwrap();
+
+        // 已有用量
+        store
+            .ingest_user_stats(
+                node.id,
+                &[DubheUserStat {
+                    inbound: "reality".into(),
+                    user: "bob".into(),
+                    uplink: 120_000,
+                    downlink: 280_000,
+                    since_ms: 1_000,
+                    quota_bytes: 0,
+                    expires_at_ms: 0,
+                }],
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_node(node.id).unwrap().unwrap().used_total(),
+            400_000
+        );
+        assert_eq!(
+            store.get_user(user.id).unwrap().unwrap().used_total(),
+            400_000
+        );
+
+        let now = Timestamp::now();
+        let today = now.to_zoned(TimeZone::UTC).date();
+        let reset_day = (today.day() as u8).min(28);
+        let cur_ym = format!("{:04}-{:02}", today.year(), today.month());
+
+        // 修改为当天或已过的 reset_day，应立即标记本月已完成重置，不误清零
+        let updated_node = store
+            .update_node(
+                node.id,
+                CreateNodeRequest {
+                    name: node.name.clone(),
+                    public_host: node.public_host.clone(),
+                    group_name: node.group_name.clone(),
+                    mode: node.mode,
+                    enabled: node.enabled,
+                    traffic_multiplier: node.traffic_multiplier,
+                    quota_bytes: Some(node.quota_bytes),
+                    reset_day: Some(Some(reset_day)),
+                    dubhe_bin: node.dubhe_bin.clone(),
+                    dubhe_config_path: node.dubhe_config_path.clone(),
+                    dubhe_api_addr: node.dubhe_api_addr.clone(),
+                    dubhe_api_token: node.dubhe_api_token.clone(),
+                    dubhe_pid_file: node.dubhe_pid_file.clone(),
+                    agent_url: node.agent_url.clone(),
+                    agent_token: node.agent_token.clone(),
+                    agent_ca_cert: node.agent_ca_cert.clone(),
+                    extra_config: Some(node.extra_config.clone()),
+                },
+            )
+            .unwrap();
+        let updated_user = store
+            .update_user(
+                user.id,
+                UpdateUserRequest {
+                    reset_day: Some(Some(reset_day)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated_node.last_reset_ym.as_deref(), Some(cur_ym.as_str()));
+        assert_eq!(updated_user.last_reset_ym.as_deref(), Some(cur_ym.as_str()));
+
+        assert_eq!(store.run_billing_resets(now).unwrap(), 0);
+        assert_eq!(
+            store.get_node(node.id).unwrap().unwrap().used_total(),
+            400_000
+        );
+        assert_eq!(
+            store.get_user(user.id).unwrap().unwrap().used_total(),
+            400_000
+        );
+
+        // 推进到下个月该重置日，应正常清零并保持幂等
+        let (next_year, next_month) = if today.month() == 12 {
+            (today.year() + 1, 1)
+        } else {
+            (today.year(), today.month() + 1)
+        };
+        let next_ts = date(next_year, next_month, reset_day as i8)
+            .at(0, 5, 0, 0)
+            .to_zoned(TimeZone::UTC)
+            .unwrap()
+            .timestamp();
+        assert_eq!(store.run_billing_resets(next_ts).unwrap(), 2);
+        assert_eq!(store.get_node(node.id).unwrap().unwrap().used_total(), 0);
+        assert_eq!(store.get_user(user.id).unwrap().unwrap().used_total(), 0);
+        assert_eq!(store.run_billing_resets(next_ts).unwrap(), 0);
     }
 }
