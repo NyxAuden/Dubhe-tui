@@ -5,6 +5,7 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+#[cfg(test)]
 use serde_json::{Value, json};
 
 use crate::models::{AppSettings, Inbound, Node, User, UserSubscriptionPreview};
@@ -12,6 +13,7 @@ use crate::models::{AppSettings, Inbound, Node, User, UserSubscriptionPreview};
 mod anywhere;
 mod clash;
 mod deeplink;
+mod resolved;
 mod singbox;
 mod uri;
 mod wireguard;
@@ -304,16 +306,6 @@ pub(super) fn non_empty(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
-pub(super) fn grpc_service_name(path: &str) -> String {
-    let trimmed = path.trim().trim_start_matches('/');
-    let svc = trimmed.strip_suffix("/Tun").unwrap_or(trimmed);
-    if svc.is_empty() {
-        "grpc".to_owned()
-    } else {
-        svc.to_owned()
-    }
-}
-
 pub(super) fn ss_client_password(user: &User, inbound: &Inbound) -> (String, String) {
     let method = non_empty(inbound.params.ss_method.as_deref())
         .unwrap_or("2022-blake3-aes-128-gcm")
@@ -337,11 +329,6 @@ pub(super) fn ss_client_password(user: &User, inbound: &Inbound) -> (String, Str
     (method, password)
 }
 
-pub(super) fn has_optional_tls(inbound: &Inbound) -> bool {
-    non_empty(inbound.params.tls_cert_path.as_deref()).is_some()
-        && non_empty(inbound.params.tls_key_path.as_deref()).is_some()
-}
-
 pub(super) fn inbound_ech_b64(inbound: &Inbound) -> Option<String> {
     if !inbound.protocol.supports_ech() {
         return None;
@@ -352,33 +339,6 @@ pub(super) fn inbound_ech_b64(inbound: &Inbound) -> Option<String> {
         .ech_config
         .as_deref()
         .and_then(crate::crypto::normalize_ech_config_base64)
-}
-
-pub(super) fn append_clash_ech(block: &mut String, inbound: &Inbound) {
-    if let Some(ech) = inbound_ech_b64(inbound) {
-        block.push_str("    ech-opts:\n");
-        block.push_str("      enable: true\n");
-        block.push_str(&format!("      config: {}\n", clash::yaml_quote(&ech)));
-    }
-}
-
-pub(super) fn apply_singbox_ech(tls: &mut Value, inbound: &Inbound) {
-    if let Some(ech) = inbound_ech_b64(inbound) {
-        tls["ech"] = json!({
-            "enabled": true,
-            "config": [
-                "-----BEGIN ECH CONFIGS-----",
-                ech,
-                "-----END ECH CONFIGS-----"
-            ]
-        });
-    }
-}
-
-pub(super) fn apply_xray_ech(tls: &mut Value, inbound: &Inbound) {
-    if let Some(ech) = inbound_ech_b64(inbound) {
-        tls["echConfigList"] = json!(ech);
-    }
 }
 
 pub(super) fn find_detour_inbound<'a>(

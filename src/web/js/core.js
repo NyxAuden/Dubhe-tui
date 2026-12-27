@@ -612,3 +612,90 @@ export function renderCurrentTab() {
     render(main);
   }
 }
+
+// ============================================================================
+// Declarative Form Schema Primitives & Shared Quota Helper
+// ============================================================================
+
+export function quotaToDisplay(quotaBytes, defaultUnit = "GB") {
+  const q = quotaBytes || 0;
+  if (q <= 0) return { val: 0, unit: defaultUnit };
+  const tb = q / 1099511627776;
+  if (tb >= 1 && Math.abs(tb * 10 - Math.round(tb * 10)) < 0.01) return { val: Number(tb.toFixed(2)), unit: "TB" };
+  return q < 1073741824
+    ? { val: Number((q / 1048576).toFixed(2)), unit: "MB" }
+    : { val: Number((q / 1073741824).toFixed(2)), unit: "GB" };
+}
+
+export function renderField(spec, val) {
+  const { name, label, type = "text", placeholder, min, max, step, required, readonly, id, rows, cap, hint, autocomplete, options, def, parse } = spec;
+  const raw = val !== undefined && val !== null ? val : (def ?? "");
+  const attrs = [
+    id ? `id="${esc(id)}"` : "",
+    `name="${esc(name)}"`,
+    placeholder !== undefined ? `placeholder="${esc(placeholder)}"` : "",
+    min !== undefined ? `min="${min}"` : "",
+    max !== undefined ? `max="${max}"` : "",
+    step !== undefined ? `step="${step}"` : "",
+    autocomplete ? `autocomplete="${esc(autocomplete)}"` : "",
+    required ? "required" : "",
+    readonly ? "readonly" : "",
+  ].filter(Boolean).join(" ");
+  const capAttr = cap ? ` data-cap="${esc(cap)}"` : "";
+  const hintHtml = hint ? `<small class="muted">${esc(hint)}</small>` : "";
+  if (type === "checkbox") {
+    return `<label class="check-line"${capAttr}><input type="checkbox" ${attrs} ${raw ? "checked" : ""}><span>${esc(label)}</span>${hintHtml}</label>`;
+  }
+  const fv = parse === "csv" && Array.isArray(raw) ? raw.join(", ") : parse === "json" && raw && typeof raw === "object" ? JSON.stringify(raw) : raw;
+  let ctrl;
+  if (type === "select") {
+    const cur = raw === true ? "true" : raw === false ? "false" : String(raw);
+    ctrl = `<select ${attrs}>${(options || []).map((o) => {
+      const [ov, ol] = Array.isArray(o) ? o : [o, o];
+      return `<option value="${esc(ov)}" ${cur === String(ov) ? "selected" : ""}>${esc(ol)}</option>`;
+    }).join("")}</select>`;
+  } else if (type === "textarea") {
+    ctrl = `<textarea ${attrs}${rows ? ` rows="${rows}"` : ""}>${esc(fv)}</textarea>`;
+  } else {
+    ctrl = `<input type="${type}" ${attrs} value="${esc(fv)}">`;
+  }
+  return `<label class="field"${capAttr}><span>${esc(label)}</span>${ctrl}${hintHtml}</label>`;
+}
+
+export function renderRow(specs, values = {}, cols = 2) {
+  const cls = cols === "group" ? "toolbar-group" : cols === 3 ? "field-row-3" : "field-row";
+  return `<div class="${cls}">${specs.map((s) => renderField(s, s.val !== undefined ? s.val : values[s.key || s.name])).join("")}</div>`;
+}
+
+export function readFields(fd, specs) {
+  const out = {};
+  for (const s of specs) {
+    const k = s.key || s.name;
+    if (s.type === "checkbox") { out[k] = fd.get(s.name) === "on"; continue; }
+    const raw = String(fd.get(s.name) ?? "").trim();
+    if (s.parse === "json") {
+      if (!raw) out[k] = undefined;
+      else { try { out[k] = JSON.parse(raw); } catch (e) { throw new Error(`${s.jsonLabel || s.label || s.name} JSON 错误: ${e.message}`); } }
+    } else if (s.parse === "csv") {
+      const arr = raw ? raw.split(",").map((x) => x.trim()).filter(Boolean) : [];
+      out[k] = arr.length ? arr : undefined;
+    } else if (s.parse === "tribool") {
+      out[k] = raw === "true" ? true : raw === "false" ? false : undefined;
+    } else if (s.type === "number" || s.parse === "num") {
+      const n = raw === "" ? NaN : Number(raw);
+      out[k] = Number.isFinite(n) ? n : undefined;
+    } else {
+      out[k] = raw || undefined;
+    }
+  }
+  return out;
+}
+
+export function applySchemaToParams(fd, params, specs) {
+  const vals = readFields(fd, specs);
+  for (const [k, v] of Object.entries(vals)) {
+    if (v === undefined || v === null || v === "") delete params[k];
+    else params[k] = v;
+  }
+  return vals;
+}
