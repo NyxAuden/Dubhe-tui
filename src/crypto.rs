@@ -1,15 +1,17 @@
 //! 密钥生成、常量时间 Bearer 认证与 0600 原子写文件工具。
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use rand::TryRng as _;
+use rand::{RngExt as _, TryRng as _};
+use reqwest::Url;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -140,6 +142,79 @@ pub fn validate_dns_name(raw: &str, label: &str) -> Result<String> {
     rustls_pki_types::DnsName::try_from(name.to_owned())
         .map_err(|_| anyhow::anyhow!("{label} 必须是有效 DNS 域名"))?;
     Ok(name.to_owned())
+}
+
+/// 严格校验远端 Agent 控制面 URL：
+/// - 禁止控制字符、userinfo（username/password）、query 与 fragment；
+/// - 仅允许 `https`；仅当 host 为显式回环（`127.0.0.1`、`::1`、`localhost`）时允许 `http`。
+pub fn validate_agent_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("agent_url 不得为空");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("agent_url 不得包含控制字符");
+    }
+    let url = Url::parse(trimmed).context("agent_url 不是合法 URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("agent_url 不得包含用户名或密码");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("agent_url 不得包含查询参数或片段");
+    }
+    let Some(host) = url.host_str() else {
+        bail!("agent_url 缺少主机名");
+    };
+    let is_explicit_loopback =
+        matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_explicit_loopback => {}
+        "http" => bail!("远端 agent_url 必须使用 https（仅允许对本机回环地址使用 http）"),
+        other => bail!("agent_url 不支持协议 scheme: {other}"),
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
+
+/// 高可用离线兜底伪装目标列表（均要求：纯国外 + 无大陆本土节点 + 无 GFW 封锁 + 非 Cloudflare）。
+pub const FALLBACK_CAMOUFLAGE_TARGETS: &[&str] = &[
+    "www.debian.org",
+    "www.freebsd.org",
+    "www.ietf.org",
+    "www.iana.org",
+    "www.hetzner.com",
+    "www.cisco.com",
+    "www.oracle.com",
+    "aws.amazon.com",
+];
+
+/// 判断目标字段是否要求自动优选（空字符串或 `auto`）。
+pub fn is_auto_target(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        None | Some("") => true,
+        Some(s) => s.eq_ignore_ascii_case("auto"),
+    }
+}
+
+/// 离线/失败时的多样化兜底选择（避开当前节点已有入站占用的目标）。
+pub fn fallback_diverse_target(exclude_domains: &[String]) -> String {
+    let excluded: HashSet<String> = exclude_domains
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pool: Vec<&str> = FALLBACK_CAMOUFLAGE_TARGETS
+        .iter()
+        .copied()
+        .filter(|d| !excluded.contains(*d))
+        .collect();
+    let candidates = if pool.is_empty() {
+        FALLBACK_CAMOUFLAGE_TARGETS
+    } else {
+        &pool
+    };
+    let mut rng = rand::rng();
+    candidates[rng.random_range(0..candidates.len())].to_owned()
 }
 
 /// 生成标准 RFC 9849 ECH 密钥对（`DHKEM(X25519, HKDF-SHA256)` + AES-128-GCM / ChaCha20-Poly1305 / AES-256-GCM）。

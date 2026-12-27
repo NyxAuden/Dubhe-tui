@@ -7,6 +7,7 @@ mod action;
 mod clipboard;
 mod forms;
 mod handlers;
+mod modal_handlers;
 mod modals;
 mod state;
 mod theme;

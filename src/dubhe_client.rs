@@ -9,6 +9,8 @@ use tokio::time::Instant;
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Client;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::crypto::write_private_atomic;
@@ -51,60 +53,72 @@ impl DubheAdminClient {
         }
     }
 
-    pub async fn healthz(&self) -> Result<()> {
-        let resp = self
-            .http
-            .get(format!("{}/healthz", self.base_url))
+    async fn send_checked(
+        &self,
+        req: reqwest::RequestBuilder,
+        label: &str,
+    ) -> Result<reqwest::Response> {
+        let resp = req
             .bearer_auth(&self.token)
             .send()
             .await
-            .context("请求 dubhe /healthz 失败")?;
+            .with_context(|| format!("请求 dubhe {label} 失败"))?;
         if !resp.status().is_success() {
-            bail!("dubhe /healthz 返回状态码 {}", resp.status());
+            bail!("dubhe {label} 返回状态码 {}", resp.status());
         }
+        Ok(resp)
+    }
+
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        self.send_checked(self.http.get(format!("{}{path}", self.base_url)), path)
+            .await?
+            .json()
+            .await
+            .with_context(|| format!("解析 dubhe {path} 响应 JSON 失败"))
+    }
+
+    async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: Option<&B>,
+        label: &str,
+    ) -> Result<T> {
+        let mut req = self.http.post(format!("{}{path}", self.base_url));
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        self.send_checked(req, label)
+            .await?
+            .json()
+            .await
+            .with_context(|| format!("解析 dubhe {label} 响应 JSON 失败"))
+    }
+
+    async fn delete_ok(&self, path: &str, label: &str) -> Result<()> {
+        self.send_checked(self.http.delete(format!("{}{path}", self.base_url)), label)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn healthz(&self) -> Result<()> {
+        self.send_checked(
+            self.http.get(format!("{}/healthz", self.base_url)),
+            "/healthz",
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn status(&self) -> Result<DubheStatus> {
-        let resp = self
-            .http
-            .get(format!("{}/status", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /status 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /status 返回状态码 {}", resp.status());
-        }
-        resp.json().await.context("解析 dubhe /status 失败")
+        self.get_json("/status").await
     }
 
     pub async fn stats(&self) -> Result<DubheStats> {
-        let resp = self
-            .http
-            .get(format!("{}/stats", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /stats 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /stats 返回状态码 {}", resp.status());
-        }
-        resp.json().await.context("解析 dubhe /stats 失败")
+        self.get_json("/stats").await
     }
 
     pub async fn user_stats(&self) -> Result<Vec<DubheUserStat>> {
-        let resp = self
-            .http
-            .get(format!("{}/stats/users", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /stats/users 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /stats/users 返回状态码 {}", resp.status());
-        }
-        resp.json().await.context("解析 dubhe /stats/users 失败")
+        self.get_json("/stats/users").await
     }
 
     pub async fn set_user_limits(
@@ -124,21 +138,10 @@ impl DubheAdminClient {
         if let Some(e) = expires_at_ms {
             params.push(format!("expires_at_ms={e}"));
         }
-        let url = format!("{}/stats/users/limits?{}", self.base_url, params.join("&"));
-        let resp = self
-            .http
-            .post(url)
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /stats/users/limits 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /stats/users/limits 返回状态码 {}", resp.status());
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .context("解析 dubhe /stats/users/limits 响应 JSON 失败")?;
+        let path = format!("/stats/users/limits?{}", params.join("&"));
+        let body: Value = self
+            .post_json::<(), Value>(&path, None, "/stats/users/limits")
+            .await?;
         let updated = body
             .get("updated")
             .and_then(Value::as_u64)
@@ -163,20 +166,10 @@ impl DubheAdminClient {
         } else {
             format!("?{}", params.join("&"))
         };
-        let resp = self
-            .http
-            .post(format!("{}/stats/users/reset{query}", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /stats/users/reset 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /stats/users/reset 返回状态码 {}", resp.status());
-        }
-        let body: Value = resp
-            .json()
-            .await
-            .context("解析 dubhe /stats/users/reset 响应 JSON 失败")?;
+        let path = format!("/stats/users/reset{query}");
+        let body: Value = self
+            .post_json::<(), Value>(&path, None, "/stats/users/reset")
+            .await?;
         let reset = body
             .get("reset")
             .and_then(Value::as_u64)
@@ -185,17 +178,7 @@ impl DubheAdminClient {
     }
 
     pub async fn connections(&self) -> Result<Vec<DubheConnection>> {
-        let resp = self
-            .http
-            .get(format!("{}/connections", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("请求 dubhe /connections 失败")?;
-        if !resp.status().is_success() {
-            bail!("dubhe /connections 返回状态码 {}", resp.status());
-        }
-        let body: DubheConnectionsResponse = resp.json().await.context("解析连接列表失败")?;
+        let body: DubheConnectionsResponse = self.get_json("/connections").await?;
         Ok(body.connections)
     }
 
@@ -211,17 +194,7 @@ impl DubheAdminClient {
     }
 
     pub async fn close_all_connections(&self) -> Result<()> {
-        let resp = self
-            .http
-            .delete(format!("{}/connections", self.base_url))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .context("断开全部连接失败")?;
-        if !resp.status().is_success() {
-            bail!("断开全部连接返回 {}", resp.status());
-        }
-        Ok(())
+        self.delete_ok("/connections", "断开全部连接").await
     }
 }
 
@@ -267,6 +240,26 @@ pub async fn apply_local_config(
     .await
 }
 
+struct LocalApplyCtx<'a> {
+    dubhe_bin: &'a str,
+    config_path: &'a Path,
+    api_addr: &'a str,
+    api_token: &'a str,
+    pid_file: Option<&'a Path>,
+    explicit_pid: Option<u32>,
+    deployment_id: &'a str,
+    config: &'a Value,
+    admin_client: Option<&'a DubheAdminClient>,
+}
+
+struct RollbackCtx<'a> {
+    ctx: &'a LocalApplyCtx<'a>,
+    client: &'a DubheAdminClient,
+    pid: u32,
+    rendered: &'a str,
+    previous: Option<&'a [u8]>,
+}
+
 /// 同 [`apply_local_config`]，但支持复用既有的 [`DubheAdminClient`] 连接池。
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_local_config_with_client(
@@ -280,9 +273,98 @@ pub async fn apply_local_config_with_client(
     config: &Value,
     admin_client: Option<&DubheAdminClient>,
 ) -> Result<AgentApplyResponse> {
-    let rendered = serde_json::to_string_pretty(config)? + "\n";
+    apply_local_with_ctx(LocalApplyCtx {
+        dubhe_bin,
+        config_path,
+        api_addr,
+        api_token,
+        pid_file,
+        explicit_pid,
+        deployment_id,
+        config,
+        admin_client,
+    })
+    .await
+}
+
+async fn apply_local_with_ctx(ctx: LocalApplyCtx<'_>) -> Result<AgentApplyResponse> {
+    let rendered = serde_json::to_string_pretty(ctx.config)? + "\n";
 
     // 1. 写入同目录唯一临时文件并用 `dubhe check` 做严格语法/端口/证书校验。
+    run_dubhe_check(ctx.dubhe_bin, ctx.config_path, ctx.deployment_id, &rendered).await?;
+
+    // 2. 校验通过前备份旧配置，校验通过后原子替换正式配置文件（0600）。
+    let previous = tokio::fs::read(ctx.config_path).await.ok();
+    write_private_atomic(ctx.config_path, rendered.as_bytes())?;
+
+    // 3. 定位并校验 dubhe PID 后发送 SIGHUP。
+    let pid = match resolve_verified_pid(&ctx) {
+        Ok(pid) => pid,
+        Err(msg) => return Ok(write_only_response(msg)),
+    };
+
+    if let Err(err) = send_sighup(pid) {
+        let rollback_note = restore_previous_config(ctx.config_path, previous.as_deref());
+        return Err(err.context(format!("发送 SIGHUP 失败{rollback_note}")));
+    }
+
+    // 4. 轮询回环 `/status` 等待 `deployment_id` 落地确认（优先复用既有连接池）。
+    let owned_client;
+    let client = match ctx.admin_client {
+        Some(existing) => existing,
+        None => {
+            owned_client = DubheAdminClient::new(ctx.api_addr, ctx.api_token)?;
+            &owned_client
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut last_status: Option<DubheStatus> = None;
+
+    while Instant::now() < deadline {
+        if let Ok(status) = client.status().await {
+            if let Some(resp) = check_apply_status(
+                &status,
+                ctx.deployment_id,
+                ctx.config_path,
+                previous.as_deref(),
+            ) {
+                return Ok(resp);
+            }
+            last_status = Some(status);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    // 轮询窗口结束、进入受控回滚分支前再复查一次 /status，防止刚落地或已拒绝的新配置被误回滚。
+    if let Ok(status) = client.status().await {
+        if let Some(resp) = check_apply_status(
+            &status,
+            ctx.deployment_id,
+            ctx.config_path,
+            previous.as_deref(),
+        ) {
+            return Ok(resp);
+        }
+        last_status = Some(status);
+    }
+
+    // 5. 超时：运行态未知，按需执行受控回滚。
+    let rb = RollbackCtx {
+        ctx: &ctx,
+        client,
+        pid,
+        rendered: &rendered,
+        previous: previous.as_deref(),
+    };
+    Ok(attempt_controlled_rollback(rb, last_status).await)
+}
+
+async fn run_dubhe_check(
+    dubhe_bin: &str,
+    config_path: &Path,
+    deployment_id: &str,
+    rendered: &str,
+) -> Result<()> {
     let safe_dep: String = deployment_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
@@ -309,181 +391,142 @@ pub async fn apply_local_config_with_client(
         let stdout = String::from_utf8_lossy(&output.stdout);
         bail!("dubhe check 校验失败: {} {}", stdout.trim(), stderr.trim());
     }
+    Ok(())
+}
 
-    // 2. 校验通过前备份旧配置，校验通过后原子替换正式配置文件（0600）。
-    let previous = tokio::fs::read(config_path).await.ok();
-    write_private_atomic(config_path, rendered.as_bytes())?;
-
-    // 3. 定位并校验 dubhe PID 后发送 SIGHUP。显式 PID 与自动发现都必须是
-    //    配置的可执行文件，且命令行包含 `run` 与目标 `-c/--config <config_path>`。
+fn resolve_verified_pid(ctx: &LocalApplyCtx<'_>) -> std::result::Result<u32, String> {
     let mut pid_reject_note = None;
-    let pid = if let Some(pid) = explicit_pid {
-        if is_expected_dubhe_process(pid, dubhe_bin, config_path) {
+    let pid = if let Some(pid) = ctx.explicit_pid {
+        if is_expected_dubhe_process(pid, ctx.dubhe_bin, ctx.config_path) {
             Some(pid)
         } else {
             pid_reject_note = Some(format!(
                 "显式 PID {pid} 未通过 Dubhe 进程校验（可执行文件或配置路径不匹配）"
             ));
-            resolve_dubhe_pid_for_bin(dubhe_bin, pid_file, config_path)
+            resolve_dubhe_pid_for_bin(ctx.dubhe_bin, ctx.pid_file, ctx.config_path)
         }
     } else {
-        resolve_dubhe_pid_for_bin(dubhe_bin, pid_file, config_path)
+        resolve_dubhe_pid_for_bin(ctx.dubhe_bin, ctx.pid_file, ctx.config_path)
     };
     let Some(pid) = pid else {
         let detail = pid_reject_note
             .map(|note| format!("；{note}"))
             .unwrap_or_default();
-        return Ok(AgentApplyResponse {
-            applied: false,
-            mode: "write_only".into(),
-            result: "unconfirmed".into(),
-            active_deployment_id: None,
-            active_revision: 0,
-            message: format!(
-                "配置已校验并写入 {}（未检测到可确认的运行中 Dubhe 进程，未发 SIGHUP；运行态未确认）{detail}",
-                config_path.display()
-            ),
-        });
+        return Err(format!(
+            "配置已校验并写入 {}（未检测到可确认的运行中 Dubhe 进程，未发 SIGHUP；运行态未确认）{detail}",
+            ctx.config_path.display()
+        ));
     };
 
     // 发送信号前再次校验，缩小 PID 复用竞态窗口。
-    if !is_expected_dubhe_process(pid, dubhe_bin, config_path) {
-        return Ok(AgentApplyResponse {
-            applied: false,
-            mode: "write_only".into(),
-            result: "unconfirmed".into(),
-            active_deployment_id: None,
-            active_revision: 0,
-            message: format!(
-                "配置已校验并写入 {}，但 PID {pid} 在发送 SIGHUP 前未通过 Dubhe 进程校验（可执行文件或配置路径不匹配），未发信号；运行态未确认",
-                config_path.display()
-            ),
-        });
+    if !is_expected_dubhe_process(pid, ctx.dubhe_bin, ctx.config_path) {
+        return Err(format!(
+            "配置已校验并写入 {}，但 PID {pid} 在发送 SIGHUP 前未通过 Dubhe 进程校验（可执行文件或配置路径不匹配），未发信号；运行态未确认",
+            ctx.config_path.display()
+        ));
     }
+    Ok(pid)
+}
 
-    if let Err(err) = send_sighup(pid) {
-        let rollback_note = restore_previous_config(config_path, previous.as_deref());
-        return Err(err.context(format!("发送 SIGHUP 失败{rollback_note}")));
+fn check_apply_status(
+    status: &DubheStatus,
+    deployment_id: &str,
+    config_path: &Path,
+    previous: Option<&[u8]>,
+) -> Option<AgentApplyResponse> {
+    applied_response_if_matched(status, deployment_id)
+        .or_else(|| rejected_response_if_matched(status, deployment_id, config_path, previous))
+}
+
+fn write_only_response(message: String) -> AgentApplyResponse {
+    AgentApplyResponse {
+        applied: false,
+        mode: "write_only".into(),
+        result: "unconfirmed".into(),
+        active_deployment_id: None,
+        active_revision: 0,
+        message,
     }
+}
 
-    // 4. 轮询回环 `/status` 等待 `deployment_id` 落地确认（优先复用既有连接池）。
-    let owned_client;
-    let client = match admin_client {
-        Some(existing) => existing,
-        None => {
-            owned_client = DubheAdminClient::new(api_addr, api_token)?;
-            &owned_client
-        }
-    };
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut last_status: Option<DubheStatus> = None;
-
-    while Instant::now() < deadline {
-        if let Ok(status) = client.status().await {
-            if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
-                return Ok(resp);
-            }
-            if let Some(resp) = rejected_response_if_matched(
-                &status,
-                deployment_id,
-                config_path,
-                previous.as_deref(),
-            ) {
-                return Ok(resp);
-            }
-            last_status = Some(status);
-        }
-        tokio::time::sleep(Duration::from_millis(120)).await;
-    }
-
-    // 轮询窗口结束、进入受控回滚分支前再复查一次 /status，防止刚落地或已拒绝的新配置被误回滚或误发 SIGHUP。
-    if let Ok(status) = client.status().await {
-        if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
-            return Ok(resp);
-        }
-        if let Some(resp) =
-            rejected_response_if_matched(&status, deployment_id, config_path, previous.as_deref())
-        {
-            return Ok(resp);
-        }
-        last_status = Some(status);
-    }
-
-    // 5. 超时：运行态未知。不能只恢复磁盘文件而假设内核仍在跑旧配置：
-    //    - 从未拿到 /status 或没有旧配置可回滚时，保留本次新配置在磁盘并明确返回 unknown；
-    //    - /status 可达且存在旧配置时，执行受控回滚（恢复旧文件 + 再次 SIGHUP），
-    //      只有轮询确认旧 deployment_id 已生效才报告 rolled_back，否则返回 unknown。
+/// 超时受控回滚：仅当 `/status` 可达且存在旧配置时才恢复旧文件并再次 SIGHUP，
+/// 只有轮询确认旧 `deployment_id` 生效才报告 `rolled_back`，否则返回 `unknown`。
+async fn attempt_controlled_rollback(
+    rb: RollbackCtx<'_>,
+    last_status: Option<DubheStatus>,
+) -> AgentApplyResponse {
     let (active_dep, active_rev) = last_status
         .as_ref()
         .map(|s| (s.active_deployment_id.clone(), s.active_revision))
         .unwrap_or((None, 0));
-    let Some(previous_bytes) = previous.as_deref() else {
-        return Ok(unknown_timeout_response(
+    let Some(previous_bytes) = rb.previous else {
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id；磁盘无旧配置可回滚，保留本次新配置，运行态未确认（unknown）"
                 .into(),
-        ));
+        );
     };
     if last_status.is_none() {
-        return Ok(unknown_timeout_response(
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id 且 /status 不可达；磁盘保留本次新配置，未执行磁盘回滚，运行态未确认（unknown）"
                 .into(),
-        ));
+        );
     }
-    if !is_expected_dubhe_process(pid, dubhe_bin, config_path) {
-        return Ok(unknown_timeout_response(
+    if !is_expected_dubhe_process(rb.pid, rb.ctx.dubhe_bin, rb.ctx.config_path) {
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             format!(
-                "已发送 SIGHUP，但 8s 内未确认生效；PID {pid} 已不匹配目标 Dubhe 进程，磁盘保留本次新配置，未执行回滚，运行态未确认（unknown）"
+                "已发送 SIGHUP，但 8s 内未确认生效；PID {} 已不匹配目标 Dubhe 进程，磁盘保留本次新配置，未执行回滚，运行态未确认（unknown）",
+                rb.pid
             ),
-        ));
+        );
     }
-    if let Err(err) = write_private_atomic(config_path, previous_bytes) {
-        return Ok(unknown_timeout_response(
+    if let Err(err) = write_private_atomic(rb.ctx.config_path, previous_bytes) {
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             format!(
                 "已发送 SIGHUP，但 8s 内未确认生效；恢复磁盘旧配置失败: {err}，运行态未确认（unknown）"
             ),
-        ));
+        );
     }
-    if let Err(err) = send_sighup(pid) {
-        let restore_note = match write_private_atomic(config_path, rendered.as_bytes()) {
+    if let Err(err) = send_sighup(rb.pid) {
+        let restore_note = match write_private_atomic(rb.ctx.config_path, rb.rendered.as_bytes()) {
             Ok(()) => "已把本次新配置重新写回磁盘".to_owned(),
             Err(restore_err) => format!("重新写回本次新配置也失败: {restore_err}"),
         };
-        return Ok(unknown_timeout_response(
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             format!(
                 "已发送 SIGHUP，但 8s 内未确认生效；恢复旧配置后发送回滚 SIGHUP 失败: {err}，{restore_note}；运行态未确认（unknown）"
             ),
-        ));
+        );
     }
 
     let Some(previous_dep_id) = deployment_id_from_config(previous_bytes) else {
-        return Ok(unknown_timeout_response(
+        return unknown_timeout_response(
             active_dep,
             active_rev,
             "已发送 SIGHUP，但 8s 内未确认生效；已恢复磁盘旧配置并发送回滚 SIGHUP，但旧配置缺少 deployment_id，无法确认运行态（unknown）"
                 .into(),
-        ));
+        );
     };
 
     let rollback_deadline = Instant::now() + Duration::from_secs(3);
     let mut rollback_status: Option<DubheStatus> = None;
     while Instant::now() < rollback_deadline {
-        if let Ok(status) = client.status().await {
+        if let Ok(status) = rb.client.status().await {
             let settled = status
                 .last_apply
                 .as_ref()
                 .is_none_or(|rec| rec.result != "pending");
             if settled && status.active_deployment_id.as_deref() == Some(previous_dep_id.as_str()) {
-                return Ok(AgentApplyResponse {
+                return AgentApplyResponse {
                     applied: false,
                     mode: "timeout".into(),
                     result: "rolled_back".into(),
@@ -492,7 +535,7 @@ pub async fn apply_local_config_with_client(
                     message: format!(
                         "已发送 SIGHUP，但 8s 内未确认新配置生效；已恢复磁盘旧配置并确认内核回滚至旧 deployment_id {previous_dep_id}（受控回滚已确认）"
                     ),
-                });
+                };
             }
             rollback_status = Some(status);
         }
@@ -503,12 +546,12 @@ pub async fn apply_local_config_with_client(
         .or(last_status)
         .map(|s| (s.active_deployment_id, s.active_revision))
         .unwrap_or((None, 0));
-    Ok(unknown_timeout_response(
+    unknown_timeout_response(
         dep,
         rev,
         "已发送 SIGHUP，但 8s 内未确认新配置生效；已恢复磁盘旧配置并发送回滚 SIGHUP，但未能在确认窗口内确认内核运行态（unknown），请人工核查"
             .into(),
-    ))
+    )
 }
 
 fn applied_response_if_matched(
@@ -836,133 +879,5 @@ pub fn send_sighup(_pid: u32) -> Result<()> {
 }
 
 #[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use axum::routing::get;
-    use axum::{Json, Router};
-    use serde_json::json;
-    use std::os::unix::fs::PermissionsExt;
-    use tempfile::TempDir;
-
-    struct ChildGuard(std::process::Child);
-
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    #[tokio::test]
-    async fn apply_local_config_restores_previous_file_on_kernel_reject() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("config.json");
-        let original = r#"{"old":true}"#;
-        std::fs::write(&config_path, original).unwrap();
-
-        let mock_dubhe = dir.path().join("mock-dubhe");
-        std::fs::write(
-            &mock_dubhe,
-            "#!/bin/sh\nif [ \"$1\" = check ]; then exit 0; fi\ntrap '' HUP\nsleep 10\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&mock_dubhe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // 以 `run -c <config_path>` 启动忽略 SIGHUP 的占位进程，满足 PID 校验。
-        let dummy = ChildGuard(
-            Command::new(&mock_dubhe)
-                .args(["run", "-c"])
-                .arg(&config_path)
-                .spawn()
-                .unwrap(),
-        );
-        let dummy_pid = dummy.0.id();
-
-        let dep_id = "dep-reject-test";
-        let app = Router::new().route(
-            "/status",
-            get(move || async move {
-                Json(json!({
-                    "api_version": 1,
-                    "instance_id": "mock-dubhe",
-                    "active_revision": 3,
-                    "active_deployment_id": "dep-old",
-                    "last_apply": {
-                        "attempt": 4,
-                        "requested_deployment_id": dep_id,
-                        "mode": "hot",
-                        "result": "rejected",
-                        "error_code": "invalid_config"
-                    }
-                }))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let srv = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-
-        let new_cfg = json!({ "new": true });
-        let resp = apply_local_config_with_client(
-            mock_dubhe.to_str().unwrap(),
-            &config_path,
-            &addr.to_string(),
-            "test-token-0123456789",
-            None,
-            Some(dummy_pid),
-            dep_id,
-            &new_cfg,
-            None,
-        )
-        .await
-        .unwrap();
-
-        srv.abort();
-        drop(dummy);
-
-        assert!(!resp.applied);
-        assert_eq!(resp.result, "rejected");
-        assert!(
-            resp.message.contains("已自动回滚磁盘配置"),
-            "消息应包含回滚确认，实际: {}",
-            resp.message
-        );
-        let disk_after = std::fs::read_to_string(&config_path).unwrap();
-        assert_eq!(disk_after, original);
-    }
-
-    #[tokio::test]
-    async fn apply_local_config_reports_not_running_when_pid_invalid_or_missing() {
-        let dir = TempDir::new().unwrap();
-        let config_path = dir.path().join("config.json");
-        std::fs::write(&config_path, r#"{"old":true}"#).unwrap();
-        let mock_dubhe = dir.path().join("mock-dubhe");
-        std::fs::write(&mock_dubhe, "#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::set_permissions(&mock_dubhe, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        // 当前进程不是目标 dubhe 进程，显式 PID 必须被拒绝且不得发送 SIGHUP。
-        let resp = apply_local_config_with_client(
-            mock_dubhe.to_str().unwrap(),
-            &config_path,
-            "127.0.0.1:1",
-            "test-token-0123456789",
-            None,
-            Some(std::process::id()),
-            "dep-not-running-test",
-            &json!({ "new": true }),
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert!(!resp.applied);
-        assert_eq!(resp.mode, "write_only");
-        assert_eq!(resp.result, "unconfirmed");
-        assert!(
-            std::fs::read_to_string(&config_path)
-                .unwrap()
-                .contains("\"new\"")
-        );
-    }
-}
+#[path = "dubhe_client_tests.rs"]
+mod tests;

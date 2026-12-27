@@ -10,6 +10,31 @@ use crate::models::{CreateNodeRequest, Node, NodeDeployment, NodeExtraConfig, No
 use super::Store;
 use super::billing::initial_reset_ym_for_day;
 
+/// 节点运行态局部更新参数（实现 `Default`，未显式指定的字段保持原值）。
+#[derive(Debug, Clone, Default)]
+pub struct NodeRuntimeUpdate<'a> {
+    pub online: bool,
+    pub last_error: Option<&'a str>,
+    pub active_deployment_id: Option<&'a str>,
+    pub active_revision: Option<i64>,
+    pub last_apply_result: Option<&'a str>,
+    pub active_connections: Option<i64>,
+    pub total_uplink: Option<i64>,
+    pub total_downlink: Option<i64>,
+}
+
+/// 节点配置部署历史记录参数。
+#[derive(Debug, Clone)]
+pub struct DeploymentRecord<'a> {
+    pub deployment_id: &'a str,
+    pub business_hash: &'a str,
+    pub mode: &'a str,
+    pub result: &'a str,
+    pub active_users: usize,
+    pub config_json: &'a str,
+    pub message: &'a str,
+}
+
 impl Store {
     // ------------------------------------------------------------------------
     // 节点管理与部署历史
@@ -58,7 +83,7 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => Some(crate::node_ops::validate_agent_url(raw)?),
+            Some(raw) => Some(crate::crypto::validate_agent_url(raw)?),
             None => None,
         };
         if req.mode == NodeMode::Agent && agent_url.is_none() {
@@ -148,7 +173,7 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => Some(crate::node_ops::validate_agent_url(raw)?),
+            Some(raw) => Some(crate::crypto::validate_agent_url(raw)?),
             None => None,
         };
         if req.mode == NodeMode::Agent && agent_url.is_none() {
@@ -299,19 +324,7 @@ impl Store {
         Ok(changed > 0)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn update_node_runtime(
-        &self,
-        id: i64,
-        online: bool,
-        last_error: Option<&str>,
-        active_deployment_id: Option<&str>,
-        active_revision: Option<i64>,
-        last_apply_result: Option<&str>,
-        active_connections: Option<i64>,
-        total_uplink: Option<i64>,
-        total_downlink: Option<i64>,
-    ) -> Result<()> {
+    pub fn update_node_runtime(&self, id: i64, update: NodeRuntimeUpdate<'_>) -> Result<()> {
         let now_ms = Timestamp::now().as_millisecond();
         let conn = self.lock();
         conn.execute(
@@ -327,15 +340,15 @@ impl Store {
                 total_downlink = COALESCE(?9, total_downlink)
              WHERE id = ?10",
             params![
-                i64::from(online),
+                i64::from(update.online),
                 now_ms,
-                last_error,
-                active_deployment_id,
-                active_revision,
-                last_apply_result,
-                active_connections,
-                total_uplink,
-                total_downlink,
+                update.last_error,
+                update.active_deployment_id,
+                update.active_revision,
+                update.last_apply_result,
+                update.active_connections,
+                update.total_uplink,
+                update.total_downlink,
                 id,
             ],
         )?;
@@ -366,18 +379,7 @@ impl Store {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn record_node_deployment(
-        &self,
-        node_id: i64,
-        deployment_id: &str,
-        business_hash: &str,
-        mode: &str,
-        result: &str,
-        active_users: usize,
-        config_json: &str,
-        message: &str,
-    ) -> Result<()> {
+    pub fn record_node_deployment(&self, node_id: i64, rec: DeploymentRecord<'_>) -> Result<()> {
         let now_ms = Timestamp::now().as_millisecond();
         let conn = self.lock();
         conn.execute(
@@ -386,13 +388,13 @@ impl Store {
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 node_id,
-                deployment_id,
-                business_hash,
-                mode,
-                result,
-                active_users as i64,
-                config_json,
-                message,
+                rec.deployment_id,
+                rec.business_hash,
+                rec.mode,
+                rec.result,
+                rec.active_users as i64,
+                rec.config_json,
+                rec.message,
                 now_ms,
             ],
         )?;

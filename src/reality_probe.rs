@@ -93,46 +93,7 @@ pub const DEFAULT_REALITY_CANDIDATES: &[&str] = &[
     "www.mozilla.org",
 ];
 
-/// 高可用离线兜底列表（均要求：纯国外 + 无大陆本土节点 + 无 GFW 封锁 + 非 Cloudflare）。
-const FALLBACK_TARGETS: &[&str] = &[
-    "www.debian.org",
-    "www.freebsd.org",
-    "www.ietf.org",
-    "www.iana.org",
-    "www.hetzner.com",
-    "www.cisco.com",
-    "www.oracle.com",
-    "aws.amazon.com",
-];
-
-/// 判断目标字段是否要求自动优选（空字符串或 `auto`）。
-pub fn is_auto_target(val: Option<&str>) -> bool {
-    match val.map(str::trim) {
-        None | Some("") => true,
-        Some(s) => s.eq_ignore_ascii_case("auto"),
-    }
-}
-
-/// 离线/失败时的多样化兜底选择（避开当前节点已有入站占用的目标）。
-pub fn fallback_diverse_target(exclude_domains: &[String]) -> String {
-    let excluded: HashSet<String> = exclude_domains
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect();
-    let pool: Vec<&str> = FALLBACK_TARGETS
-        .iter()
-        .copied()
-        .filter(|d| !excluded.contains(*d))
-        .collect();
-    let candidates = if pool.is_empty() {
-        FALLBACK_TARGETS
-    } else {
-        &pool
-    };
-    let mut rng = rand::rng();
-    candidates[rng.random_range(0..candidates.len())].to_owned()
-}
+pub use crate::crypto::{fallback_diverse_target, is_auto_target};
 
 /// 在本机执行 REALITY / ShadowTLS 伪装目标并发探测与动态优选。
 pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeReport {
@@ -192,18 +153,15 @@ pub async fn probe_reality_targets(req: &RealityProbeRequest) -> RealityProbeRep
             let Ok(_permit) = sem.acquire_owned().await else {
                 return None;
             };
-            probe_single_domain(
-                &domain,
-                443,
-                &source,
+            let ctx = ProbeTargetCtx {
                 reference_ipv4,
                 host_has_ipv6,
                 allow_shared_cdn,
-                &local_ips,
-                tls,
+                local_ips: &local_ips,
+                tls_cfg: tls,
                 timeout,
-            )
-            .await
+            };
+            probe_single_domain(&domain, 443, &source, ctx).await
         }));
     }
 
@@ -318,18 +276,29 @@ pub fn pick_recommended_target(
     Some(tier[0].domain.clone())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ProbeTargetCtx<'a> {
+    reference_ipv4: Option<Ipv4Addr>,
+    host_has_ipv6: bool,
+    allow_shared_cdn: bool,
+    local_ips: &'a HashSet<IpAddr>,
+    tls_cfg: Arc<ClientConfig>,
+    timeout: Duration,
+}
+
 async fn probe_single_domain(
     domain: &str,
     port: u16,
     source: &str,
-    reference_ipv4: Option<Ipv4Addr>,
-    host_has_ipv6: bool,
-    allow_shared_cdn: bool,
-    local_ips: &HashSet<IpAddr>,
-    tls_cfg: Arc<ClientConfig>,
-    timeout: Duration,
+    ctx: ProbeTargetCtx<'_>,
 ) -> Option<RealityProbeCandidate> {
+    let ProbeTargetCtx {
+        reference_ipv4,
+        host_has_ipv6,
+        allow_shared_cdn,
+        local_ips,
+        tls_cfg,
+        timeout,
+    } = ctx;
     let addrs: Vec<SocketAddr> = tokio::time::timeout(timeout, lookup_host((domain, port)))
         .await
         .ok()?
@@ -1203,16 +1172,11 @@ fn detect_shared_cdn_cert(cert_der: &[u8]) -> Option<CdnClass> {
     found
 }
 
-#[allow(deprecated)]
-fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
-
 fn build_strict_tls_config() -> ClientConfig {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     // REALITY 强要求目标支持 X25519 密钥交换（拒绝仅支持 P-256 或触发 HRR 降级的目标）
-    let mut provider = ring_provider();
+    let mut provider = crate::tls::ring_provider();
     provider
         .kx_groups
         .retain(|g| g.name() == rustls::NamedGroup::X25519);
@@ -1260,14 +1224,14 @@ impl ServerCertVerifier for SanDiscoveryVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        ring_provider()
+        crate::tls::ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
 }
 
 fn build_cert_discovery_tls_config() -> ClientConfig {
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(crate::tls::ring_provider());
     let mut cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("rustls 默认协议版本配置有效")
@@ -1626,7 +1590,7 @@ mod tests {
                 "默认精选池不应包含国内/大陆边缘节点域名: {d}"
             );
         }
-        for &d in FALLBACK_TARGETS {
+        for &d in crate::crypto::FALLBACK_CAMOUFLAGE_TARGETS {
             assert!(!is_gfw_blocked_domain(d), "离线兜底池不应包含被墙域名: {d}");
             assert!(
                 !is_cn_domestic_or_edge_domain(d),

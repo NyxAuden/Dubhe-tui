@@ -940,16 +940,14 @@ fn inbound_rejects_half_filled_tls_and_ech_without_overwriting() {
     assert!(rr_alpn.contains("alpn=\"h2\""));
 
     // validate_agent_url 严格校验
-    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290").is_ok());
-    assert!(crate::node_ops::validate_agent_url("http://127.0.0.1:9290").is_ok());
-    assert!(crate::node_ops::validate_agent_url("http://[::1]:9290").is_ok());
-    assert!(crate::node_ops::validate_agent_url("http://localhost:9290").is_ok());
-    assert!(crate::node_ops::validate_agent_url("http://agent.example.com:9290").is_err());
-    assert!(
-        crate::node_ops::validate_agent_url("https://user:pass@agent.example.com:9290").is_err()
-    );
-    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290?a=1").is_err());
-    assert!(crate::node_ops::validate_agent_url("ftp://agent.example.com:9290").is_err());
-    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290\n").is_ok()); // trimmed
-    assert!(crate::node_ops::validate_agent_url("https://agent.example.com\x07:9290").is_err());
+    assert!(crate::crypto::validate_agent_url("https://agent.example.com:9290").is_ok());
+    assert!(crate::crypto::validate_agent_url("http://127.0.0.1:9290").is_ok());
+    assert!(crate::crypto::validate_agent_url("http://[::1]:9290").is_ok());
+    assert!(crate::crypto::validate_agent_url("http://localhost:9290").is_ok());
+    assert!(crate::crypto::validate_agent_url("http://agent.example.com:9290").is_err());
+    assert!(crate::crypto::validate_agent_url("https://user:pass@agent.example.com:9290").is_err());
+    assert!(crate::crypto::validate_agent_url("https://agent.example.com:9290?a=1").is_err());
+    assert!(crate::crypto::validate_agent_url("ftp://agent.example.com:9290").is_err());
+    assert!(crate::crypto::validate_agent_url("https://agent.example.com:9290\n").is_ok()); // trimmed
+    assert!(crate::crypto::validate_agent_url("https://agent.example.com\x07:9290").is_err());
 }

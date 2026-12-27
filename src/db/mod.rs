@@ -22,6 +22,8 @@ mod nodes;
 mod schema;
 mod users;
 
+pub use nodes::{DeploymentRecord, NodeRuntimeUpdate};
+
 #[cfg(test)]
 mod tests;
 
@@ -63,12 +65,9 @@ impl Store {
                 .mode(0o600)
                 .open(path)
                 .with_context(|| format!("创建数据库文件失败: {}", path.display()))?;
-            tighten_db_file_permissions(path)?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("打开 SQLite 数据库失败: {}", path.display()))?;
-        #[cfg(unix)]
-        tighten_db_file_permissions(path)?;
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let store = schema::init_conn(conn, Some(canonical))?;
         #[cfg(unix)]

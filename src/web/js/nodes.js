@@ -9,6 +9,13 @@ import {
 
 const UNIT_FACTOR = { TB: 1099511627776, GB: 1073741824, MB: 1048576 };
 
+function applyResultBadgeClass(result) {
+  if (["ok", "applied", "hot_reloaded", "staged"].includes(result)) return "badge-ok";
+  if (["unconfirmed", "unknown", "written"].includes(result)) return "badge-warn";
+  if (["rejected", "rolled_back", "failed", "timeout"].includes(result)) return "badge-err";
+  return "badge-muted";
+}
+
 function renderNodeRow(n, inboundCountByNode) {
   const ibCnt = inboundCountByNode[n.id] || 0;
   const nodeUsed = (n.used_uplink || 0) + (n.used_downlink || 0);
@@ -42,7 +49,7 @@ function renderNodeRow(n, inboundCountByNode) {
         <div class="row-actions">
           <span class="badge ${n.online ? "badge-ok" : "badge-err"}">${n.online ? "在线" : "离线"}</span>
           <span class="badge badge-muted">Rev #${n.active_revision}</span>
-          ${n.last_apply_result ? `<span class="badge badge-accent">${esc(n.last_apply_result)}</span>` : ""}
+          ${n.last_apply_result ? `<span class="badge ${applyResultBadgeClass(n.last_apply_result)}">${esc(n.last_apply_result)}</span>` : ""}
         </div>
         ${n.last_error
           ? `<div style="color:var(--err);font-size:12px;margin-top:3px;max-width:260px;" class="truncate" title="${esc(n.last_error)}">${esc(n.last_error)}</div>`
@@ -351,7 +358,7 @@ export async function openDeployHistoryModal(node) {
       <tr>
         <td class="mono" style="white-space:nowrap;">${esc(fmtShortTime(d.created_at_ms))}</td>
         <td class="mono">${esc(d.deployment_id.slice(0, 14))}${d.deployment_id === node.active_deployment_id ? ' <span class="badge badge-ok">当前</span>' : ""}</td>
-        <td><span class="badge badge-muted">${esc(d.mode)}</span> <span class="badge ${d.result === "ok" || d.result === "applied" || d.result === "hot_reloaded" ? "badge-ok" : "badge-warn"}">${esc(d.result)}</span></td>
+        <td><span class="badge badge-muted">${esc(d.mode)}</span> <span class="badge ${applyResultBadgeClass(d.result)}">${esc(d.result)}</span></td>
         <td>${d.active_users}</td>
         <td style="max-width:220px;" class="truncate" title="${esc(d.message)}">${esc(d.message || "-")}</td>
         <td><div class="row-actions"><button type="button" class="btn btn-ghost btn-xs" data-dep-view="${i}">JSON</button><button type="button" class="btn btn-danger btn-xs" data-dep-rollback="${esc(d.deployment_id)}">回滚</button></div></td>

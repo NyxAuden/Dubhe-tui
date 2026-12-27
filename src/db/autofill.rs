@@ -28,13 +28,13 @@ pub(super) fn autofill_inbound_params(
             if params.reality_short_id.as_deref().unwrap_or("").is_empty() {
                 params.reality_short_id = Some(crate::crypto::generate_short_id(8));
             }
-            if crate::reality_probe::is_auto_target(params.reality_target.as_deref()) {
-                params.reality_target = Some(crate::reality_probe::fallback_diverse_target(&[]));
+            if crate::crypto::is_auto_target(params.reality_target.as_deref()) {
+                params.reality_target = Some(crate::crypto::fallback_diverse_target(&[]));
             }
             if params.reality_target_port.is_none() {
                 params.reality_target_port = Some(443);
             }
-            if crate::reality_probe::is_auto_target(params.reality_server_name.as_deref()) {
+            if crate::crypto::is_auto_target(params.reality_server_name.as_deref()) {
                 params.reality_server_name = params.reality_target.clone();
             }
             if params.vless_flow.is_none() {
@@ -117,9 +117,9 @@ pub(super) fn autofill_inbound_params(
             }
         }
         InboundProtocol::ShadowTls => {
-            if crate::reality_probe::is_auto_target(params.shadowtls_handshake_server.as_deref()) {
+            if crate::crypto::is_auto_target(params.shadowtls_handshake_server.as_deref()) {
                 params.shadowtls_handshake_server =
-                    Some(crate::reality_probe::fallback_diverse_target(&[]));
+                    Some(crate::crypto::fallback_diverse_target(&[]));
             }
             if params.shadowtls_handshake_port.is_none() {
                 params.shadowtls_handshake_port = Some(443);

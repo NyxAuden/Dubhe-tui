@@ -2,8 +2,8 @@
 
 use axum::Json;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -32,23 +32,7 @@ pub(super) async fn api_qr_svg(
     Query(q): Query<QrQuery>,
 ) -> Result<Response, ApiErr> {
     auth(&headers, &state)?;
-    let svg = crate::format::render_svg_qr(&q.text).map_err(bad_req)?;
-    let mut resp = (StatusCode::OK, svg).into_response();
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        HeaderValue::from_static("nosniff"),
-    );
-    resp.headers_mut().insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; sandbox"),
-    );
-    resp.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    super::admin_ops::qr_svg_response(&q.text)
 }
 
 pub(super) async fn api_list_users(

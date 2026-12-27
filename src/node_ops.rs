@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Certificate, Client, Url};
+use reqwest::{Certificate, Client, RequestBuilder};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use crate::crypto::validate_agent_url;
 use crate::dubhe_client::{DubheAdminClient, apply_local_config_with_client};
 use crate::models::{
     AgentApplyRequest, AgentApplyResponse, AgentLogsResponse, DubheConnection,
@@ -18,38 +21,6 @@ use crate::models::{
     RealityProbeReport, RealityProbeRequest,
 };
 use crate::reality_probe::probe_reality_targets;
-
-/// 严格校验远端 Agent 控制面 URL：
-/// - 禁止控制字符、userinfo（username/password）、query 与 fragment；
-/// - 仅允许 `https`；仅当 host 为显式回环（`127.0.0.1`、`::1`、`localhost`）时允许 `http`。
-pub fn validate_agent_url(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("agent_url 不得为空");
-    }
-    if trimmed.chars().any(char::is_control) {
-        bail!("agent_url 不得包含控制字符");
-    }
-    let url = Url::parse(trimmed).context("agent_url 不是合法 URL")?;
-    if !url.username().is_empty() || url.password().is_some() {
-        bail!("agent_url 不得包含用户名或密码");
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        bail!("agent_url 不得包含查询参数或片段");
-    }
-    let Some(host) = url.host_str() else {
-        bail!("agent_url 缺少主机名");
-    };
-    let is_explicit_loopback =
-        matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost");
-    match url.scheme() {
-        "https" => {}
-        "http" if is_explicit_loopback => {}
-        "http" => bail!("远端 agent_url 必须使用 https（仅允许对本机回环地址使用 http）"),
-        other => bail!("agent_url 不支持协议 scheme: {other}"),
-    }
-    Ok(trimmed.trim_end_matches('/').to_owned())
-}
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -172,25 +143,75 @@ impl NodeClient {
         Ok((url, token))
     }
 
+    async fn agent_prepare<'a>(&self, node: &'a Node) -> Result<(Client, String, &'a str)> {
+        let (url, token) = self.agent_creds(node)?;
+        let http = self.client_for_node(node).await?;
+        Ok((http, url, token))
+    }
+
+    async fn agent_send_checked(
+        req: RequestBuilder,
+        token: &str,
+        label: &str,
+        include_body_on_err: bool,
+    ) -> Result<reqwest::Response> {
+        let resp = req
+            .bearer_auth(token)
+            .send()
+            .await
+            .with_context(|| format!("{label} 请求失败"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if include_body_on_err {
+                let text = resp.text().await.unwrap_or_default();
+                bail!("{label} 返回 ({status}): {text}");
+            }
+            bail!("{label} 返回 {status}");
+        }
+        Ok(resp)
+    }
+
+    async fn agent_get_json<T: DeserializeOwned>(&self, node: &Node, path: &str) -> Result<T> {
+        let (http, url, token) = self.agent_prepare(node).await?;
+        let label = format!("远端 {path}");
+        Self::agent_send_checked(http.get(format!("{url}{path}")), token, &label, false)
+            .await?
+            .json()
+            .await
+            .with_context(|| format!("解析远端 {path} 响应 JSON 失败"))
+    }
+
+    async fn agent_post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        node: &Node,
+        path: &str,
+        body: &B,
+        timeout: Option<Duration>,
+    ) -> Result<T> {
+        let (http, url, token) = self.agent_prepare(node).await?;
+        let mut req = http.post(format!("{url}{path}")).json(body);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
+        let label = format!("远端 Agent {path}");
+        Self::agent_send_checked(req, token, &label, true)
+            .await?
+            .json()
+            .await
+            .with_context(|| format!("解析远端 {path} 响应失败"))
+    }
+
+    async fn agent_delete_ok(&self, node: &Node, path: &str, label: &str) -> Result<()> {
+        let (http, url, token) = self.agent_prepare(node).await?;
+        Self::agent_send_checked(http.delete(format!("{url}{path}")), token, label, false).await?;
+        Ok(())
+    }
+
     pub async fn healthz(&self, node: &Node) -> Result<()> {
         match node.mode {
             NodeMode::Local => self.local_admin(node).healthz().await,
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/health"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .context("连接远端 Agent 失败")?;
-                if !resp.status().is_success() {
-                    bail!("远端 Agent /agent/health 返回 {}", resp.status());
-                }
-                let val: Value = resp
-                    .json()
-                    .await
-                    .context("解析远端 Agent /agent/health 响应 JSON 失败")?;
+                let val: Value = self.agent_get_json(node, "/agent/health").await?;
                 match val.get("dubhe_healthy").and_then(Value::as_bool) {
                     Some(true) => Ok(()),
                     Some(false) => bail!("远端 Agent 在线，但 dubhe 内核未就绪"),
@@ -203,57 +224,21 @@ impl NodeClient {
     pub async fn status(&self, node: &Node) -> Result<DubheStatus> {
         match node.mode {
             NodeMode::Local => self.local_admin(node).status().await,
-            NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/status"))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端 /agent/status 返回 {}", resp.status());
-                }
-                resp.json().await.context("解析远端 status 失败")
-            }
+            NodeMode::Agent => self.agent_get_json(node, "/agent/status").await,
         }
     }
 
     pub async fn stats(&self, node: &Node) -> Result<DubheStats> {
         match node.mode {
             NodeMode::Local => self.local_admin(node).stats().await,
-            NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/stats"))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端 /agent/stats 返回 {}", resp.status());
-                }
-                resp.json().await.context("解析远端 stats 失败")
-            }
+            NodeMode::Agent => self.agent_get_json(node, "/agent/stats").await,
         }
     }
 
     pub async fn user_stats(&self, node: &Node) -> Result<Vec<DubheUserStat>> {
         match node.mode {
             NodeMode::Local => self.local_admin(node).user_stats().await,
-            NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/stats/users"))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端 /agent/stats/users 返回 {}", resp.status());
-                }
-                resp.json().await.context("解析远端 user_stats 失败")
-            }
+            NodeMode::Agent => self.agent_get_json(node, "/agent/stats/users").await,
         }
     }
 
@@ -274,8 +259,7 @@ impl NodeClient {
                 Ok(())
             }
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
+                let (http, url, token) = self.agent_prepare(node).await?;
                 let mut params = vec![
                     format!("inbound={}", utf8_percent_encode(inbound, NON_ALPHANUMERIC)),
                     format!("user={}", utf8_percent_encode(user, NON_ALPHANUMERIC)),
@@ -286,17 +270,11 @@ impl NodeClient {
                 if let Some(e) = expires_at_ms {
                     params.push(format!("expires_at_ms={e}"));
                 }
-                let resp = http
-                    .post(format!(
-                        "{url}/agent/stats/users/limits?{}",
-                        params.join("&")
-                    ))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端 limits 返回 {}", resp.status());
-                }
+                let req = http.post(format!(
+                    "{url}/agent/stats/users/limits?{}",
+                    params.join("&")
+                ));
+                Self::agent_send_checked(req, token, "远端 limits", false).await?;
                 Ok(())
             }
         }
@@ -306,17 +284,8 @@ impl NodeClient {
         match node.mode {
             NodeMode::Local => self.local_admin(node).connections().await,
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/connections"))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端 /agent/connections 返回 {}", resp.status());
-                }
-                let body: DubheConnectionsResponse = resp.json().await?;
+                let body: DubheConnectionsResponse =
+                    self.agent_get_json(node, "/agent/connections").await?;
                 Ok(body.connections)
             }
         }
@@ -326,8 +295,7 @@ impl NodeClient {
         match node.mode {
             NodeMode::Local => self.local_admin(node).close_connection(conn_id).await,
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
+                let (http, url, token) = self.agent_prepare(node).await?;
                 let resp = http
                     .delete(format!("{url}/agent/connections/{conn_id}"))
                     .bearer_auth(token)
@@ -342,17 +310,8 @@ impl NodeClient {
         match node.mode {
             NodeMode::Local => self.local_admin(node).close_all_connections().await,
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .delete(format!("{url}/agent/connections"))
-                    .bearer_auth(token)
-                    .send()
-                    .await?;
-                if !resp.status().is_success() {
-                    bail!("远端断开全部连接返回 {}", resp.status());
-                }
-                Ok(())
+                self.agent_delete_ok(node, "/agent/connections", "远端断开全部连接")
+                    .await
             }
         }
     }
@@ -380,24 +339,16 @@ impl NodeClient {
                 .await
             }
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .post(format!("{url}/agent/apply"))
-                    .bearer_auth(token)
-                    .json(&AgentApplyRequest {
+                self.agent_post_json(
+                    node,
+                    "/agent/apply",
+                    &AgentApplyRequest {
                         deployment_id: deployment_id.to_owned(),
                         config: config.clone(),
-                    })
-                    .send()
-                    .await
-                    .context("推送配置到远端 Agent 失败")?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    bail!("远端 Agent /agent/apply 失败 ({status}): {text}");
-                }
-                resp.json().await.context("解析远端 apply 响应失败")
+                    },
+                    None,
+                )
+                .await
             }
         }
     }
@@ -407,18 +358,9 @@ impl NodeClient {
         let tail = tail.clamp(1, 1000);
         match node.mode {
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .get(format!("{url}/agent/logs?tail={tail}"))
-                    .bearer_auth(token)
-                    .send()
-                    .await
-                    .context("拉取远端 Agent 日志失败")?;
-                if !resp.status().is_success() {
-                    bail!("远端 /agent/logs 返回 {}", resp.status());
-                }
-                let body: AgentLogsResponse = resp.json().await.context("解析远端日志失败")?;
+                let body: AgentLogsResponse = self
+                    .agent_get_json(node, &format!("/agent/logs?tail={tail}"))
+                    .await?;
                 Ok(body.lines)
             }
             NodeMode::Local => {
@@ -471,22 +413,13 @@ impl NodeClient {
         match node.mode {
             NodeMode::Local => Ok(probe_reality_targets(&effective).await),
             NodeMode::Agent => {
-                let (url, token) = self.agent_creds(node)?;
-                let http = self.client_for_node(node).await?;
-                let resp = http
-                    .post(format!("{url}/agent/probe-reality"))
-                    .timeout(Duration::from_secs(30))
-                    .bearer_auth(token)
-                    .json(&effective)
-                    .send()
-                    .await
-                    .context("远端 Agent REALITY 探测请求失败")?;
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    let text = resp.text().await.unwrap_or_default();
-                    bail!("远端 Agent /agent/probe-reality 返回 ({status}): {text}");
-                }
-                resp.json().await.context("解析远端探测报告失败")
+                self.agent_post_json(
+                    node,
+                    "/agent/probe-reality",
+                    &effective,
+                    Some(Duration::from_secs(30)),
+                )
+                .await
             }
         }
     }

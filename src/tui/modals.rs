@@ -205,12 +205,13 @@ fn draw_deployments_modal(f: &mut Frame, app: &AppState, deps: &DeploymentsModal
         .iter()
         .map(|d| {
             let hash_short: String = d.business_hash.chars().take(10).collect();
-            let res_color =
-                if d.result.contains("ok") || d.result == "applied" || d.result == "staged" {
-                    theme.ok
-                } else {
-                    theme.err
-                };
+            let res_color = if crate::models::is_apply_success(&d.result) {
+                theme.ok
+            } else if crate::models::is_apply_unconfirmed(&d.mode, &d.result) {
+                theme.warn
+            } else {
+                theme.err
+            };
             Row::new(vec![
                 Cell::from(format_time_hms(d.created_at_ms))
                     .style(Style::default().fg(theme.muted)),

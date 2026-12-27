@@ -63,38 +63,13 @@ fn escape_systemd_arg(value: &str) -> Result<String> {
 
 fn validate_hostname(field: &str, value: &str) -> Result<()> {
     reject_control_chars(field, value)?;
-    if value.trim() != value || value.len() > 253 {
+    if value.trim() != value || value.ends_with('.') {
         bail!("{field} 非法: {value}");
     }
     if value.parse::<std::net::Ipv4Addr>().is_ok() {
         return Ok(());
     }
-    if value.starts_with('.') || value.ends_with('.') || value.contains("..") {
-        bail!("{field} 非法: {value}");
-    }
-    for label in value.split('.') {
-        if label.is_empty()
-            || label.len() > 63
-            || label.starts_with('-')
-            || label.ends_with('-')
-            || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            bail!("{field} 非法: {value}");
-        }
-    }
-    Ok(())
-}
-
-fn validate_port(field: &str, port: &str) -> Result<()> {
-    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-        bail!("{field} 端口非法: {port}");
-    }
-    let parsed: u16 = port
-        .parse()
-        .map_err(|_| anyhow::anyhow!("{field} 端口超出范围: {port}"))?;
-    if parsed == 0 {
-        bail!("{field} 端口不能为 0");
-    }
+    let _ = crate::crypto::validate_dns_name(value, field)?;
     Ok(())
 }
 
@@ -109,57 +84,47 @@ fn validate_upstream(field: &str, value: &str) -> Result<ValidatedUpstream> {
     if value.trim() != value || value.chars().any(char::is_whitespace) {
         bail!("{field} 不得包含空白字符: {value}");
     }
-    let (scheme, rest) = match value.split_once("://") {
+    let (has_scheme, rest) = match value.split_once("://") {
         Some((scheme, rest)) => {
-            let scheme = scheme.to_ascii_lowercase();
-            if scheme != "http" && scheme != "https" {
+            let lower = scheme.to_ascii_lowercase();
+            if lower != "http" && lower != "https" {
                 bail!("{field} scheme 仅支持 http/https: {value}");
             }
-            (Some(scheme), rest)
+            (true, rest)
         }
-        None => (None, value),
+        None => (false, value),
     };
-    if rest.is_empty()
-        || rest.contains('/')
-        || rest.contains('?')
-        || rest.contains('#')
-        || rest.contains('@')
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) || rest.ends_with(':') {
+        bail!("{field} 非法: {value}");
+    }
+    let candidate = if has_scheme {
+        value.to_owned()
+    } else {
+        format!("http://{value}")
+    };
+    let url =
+        reqwest::Url::parse(&candidate).map_err(|_| anyhow::anyhow!("{field} 非法: {value}"))?;
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.port() == Some(0)
     {
         bail!("{field} 非法: {value}");
     }
-    let (host, host_port) = if let Some(after_open) = rest.strip_prefix('[') {
-        let (host, after_close) = after_open
-            .split_once(']')
-            .ok_or_else(|| anyhow::anyhow!("{field} IPv6 地址缺少 ]: {value}"))?;
-        host.parse::<std::net::Ipv6Addr>()
-            .map_err(|_| anyhow::anyhow!("{field} IPv6 地址非法: {value}"))?;
-        let port_part = if after_close.is_empty() {
-            String::new()
-        } else if let Some(port) = after_close.strip_prefix(':') {
-            validate_port(field, port)?;
-            format!(":{port}")
-        } else {
-            bail!("{field} 非法: {value}");
-        };
-        (host.to_string(), format!("[{host}]{port_part}"))
+    let raw_host = url
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("{field} 非法: {value}"))?;
+    let host = if let Some(inner) = raw_host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner.to_owned()
     } else {
-        let (host, port_part) = match rest.rsplit_once(':') {
-            Some((host, port)) => {
-                if host.contains(':') {
-                    bail!("{field} IPv6 地址必须使用方括号: {value}");
-                }
-                validate_port(field, port)?;
-                (host, format!(":{port}"))
-            }
-            None => (rest, String::new()),
-        };
-        validate_hostname(field, host)?;
-        (host.to_string(), format!("{host}{port_part}"))
+        validate_hostname(field, raw_host)?;
+        raw_host.to_owned()
     };
     Ok(ValidatedUpstream {
-        scheme,
+        scheme: has_scheme.then(|| url.scheme().to_ascii_lowercase()),
         host,
-        host_port,
+        host_port: rest.to_owned(),
     })
 }
 

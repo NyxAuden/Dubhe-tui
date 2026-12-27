@@ -7,7 +7,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, HeaderValue};
 use serde_json::{Value, json};
 
-use crate::db::Store;
+use crate::db::{DeploymentRecord, Store};
 use crate::models::{
     CreateInboundRequest, CreateNodeRequest, CreateUserRequest, InboundProtocol, UpdateUserRequest,
 };
@@ -788,25 +788,29 @@ async fn api_redacts_secrets_and_preserves_tokens_on_empty_update() {
     store
         .record_node_deployment(
             node.id,
-            "dep-redact-001",
-            "hash-001",
-            "hot",
-            "applied",
-            1,
-            &raw_snapshot,
-            "ok",
+            DeploymentRecord {
+                deployment_id: "dep-redact-001",
+                business_hash: "hash-001",
+                mode: "hot",
+                result: "applied",
+                active_users: 1,
+                config_json: &raw_snapshot,
+                message: "ok",
+            },
         )
         .unwrap();
     store
         .record_node_deployment(
             node.id,
-            "dep-corrupt-002",
-            "hash-002",
-            "hot",
-            "applied",
-            0,
-            "{not-valid-json secret-leak-check",
-            "corrupt",
+            DeploymentRecord {
+                deployment_id: "dep-corrupt-002",
+                business_hash: "hash-002",
+                mode: "hot",
+                result: "applied",
+                active_users: 0,
+                config_json: "{not-valid-json secret-leak-check",
+                message: "corrupt",
+            },
         )
         .unwrap();
 

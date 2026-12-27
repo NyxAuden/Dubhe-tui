@@ -178,4 +178,98 @@ mod tests {
             );
         }
     }
+
+    fn extract_js_str_field<'a>(entry: &'a str, key: &str) -> &'a str {
+        let needle = format!("{key}: \"");
+        let start = entry
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing string field {key} in: {entry}"))
+            + needle.len();
+        let end = entry[start..]
+            .find('"')
+            .unwrap_or_else(|| panic!("unterminated string field {key} in: {entry}"));
+        &entry[start..start + end]
+    }
+
+    fn extract_js_bool_field(entry: &str, key: &str) -> bool {
+        let needle = format!("{key}: ");
+        let start = entry
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing bool field {key} in: {entry}"))
+            + needle.len();
+        let rest = &entry[start..];
+        let val = rest.split([',', '}']).next().unwrap_or("").trim();
+        match val {
+            "true" => true,
+            "false" => false,
+            other => panic!("invalid bool value for {key}: {other:?} in: {entry}"),
+        }
+    }
+
+    #[test]
+    fn fallback_protocols_match_backend_protocol_specs() {
+        let core_js = WEB_JS_FILES
+            .iter()
+            .find(|(name, _)| *name == "core.js")
+            .map(|(_, body)| *body)
+            .expect("core.js missing from WEB_JS_FILES");
+        let marker = "export const FALLBACK_PROTOCOLS = [";
+        let start = core_js
+            .find(marker)
+            .expect("FALLBACK_PROTOCOLS missing in core.js")
+            + marker.len();
+        let end = core_js[start..]
+            .find("];")
+            .expect("unterminated FALLBACK_PROTOCOLS array");
+        let block = &core_js[start..start + end];
+
+        let entries: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{'))
+            .collect();
+
+        let specs = crate::models::InboundProtocol::all_specs();
+        assert_eq!(
+            entries.len(),
+            specs.len(),
+            "FALLBACK_PROTOCOLS count ({}) != InboundProtocol::all_specs() count ({})",
+            entries.len(),
+            specs.len()
+        );
+
+        for (entry, spec) in entries.iter().zip(specs.iter()) {
+            assert_eq!(extract_js_str_field(entry, "id"), spec.id);
+            assert_eq!(
+                extract_js_str_field(entry, "tls_mode"),
+                spec.tls_mode,
+                "tls_mode mismatch for {}",
+                spec.id
+            );
+            assert_eq!(
+                extract_js_bool_field(entry, "supports_ech"),
+                spec.supports_ech,
+                "supports_ech mismatch for {}",
+                spec.id
+            );
+            assert_eq!(
+                extract_js_bool_field(entry, "supports_ktls"),
+                spec.supports_ktls,
+                "supports_ktls mismatch for {}",
+                spec.id
+            );
+            assert_eq!(
+                extract_js_bool_field(entry, "supports_transport"),
+                spec.supports_transport,
+                "supports_transport mismatch for {}",
+                spec.id
+            );
+            assert_eq!(
+                extract_js_bool_field(entry, "supports_fallbacks"),
+                spec.supports_fallbacks,
+                "supports_fallbacks mismatch for {}",
+                spec.id
+            );
+        }
+    }
 }

@@ -347,18 +347,8 @@ pub(super) async fn api_sub_logs(
     Ok(Json(json!(logs)))
 }
 
-#[derive(Deserialize)]
-pub(super) struct QrPostReq {
-    text: String,
-}
-
-pub(super) async fn api_qr_svg_post(
-    State(state): State<ControlState>,
-    headers: HeaderMap,
-    Json(req): Json<QrPostReq>,
-) -> Result<Response, ApiErr> {
-    auth(&headers, &state)?;
-    let svg = crate::format::render_svg_qr(&req.text).map_err(bad_req)?;
+pub(super) fn qr_svg_response(text: &str) -> Result<Response, ApiErr> {
+    let svg = crate::format::render_svg_qr(text).map_err(bad_req)?;
     let mut resp = (StatusCode::OK, svg).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -375,6 +365,20 @@ pub(super) async fn api_qr_svg_post(
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
+}
+
+#[derive(Deserialize)]
+pub(super) struct QrPostReq {
+    text: String,
+}
+
+pub(super) async fn api_qr_svg_post(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Json(req): Json<QrPostReq>,
+) -> Result<Response, ApiErr> {
+    auth(&headers, &state)?;
+    qr_svg_response(&req.text)
 }
 
 #[derive(Deserialize)]

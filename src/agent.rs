@@ -250,124 +250,17 @@ pub async fn run_agent_with_policy(cfg: AgentConfig, allow_insecure_private: boo
     }
     let managed_pid = Arc::new(Mutex::new(None));
     let logs: AgentLogBuffer = Arc::new(Mutex::new(VecDeque::new()));
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
 
-    let supervisor_handle = if cfg.manage_process {
-        let bin = cfg.dubhe_bin.clone();
-        let config_path = cfg.dubhe_config_path.clone();
-        let pid_slot = Arc::clone(&managed_pid);
-        let log_buf = Arc::clone(&logs);
-        Some(tokio::spawn(async move {
-            loop {
-                if *stop_rx.borrow() {
-                    break;
-                }
-                if !config_path.exists() {
-                    push_agent_log(
-                        &log_buf,
-                        "supervisor",
-                        &format!("waiting for config {}", config_path.display()),
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                        _ = stop_rx.changed() => break,
-                    }
-                    continue;
-                }
-                push_agent_log(
-                    &log_buf,
-                    "supervisor",
-                    &format!("spawning `{bin} run -c {}`", config_path.display()),
-                );
-                match tokio::process::Command::new(&bin)
-                    .arg("run")
-                    .arg("-c")
-                    .arg(&config_path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        let pid = child.id();
-                        *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = pid;
-                        push_agent_log(
-                            &log_buf,
-                            "supervisor",
-                            &format!("dubhe started (pid={pid:?})"),
-                        );
-                        if let Some(stdout) = child.stdout.take() {
-                            let buf = Arc::clone(&log_buf);
-                            tokio::spawn(async move {
-                                let mut lines = BufReader::new(stdout).lines();
-                                while let Ok(Some(line)) = lines.next_line().await {
-                                    push_agent_log(&buf, "stdout", &line);
-                                }
-                            });
-                        }
-                        if let Some(stderr) = child.stderr.take() {
-                            let buf = Arc::clone(&log_buf);
-                            tokio::spawn(async move {
-                                let mut lines = BufReader::new(stderr).lines();
-                                while let Ok(Some(line)) = lines.next_line().await {
-                                    push_agent_log(&buf, "stderr", &line);
-                                }
-                            });
-                        }
-                        tokio::select! {
-                            status = child.wait() => {
-                                *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                push_agent_log(
-                                    &log_buf,
-                                    "supervisor",
-                                    &format!("dubhe exited ({status:?}), restarting in 3s"),
-                                );
-                            }
-                            _ = stop_rx.changed() => {
-                                push_agent_log(&log_buf, "supervisor", "stopping managed dubhe child");
-                                #[cfg(unix)]
-                                if let Some(pid) = child.id() {
-                                    // 先发送 SIGTERM 给 dubhe 排空存量连接，3 秒超时后再 SIGKILL。
-                                    unsafe {
-                                        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-                                    }
-                                    if tokio::time::timeout(Duration::from_secs(3), child.wait())
-                                        .await
-                                        .is_err()
-                                    {
-                                        let _ = child.kill().await;
-                                        let _ = child.wait().await;
-                                    }
-                                } else {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    let _ = child.kill().await;
-                                    let _ = child.wait().await;
-                                }
-                                *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                                break;
-                            }
-                        }
-                    }
-                    Err(err) => {
-                        push_agent_log(
-                            &log_buf,
-                            "supervisor",
-                            &format!("failed to spawn dubhe: {err}"),
-                        );
-                    }
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                    _ = stop_rx.changed() => break,
-                }
-            }
-        }))
-    } else {
-        None
-    };
+    let supervisor_handle = cfg.manage_process.then(|| {
+        spawn_dubhe_supervisor(
+            cfg.dubhe_bin.clone(),
+            cfg.dubhe_config_path.clone(),
+            Arc::clone(&managed_pid),
+            Arc::clone(&logs),
+            stop_rx,
+        )
+    });
 
     let listen = cfg.listen;
     let tls = cfg.tls.clone();
@@ -389,6 +282,124 @@ pub async fn run_agent_with_policy(cfg: AgentConfig, allow_insecure_private: boo
         let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
     }
     Ok(())
+}
+
+fn spawn_dubhe_supervisor(
+    bin: String,
+    config_path: PathBuf,
+    pid_slot: Arc<Mutex<Option<u32>>>,
+    log_buf: AgentLogBuffer,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            if *stop_rx.borrow() {
+                break;
+            }
+            if !config_path.exists() {
+                push_agent_log(
+                    &log_buf,
+                    "supervisor",
+                    &format!("waiting for config {}", config_path.display()),
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = stop_rx.changed() => break,
+                }
+                continue;
+            }
+            push_agent_log(
+                &log_buf,
+                "supervisor",
+                &format!("spawning `{bin} run -c {}`", config_path.display()),
+            );
+            match tokio::process::Command::new(&bin)
+                .arg("run")
+                .arg("-c")
+                .arg(&config_path)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(mut child) => {
+                    let pid = child.id();
+                    *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = pid;
+                    push_agent_log(
+                        &log_buf,
+                        "supervisor",
+                        &format!("dubhe started (pid={pid:?})"),
+                    );
+                    pipe_child_logs(&mut child, &log_buf);
+                    tokio::select! {
+                        status = child.wait() => {
+                            *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            push_agent_log(
+                                &log_buf,
+                                "supervisor",
+                                &format!("dubhe exited ({status:?}), restarting in 3s"),
+                            );
+                        }
+                        _ = stop_rx.changed() => {
+                            push_agent_log(&log_buf, "supervisor", "stopping managed dubhe child");
+                            stop_managed_child(&mut child).await;
+                            *pid_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    push_agent_log(
+                        &log_buf,
+                        "supervisor",
+                        &format!("failed to spawn dubhe: {err}"),
+                    );
+                }
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                _ = stop_rx.changed() => break,
+            }
+        }
+    })
+}
+
+fn pipe_child_logs(child: &mut tokio::process::Child, log_buf: &AgentLogBuffer) {
+    if let Some(stdout) = child.stdout.take() {
+        let buf = Arc::clone(log_buf);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                push_agent_log(&buf, "stdout", &line);
+            }
+        });
+    }
+    if let Some(stderr) = child.stderr.take() {
+        let buf = Arc::clone(log_buf);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                push_agent_log(&buf, "stderr", &line);
+            }
+        });
+    }
+}
+
+async fn stop_managed_child(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // 先发送 SIGTERM 给 dubhe 排空存量连接，3 秒超时后再 SIGKILL。
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
 }
 
 fn check_auth(headers: &HeaderMap, expected: &str) -> Result<(), (StatusCode, Json<Value>)> {

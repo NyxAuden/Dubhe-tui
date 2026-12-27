@@ -26,10 +26,15 @@ use tokio_rustls::TlsAcceptor;
 const MAX_HTTP_CONNECTIONS: usize = 512;
 const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 确保当前进程已安装 Rustls `ring` 密码提供者（供 `reqwest` 与原生 Rustls 监听共用）。
+/// 返回 Rustls `ring` 默认密码提供者（集中收敛唯一 `#[allow(deprecated)]`）。
 #[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// 确保当前进程已安装 Rustls `ring` 密码提供者（供 `reqwest` 与原生 Rustls 监听共用）。
 pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 }
 
 /// TLS 服务端证书与私钥文件路径对。
@@ -138,8 +143,7 @@ fn load_reloadable_server_config(
     key_path: &Path,
 ) -> Result<(Arc<ServerConfig>, Arc<ReloadableCertResolver>)> {
     let resolver = Arc::new(ReloadableCertResolver::new(cert_path, key_path)?);
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(ring_provider());
     let mut cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .context("初始化 TLS 协议版本失败")?
