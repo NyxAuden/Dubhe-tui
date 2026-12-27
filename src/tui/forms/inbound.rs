@@ -710,7 +710,9 @@ pub(crate) fn build_inbound_request<'a>(
                 .trim()
                 .is_empty()
         {
-            params.ech_public_name = Some("cloudflare-ech.com".to_owned());
+            anyhow::bail!(
+                "启用 ECH 自动轮换前请先填写自己控制的 ECH 公开域名（例如 ech.example.net）"
+            );
         }
     } else {
         params.ech_rotate_days = None;

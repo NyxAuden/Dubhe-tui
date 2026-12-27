@@ -535,7 +535,7 @@ impl InboundProtocol {
                 default_sni: "",
                 extra_hint: "无需额外参数",
                 tls_mode: "optional",
-                supports_ech: true,
+                supports_ech: false,
                 supports_ktls: true,
                 supports_transport: false,
                 supports_proxy_protocol: true,
@@ -554,7 +554,7 @@ impl InboundProtocol {
                 default_sni: "",
                 extra_hint: "SOCKS5+HTTP 混合入站（可选填证书开启 TLS）",
                 tls_mode: "optional",
-                supports_ech: true,
+                supports_ech: false,
                 supports_ktls: true,
                 supports_transport: false,
                 supports_proxy_protocol: true,
@@ -1612,6 +1612,15 @@ pub struct OverviewResponse {
     pub recent_sub_logs: Vec<SubAccessLog>,
 }
 
+/// 各客户端格式实际渲染输出的有效代理节点数（不含配额信息展示节点与 direct/block）。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormatNodeCounts {
+    pub clash: usize,
+    pub singbox: usize,
+    pub xray: usize,
+    pub uri: usize,
+}
+
 /// 订阅预览响应（供 TUI 订阅弹窗与二维码渲染使用）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct UserSubscriptionPreview {
@@ -1627,6 +1636,8 @@ pub struct UserSubscriptionPreview {
     pub url_anywhere: String,
     pub userinfo_header: String,
     pub node_count: usize,
+    #[serde(default)]
+    pub rendered_counts: Option<FormatNodeCounts>,
     pub uris: Vec<String>,
     pub clash_yaml: String,
     pub singbox_json: String,

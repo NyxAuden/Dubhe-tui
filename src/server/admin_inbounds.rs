@@ -155,17 +155,33 @@ pub(super) async fn api_delete_inbound(
     }
 }
 
+#[derive(Default, Deserialize)]
+pub(super) struct KeygenQuery {
+    #[serde(default)]
+    public_name: Option<String>,
+}
+
 pub(super) async fn api_keygen(
     State(state): State<ControlState>,
     headers: HeaderMap,
+    Query(q): Query<KeygenQuery>,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
+    let ech_public_name = match q
+        .public_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => crate::crypto::validate_dns_name(raw, "ECH public_name").map_err(bad_req)?,
+        None => "ech.example.net".to_owned(),
+    };
     let (r_priv, r_pub) = generate_reality_keypair();
     let (w_priv, w_pub) = generate_wireguard_keypair();
     let (vless_dec, vless_enc) = crate::crypto::generate_vless_encryption_pair();
     let awg = crate::crypto::generate_amnezia_wg_params();
-    let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").map_err(internal_err)?;
-    let ech_https_rr = crate::crypto::format_ech_https_rr("example.com", &ech.config_base64);
+    let ech = crate::crypto::generate_ech_keypair(&ech_public_name).map_err(internal_err)?;
+    let ech_https_rr = crate::crypto::format_ech_https_rr(&ech.public_name, &ech.config_base64);
     let dubhe_bin = state
         .store
         .list_nodes()

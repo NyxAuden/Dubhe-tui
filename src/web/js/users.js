@@ -254,7 +254,39 @@ const buildSubscriptionFormats = (sub) => [
   { key: "wg", label: "WireGuard", url: sub.url_wg, content: sub.wg_conf || "", ext: "conf" },
 ].filter((f) => f.url);
 
-function renderSubscriptionBodyHtml(sub, formats, activeFmt, qrImgSrc, qrCaption) {
+let activeQrObjectUrl = null;
+let qrFetchSeq = 0;
+let qrCleanupObserver = null;
+
+function revokeQrObjectUrl() {
+  if (qrCleanupObserver) {
+    qrCleanupObserver.disconnect();
+    qrCleanupObserver = null;
+  }
+  if (activeQrObjectUrl) {
+    URL.revokeObjectURL(activeQrObjectUrl);
+    activeQrObjectUrl = null;
+  }
+}
+
+async function fetchQrObjectUrl(text) {
+  const resp = await fetch(`${API_BASE}/qr.svg`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Requested-With": "dubhe-web",
+    },
+    credentials: "same-origin",
+    body: JSON.stringify({ text }),
+  });
+  if (!resp.ok) {
+    throw new Error(`二维码加载失败 (HTTP ${resp.status})`);
+  }
+  const svg = await resp.text();
+  return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+}
+
+function renderSubscriptionBodyHtml(sub, formats, activeFmt, qrCaption) {
   const uriDetails = sub.uris && sub.uris.length > 0 ? `
     <details class="details-box">
       <summary>单节点分享链接 (${sub.uris.length} 条 · 点击可切换右侧二维码)</summary>
@@ -287,7 +319,7 @@ function renderSubscriptionBodyHtml(sub, formats, activeFmt, qrImgSrc, qrCaption
           <pre id="sub-content-preview" class="terminal-box" style="max-height:240px;">${esc(activeFmt.content || "（该格式下暂无可用配置）")}</pre>
         </div>
         <div class="qr-card">
-          <div class="qr-frame"><img id="sub-qr-img" src="${esc(qrImgSrc)}" alt="订阅二维码"></div>
+          <div class="qr-frame"><img id="sub-qr-img" src="" alt="订阅二维码"></div>
           <div id="sub-qr-caption" style="font-size:12.5px;font-weight:600;">${esc(qrCaption)}</div>
           <button type="button" class="btn btn-ghost btn-xs" id="sub-copy-qr-text">复制当前二维码内容</button>
         </div>
@@ -305,15 +337,47 @@ export async function openSubscriptionModal(user) {
     let activeFmt = formats[0];
     let qrText = activeFmt.url;
     let qrCaption = `${activeFmt.label} 订阅链接`;
-    const qrUrl = (text) => `${API_BASE}/qr.svg?text=${encodeURIComponent(text)}`;
+    revokeQrObjectUrl();
 
     openModal({
       title: `订阅与二维码中心 · ${sub.username}`,
       large: true,
-      bodyHtml: renderSubscriptionBodyHtml(sub, formats, activeFmt, qrUrl(qrText), qrCaption),
+      bodyHtml: renderSubscriptionBodyHtml(sub, formats, activeFmt, qrCaption),
       footHtml: `<button type="button" class="btn btn-ghost" data-modal-cancel>关闭</button>`,
       onMount: (body) => {
-        const updateQr = (text, caption) => { qrText = text; qrCaption = caption; $("#sub-qr-img", body).src = qrUrl(text); $("#sub-qr-caption", body).textContent = caption; };
+        const activeSeq = state.modalSeq;
+        const modalRoot = $("#modal-root");
+        const imgEl = $("#sub-qr-img", body);
+        if (modalRoot && typeof MutationObserver !== "undefined") {
+          qrCleanupObserver = new MutationObserver(() => {
+            if (modalRoot.classList.contains("hidden") || !imgEl.isConnected) {
+              revokeQrObjectUrl();
+            }
+          });
+          qrCleanupObserver.observe(modalRoot, { attributes: true, attributeFilter: ["class"] });
+          qrCleanupObserver.observe(body, { childList: true });
+        }
+        const updateQr = async (text, caption) => {
+          qrText = text;
+          qrCaption = caption;
+          $("#sub-qr-caption", body).textContent = caption;
+          const mySeq = ++qrFetchSeq;
+          try {
+            const nextUrl = await fetchQrObjectUrl(text);
+            if (state.modalSeq !== activeSeq || mySeq !== qrFetchSeq || !imgEl.isConnected) {
+              URL.revokeObjectURL(nextUrl);
+              return;
+            }
+            if (activeQrObjectUrl) URL.revokeObjectURL(activeQrObjectUrl);
+            activeQrObjectUrl = nextUrl;
+            imgEl.src = nextUrl;
+          } catch (err) {
+            if (state.modalSeq === activeSeq && mySeq === qrFetchSeq) {
+              toast(err.message || "二维码加载失败", "err");
+            }
+          }
+        };
+        updateQr(qrText, qrCaption);
         $$("[data-fmt-idx]", body).forEach((btn) => btn.addEventListener("click", () => {
           $$("[data-fmt-idx]", body).forEach((b) => b.classList.remove("active"));
           btn.classList.add("active");

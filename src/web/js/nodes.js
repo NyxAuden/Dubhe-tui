@@ -326,9 +326,9 @@ export async function openNodeConfigModal(node) {
     if (state.modalSeq !== seq) return;
     const pretty = JSON.stringify(data.config, null, 2);
     openModal({
-      title: `编译配置预览 · ${data.node_name}`,
+      title: `编译配置预览 · ${data.node_name}（密钥已脱敏）`,
       large: true,
-      bodyHtml: `<div class="stack-sm"><div class="toolbar"><div class="toolbar-group"><span class="badge badge-accent">Hash: ${esc(String(data.business_hash || "").slice(0, 12))}</span><span class="badge badge-ok">生效用户: ${(data.active_usernames || []).length}</span></div><div class="toolbar-group"><button type="button" class="btn btn-secondary btn-xs" id="cfg-copy-btn">复制 JSON</button><button type="button" class="btn btn-ghost btn-xs" id="cfg-dl-btn">下载 config.json</button></div></div><pre class="terminal-box">${esc(pretty)}</pre></div>`,
+      bodyHtml: `<div class="stack-sm"><div class="toolbar"><div class="toolbar-group"><span class="badge badge-warn">密钥已脱敏</span><span class="badge badge-accent">Hash: ${esc(String(data.business_hash || "").slice(0, 12))}</span><span class="badge badge-ok">生效用户: ${(data.active_usernames || []).length}</span></div><div class="toolbar-group"><button type="button" class="btn btn-secondary btn-xs" id="cfg-copy-btn">复制 JSON</button><button type="button" class="btn btn-ghost btn-xs" id="cfg-dl-btn">下载 config.json</button></div></div><pre class="terminal-box">${esc(pretty)}</pre></div>`,
       footHtml: `<button type="button" class="btn btn-ghost" data-modal-cancel>关闭</button>`,
       onMount: (body) => {
         $("#cfg-copy-btn", body).addEventListener("click", () => copyText(pretty, "配置 JSON"));
@@ -376,8 +376,12 @@ export async function openDeployHistoryModal(node) {
           const depId = btn.dataset.depRollback;
           btn.disabled = true;
           try {
-            await apiFetch(`/nodes/${node.id}/rollback/${encodeURIComponent(depId)}`, { method: "POST" });
-            toast(`节点 ${node.name} 已回滚至 ${depId.slice(0, 12)}`, "ok");
+            const res = await apiFetch(`/nodes/${node.id}/rollback/${encodeURIComponent(depId)}`, { method: "POST" });
+            if (res && res.applied === false) {
+              toast(`节点 ${node.name} 回滚未生效: ${res.message || res.result || "applied=false"}`, "warn");
+            } else {
+              toast(`节点 ${node.name} 已回滚至 ${depId.slice(0, 12)}`, "ok");
+            }
             closeModal();
             await refreshActiveTab(true);
           } catch (err) {
@@ -491,8 +495,16 @@ export async function handleNodesAction(action, id, target) {
     case "node-probe": return withNode(openRealityProbeModal);
     case "node-sync":
       target.disabled = true;
-      try { await apiFetch(`/nodes/${id}/sync`, { method: "POST" }); toast("节点配置已同步", "ok"); await refreshActiveTab(true); }
-      finally { target.disabled = false; }
+      try {
+        const res = await apiFetch(`/nodes/${id}/sync`, { method: "POST" });
+        const r = res && res.result;
+        if (r && r.applied === false) {
+          toast(`节点同步未生效: ${r.message || r.result || "applied=false"}`, "warn");
+        } else {
+          toast("节点配置已同步", "ok");
+        }
+        await refreshActiveTab(true);
+      } finally { target.disabled = false; }
       return true;
     case "node-reset-traffic": {
       const node = findNode(id);

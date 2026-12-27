@@ -135,8 +135,15 @@ impl DubheAdminClient {
         if !resp.status().is_success() {
             bail!("dubhe /stats/users/limits 返回状态码 {}", resp.status());
         }
-        let body: Value = resp.json().await.unwrap_or_default();
-        Ok(body["updated"].as_u64().unwrap_or(0) as usize)
+        let body: Value = resp
+            .json()
+            .await
+            .context("解析 dubhe /stats/users/limits 响应 JSON 失败")?;
+        let updated = body
+            .get("updated")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("dubhe /stats/users/limits 响应缺少数值字段 updated"))?;
+        Ok(updated as usize)
     }
 
     pub async fn reset_user_stats(
@@ -166,8 +173,15 @@ impl DubheAdminClient {
         if !resp.status().is_success() {
             bail!("dubhe /stats/users/reset 返回状态码 {}", resp.status());
         }
-        let body: Value = resp.json().await.unwrap_or_default();
-        Ok(body["reset"].as_u64().unwrap_or(0) as usize)
+        let body: Value = resp
+            .json()
+            .await
+            .context("解析 dubhe /stats/users/reset 响应 JSON 失败")?;
+        let reset = body
+            .get("reset")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow::anyhow!("dubhe /stats/users/reset 响应缺少数值字段 reset"))?;
+        Ok(reset as usize)
     }
 
     pub async fn connections(&self) -> Result<Vec<DubheConnection>> {
@@ -208,6 +222,14 @@ impl DubheAdminClient {
             bail!("断开全部连接返回 {}", resp.status());
         }
         Ok(())
+    }
+}
+
+struct TempFileGuard(std::path::PathBuf);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -271,6 +293,7 @@ pub async fn apply_local_config_with_client(
         std::process::id(),
         if safe_dep.is_empty() { "0" } else { &safe_dep }
     ));
+    let _check_guard = TempFileGuard(check_path.clone());
     write_private_atomic(&check_path, rendered.as_bytes())?;
     let check_out = tokio::process::Command::new(dubhe_bin)
         .arg("check")
@@ -278,7 +301,7 @@ pub async fn apply_local_config_with_client(
         .arg(&check_path)
         .output()
         .await;
-    let _ = tokio::fs::remove_file(&check_path).await;
+    drop(_check_guard);
 
     let output = check_out.with_context(|| format!("调用 `{dubhe_bin} check` 失败"))?;
     if !output.status.success() {
@@ -360,31 +383,27 @@ pub async fn apply_local_config_with_client(
             if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
                 return Ok(resp);
             }
-            if let Some(ref rec) = status.last_apply
-                && rec.requested_deployment_id.as_deref() == Some(deployment_id)
-                && matches!(rec.result.as_str(), "rejected" | "rolled_back")
-            {
-                let rollback_note = restore_previous_config(config_path, previous.as_deref());
-                return Ok(AgentApplyResponse {
-                    applied: false,
-                    mode: rec.mode.clone(),
-                    result: rec.result.clone(),
-                    active_deployment_id: status.active_deployment_id,
-                    active_revision: status.active_revision,
-                    message: format!(
-                        "内核未采用新配置: {} ({:?}){rollback_note}",
-                        rec.result, rec.error_code
-                    ),
-                });
+            if let Some(resp) = rejected_response_if_matched(
+                &status,
+                deployment_id,
+                config_path,
+                previous.as_deref(),
+            ) {
+                return Ok(resp);
             }
             last_status = Some(status);
         }
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    // 轮询窗口结束、进入受控回滚分支前再复查一次 /status，防止刚落地的新配置被误回滚。
+    // 轮询窗口结束、进入受控回滚分支前再复查一次 /status，防止刚落地或已拒绝的新配置被误回滚或误发 SIGHUP。
     if let Ok(status) = client.status().await {
         if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
+            return Ok(resp);
+        }
+        if let Some(resp) =
+            rejected_response_if_matched(&status, deployment_id, config_path, previous.as_deref())
+        {
             return Ok(resp);
         }
         last_status = Some(status);
@@ -511,6 +530,32 @@ fn applied_response_if_matched(
         active_deployment_id: status.active_deployment_id.clone(),
         active_revision: status.active_revision,
         message: "配置已热更新并确认生效".into(),
+    })
+}
+
+fn rejected_response_if_matched(
+    status: &DubheStatus,
+    deployment_id: &str,
+    config_path: &Path,
+    previous: Option<&[u8]>,
+) -> Option<AgentApplyResponse> {
+    let rec = status.last_apply.as_ref()?;
+    if rec.requested_deployment_id.as_deref() != Some(deployment_id)
+        || !matches!(rec.result.as_str(), "rejected" | "rolled_back")
+    {
+        return None;
+    }
+    let rollback_note = restore_previous_config(config_path, previous);
+    Some(AgentApplyResponse {
+        applied: false,
+        mode: rec.mode.clone(),
+        result: rec.result.clone(),
+        active_deployment_id: status.active_deployment_id.clone(),
+        active_revision: status.active_revision,
+        message: format!(
+            "内核未采用新配置: {} ({:?}){rollback_note}",
+            rec.result, rec.error_code
+        ),
     })
 }
 

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::models::{Inbound, Node, User};
 
 use super::super::common::{
-    has_tls_paths, locked_ss2022_psk, locked_wg_pubkey, password_users, tls_security,
+    locked_ss2022_psk, locked_wg_pubkey, password_users, tls_security, validate_optional_tls_pair,
 };
 use super::super::{base_inbound_json, opt_str, require_str, set_opt_trimmed};
 
@@ -117,7 +117,7 @@ pub(crate) fn compile_basic_proxy(
     if p.allow_insecure {
         out["allow_insecure"] = json!(true);
     }
-    if allow_tls && has_tls_paths(p) {
+    if allow_tls && validate_optional_tls_pair(&inbound.tag, p)? {
         out["security"] = tls_security(inbound)?;
     }
     Ok(out)

@@ -888,13 +888,24 @@ fn handle_modal_key(disp: &Dispatcher, app: &mut AppState, key: KeyEvent) {
             KeyCode::Char('v') => {
                 if let Some(d) = deps.items.get(deps.selected) {
                     let parsed: Value = serde_json::from_str(&d.config_json).unwrap_or(Value::Null);
+                    let raw = serde_json::to_string_pretty(&parsed)
+                        .unwrap_or_else(|_| d.config_json.clone());
                     let redacted = serde_json::to_string_pretty(&redact_config_secrets(&parsed))
                         .unwrap_or_else(|_| d.config_json.clone());
+                    let server_redacted = raw == redacted || d.config_json.trim() == "[REDACTED]";
+                    let (subtitle, redacted_content) = if server_redacted {
+                        ("c复制 | o导出JSON | Esc关".to_owned(), None)
+                    } else {
+                        (
+                            "c复制 | p显隐密钥 | o导出JSON | Esc关".to_owned(),
+                            Some(redacted),
+                        )
+                    };
                     app.modal = Some(Modal::TextViewer(Box::new(TextViewerModal {
                         title: format!("历史快照 [{}] {}", deps.node_name, d.deployment_id),
-                        subtitle: "c复制 | p显隐密钥 | o导出JSON | Esc关".to_owned(),
+                        subtitle,
                         content: d.config_json.clone(),
-                        redacted_content: Some(redacted),
+                        redacted_content,
                         show_secrets: false,
                         export_filename: format!("{}-{}.json", deps.node_name, d.deployment_id),
                         scroll: 0,
@@ -1080,7 +1091,12 @@ fn handle_modal_key(disp: &Dispatcher, app: &mut AppState, key: KeyEvent) {
                 viewer.scroll = viewer.scroll.saturating_sub(15);
                 true
             }
-            KeyCode::Char('p') if viewer.redacted_content.is_some() => {
+            KeyCode::Char('p')
+                if viewer
+                    .redacted_content
+                    .as_deref()
+                    .is_some_and(|red| red != viewer.content) =>
+            {
                 viewer.show_secrets = !viewer.show_secrets;
                 true
             }

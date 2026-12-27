@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use crate::crypto::{generate_deployment_id, sha256_hex};
 use crate::models::{Inbound, InboundProtocol, Node, User};
 
+pub use common::validate_optional_tls_pair;
 pub use protocols::classic::wireguard_client_ip;
 pub use protocols::modern::validate_sudoku_params;
 
@@ -147,6 +148,7 @@ fn compile_inbound(
     active_users: &[&User],
     all_users: &[User],
 ) -> Result<Value> {
+    let _ = common::validate_optional_tls_pair(&inbound.tag, &inbound.params)?;
     let mut obj = match inbound.protocol {
         InboundProtocol::VlessReality => {
             protocols::v2ray::compile_vless_reality(node, inbound, active_users)?

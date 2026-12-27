@@ -134,6 +134,14 @@ impl SyncEngine {
         let mut failures = Vec::new();
         for (node_id, node_name, handle) in handles {
             match handle.await {
+                Ok(Ok(Some(resp))) if !resp.applied || is_unconfirmed_apply(&resp) => {
+                    let err = format!(
+                        "配置未确认生效 (mode={}, result={}): {}",
+                        resp.mode, resp.result, resp.message
+                    );
+                    tracing::warn!(node_id, node = %node_name, %err, "节点配置应用未成功");
+                    failures.push(format!("{node_name} (#{node_id}): {err}"));
+                }
                 Ok(Ok(_)) => {}
                 Ok(Err(err)) => {
                     tracing::warn!(node_id, node = %node_name, %err, "节点同步失败");
@@ -313,7 +321,7 @@ impl SyncEngine {
             &resp.message,
         );
 
-        let unconfirmed = resp.mode == "write_only" || resp.result == "unknown";
+        let unconfirmed = is_unconfirmed_apply(&resp);
 
         if resp.applied && !unconfirmed {
             self.invalidate_node_limits(node.id);
@@ -423,7 +431,8 @@ impl SyncEngine {
             &note,
         );
 
-        if resp.applied {
+        let unconfirmed = is_unconfirmed_apply(&resp);
+        if resp.applied && !unconfirmed {
             self.invalidate_node_limits(node.id);
             // 将 last_business_hash 钉住为当前数据库编译态哈希（若当前态无法编译则回退快照哈希），
             // 确保后续 10s 后台巡检不会立即覆盖回滚版本，直到管理员显式修改配置或触发手动强同步。
@@ -450,11 +459,42 @@ impl SyncEngine {
                 ),
             );
         } else {
+            let active_dep = if unconfirmed {
+                None
+            } else {
+                resp.active_deployment_id.as_deref()
+            };
+            let active_rev = if unconfirmed {
+                None
+            } else {
+                Some(resp.active_revision as i64)
+            };
+            let _ = self.store.update_node_runtime(
+                node.id,
+                node.online,
+                Some(&resp.message),
+                active_dep,
+                active_rev,
+                Some(&resp.result),
+                None,
+                None,
+                None,
+            );
+            if unconfirmed {
+                self.store.clear_node_business_hash(node.id)?;
+            }
+            let (level, action) = if resp.mode == "write_only" {
+                ("warn", "回滚配置已写入但运行态未确认")
+            } else if unconfirmed {
+                ("warn", "回滚结果未确认")
+            } else {
+                ("error", "回滚失败")
+            };
             let _ = self.store.record_event(
-                "error",
+                level,
                 "rollback",
                 &format!(
-                    "节点 {} 回滚至 {} 失败: {}",
+                    "节点 {} {action} (目标 {}): {}",
                     node.name, target_deployment_id, resp.message
                 ),
             );
@@ -717,6 +757,10 @@ impl SyncEngine {
         );
         Ok(kicked)
     }
+}
+
+fn is_unconfirmed_apply(resp: &AgentApplyResponse) -> bool {
+    resp.mode == "write_only" || resp.result == "unknown"
 }
 
 /// 受全局并发信号量与单节点超时约束执行一次节点同步。

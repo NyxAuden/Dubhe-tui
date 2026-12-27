@@ -486,7 +486,8 @@ fn render_clash_proxy(
         }
         InboundProtocol::Snell => {
             let ver = p.snell_version.unwrap_or(6);
-            if ver == 0 || ver > if legacy { 5 } else { 6 } {
+            let max_ver = if legacy { 5 } else { 6 };
+            if !(4..=max_ver).contains(&ver) {
                 return None;
             }
             b.header(ep, "snell");
@@ -716,6 +717,27 @@ pub fn render_clash_yaml_full(
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
 ) -> String {
+    render_clash_yaml_counted(
+        title,
+        route_mode,
+        legacy,
+        info_labels,
+        user,
+        endpoints,
+        all_users,
+    )
+    .0
+}
+
+pub(super) fn render_clash_yaml_counted(
+    title: &str,
+    route_mode: &str,
+    legacy: bool,
+    info_labels: &[String],
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> (String, usize) {
     let is_global = route_mode.eq_ignore_ascii_case("global");
     let safe_title: String = title
         .chars()
@@ -743,6 +765,7 @@ pub fn render_clash_yaml_full(
             y.push_str(&block);
         }
     }
+    let count = names.len();
     append_clash_groups_and_rules(
         &mut y,
         is_global,
@@ -750,5 +773,5 @@ pub fn render_clash_yaml_full(
         info_labels,
         &names,
     );
-    y
+    (y, count)
 }

@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 
 use crate::models::{Inbound, InboundParams, Node, User};
 
-use super::super::common::{has_tls_paths, password_users, tls_security};
+use super::super::common::{password_users, tls_security, validate_optional_tls_pair};
 use super::super::{
     base_inbound_json, opt_str, opt_trimmed, require_str, set_opt_str, set_opt_trimmed,
 };
@@ -43,7 +43,7 @@ pub(crate) fn compile_nw3(inbound: &Inbound) -> Result<Value> {
     if let Some(etar) = p.nw3_etar {
         out["etar"] = json!(etar);
     }
-    if has_tls_paths(p) {
+    if validate_optional_tls_pair(&inbound.tag, p)? {
         out["security"] = tls_security(inbound)?;
     }
     Ok(out)
@@ -182,7 +182,7 @@ pub(crate) fn compile_sudoku(inbound: &Inbound) -> Result<Value> {
     if !p.fallbacks.is_empty() {
         out["fallbacks"] = Value::Array(p.fallbacks.clone());
     }
-    if has_tls_paths(p) {
+    if validate_optional_tls_pair(&inbound.tag, p)? {
         out["security"] = tls_security(inbound)?;
     }
     Ok(out)

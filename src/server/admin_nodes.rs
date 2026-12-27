@@ -184,11 +184,12 @@ pub(super) async fn api_preview_node_config(
         Timestamp::now().as_millisecond(),
     )
     .map_err(bad_req)?;
+    let redacted_config = crate::crypto::redact_config_secrets(&compiled.config);
     Ok(Json(json!({
         "node_name": node.name,
         "business_hash": compiled.business_hash,
         "active_usernames": compiled.active_usernames,
-        "config": compiled.config,
+        "config": redacted_config,
     })))
 }
 

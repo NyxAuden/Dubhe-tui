@@ -52,14 +52,16 @@ impl Store {
         if api_token.len() < 16 {
             bail!("dubhe Admin API token 长度不得少于 16 字节");
         }
-        if req.mode == NodeMode::Agent
-            && req
-                .agent_url
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .is_empty()
+        let agent_url = match req
+            .agent_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
+            Some(raw) => Some(crate::node_ops::validate_agent_url(raw)?),
+            None => None,
+        };
+        if req.mode == NodeMode::Agent && agent_url.is_none() {
             bail!("Agent 模式节点必须填写 agent_url");
         }
         let multiplier = normalize_multiplier(req.traffic_multiplier)?;
@@ -103,10 +105,7 @@ impl Store {
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
-                    req.agent_url
-                        .as_deref()
-                        .map(|s| s.trim().trim_end_matches('/'))
-                        .filter(|s| !s.is_empty()),
+                    agent_url,
                     req.agent_token
                         .as_deref()
                         .map(str::trim)
@@ -143,11 +142,15 @@ impl Store {
         if name.is_empty() || host.is_empty() {
             bail!("节点名称与公网地址不能为空");
         }
-        let agent_url = req
+        let agent_url = match req
             .agent_url
             .as_deref()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty());
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => Some(crate::node_ops::validate_agent_url(raw)?),
+            None => None,
+        };
         if req.mode == NodeMode::Agent && agent_url.is_none() {
             bail!("Agent 模式必须填写 agent_url");
         }
@@ -440,9 +443,33 @@ fn normalize_multiplier(raw: f64) -> Result<f64> {
 
 fn map_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
     let mode_raw: String = row.get(4)?;
-    let mode = NodeMode::parse(&mode_raw).unwrap_or(NodeMode::Local);
+    let mode = NodeMode::parse(&mode_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, e.into())
+    })?;
     let extra_raw: String = row.get(26)?;
-    let extra_config: NodeExtraConfig = serde_json::from_str(&extra_raw).unwrap_or_default();
+    let extra_config: NodeExtraConfig = serde_json::from_str(&extra_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(26, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let reset_day = match row.get::<_, Option<i64>>(30)? {
+        Some(v) => {
+            let day = u8::try_from(v).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    30,
+                    rusqlite::types::Type::Integer,
+                    format!("node reset_day 越界 ({v}): {e}").into(),
+                )
+            })?;
+            if !(1..=28).contains(&day) {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    30,
+                    rusqlite::types::Type::Integer,
+                    format!("node reset_day 超出 1..=28 范围: {day}").into(),
+                ));
+            }
+            Some(day)
+        }
+        None => None,
+    };
     Ok(Node {
         id: row.get(0)?,
         name: row.get(1)?,
@@ -474,7 +501,7 @@ fn map_node(row: &rusqlite::Row<'_>) -> rusqlite::Result<Node> {
         quota_bytes: row.get(27)?,
         used_uplink: row.get(28)?,
         used_downlink: row.get(29)?,
-        reset_day: row.get::<_, Option<i64>>(30)?.map(|v| v as u8),
+        reset_day,
         last_reset_ym: row.get(31)?,
     })
 }

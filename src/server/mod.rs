@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{ConnectInfo, Extension, FromRequestParts};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequestParts};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{delete, get, post, put};
@@ -118,9 +118,10 @@ pub(super) fn bad_req(err: anyhow::Error) -> ApiErr {
 }
 
 pub(super) fn internal_err(err: anyhow::Error) -> ApiErr {
+    tracing::error!(%err, "control plane internal error");
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": err.to_string() })),
+        Json(json!({ "error": "internal server error" })),
     )
 }
 
@@ -144,7 +145,10 @@ pub fn build_admin_router_with_mount(state: ControlState, mount: WebMountContext
         .route("/api/v1/auth/login", post(security::api_auth_login))
         .route("/api/v1/auth/logout", post(security::api_auth_logout))
         .route("/api/v1/auth/session", get(security::api_auth_session))
-        .route("/api/v1/qr.svg", get(admin_users::api_qr_svg))
+        .route(
+            "/api/v1/qr.svg",
+            get(admin_users::api_qr_svg).post(admin_ops::api_qr_svg_post),
+        )
         .route("/metrics", get(admin_ops::api_metrics))
         .route("/api/v1/health", get(admin_ops::api_health))
         .route("/api/v1/meta/protocols", get(admin_ops::api_meta_protocols))
@@ -256,6 +260,7 @@ pub fn build_admin_router_with_mount(state: ControlState, mount: WebMountContext
             post(admin_ops::api_cert_self_signed),
         )
         .route("/api/v1/certs/status", get(admin_ops::api_cert_status))
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .layer(Extension(mount))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),

@@ -1263,3 +1263,120 @@ fn all_16_dubhe_protocols_transports_and_node_extras_pass_real_dubhe_check() {
     assert!(preview.xray_json.contains("\"network\": \"kcp\""));
     assert!(preview.xray_json.contains("\"network\": \"quic\""));
 }
+
+#[tokio::test]
+async fn real_dubhe_ech_config_check_and_run_healthz() {
+    let Some(dubhe_bin) = require_dubhe_binary("real_dubhe_ech_config_check_and_run_healthz")
+    else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let cert = generate_self_signed(
+        &["ech.example.net".into(), "127.0.0.1".into()],
+        30,
+        tmp.path(),
+    )
+    .unwrap();
+    let ech = dubhe_tui::crypto::generate_ech_keypair("ech.example.net")
+        .expect("生成 RFC 9849 ECH 密钥对");
+
+    let api_port = free_port();
+    let vless_port = free_port();
+    let api_token = "ech_e2e_api_token_0123456789abcdef".to_owned();
+    let cfg_path = tmp.path().join("ech-vless.json");
+
+    let store = Store::open_in_memory().unwrap();
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "ech-real".into(),
+            public_host: "ech.example.net".into(),
+            group_name: "ECH".into(),
+            mode: NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: None,
+            reset_day: None,
+            dubhe_bin: dubhe_bin.to_string_lossy().into_owned(),
+            dubhe_config_path: cfg_path.to_string_lossy().into_owned(),
+            dubhe_api_addr: format!("127.0.0.1:{api_port}"),
+            dubhe_api_token: api_token.clone(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "vless-tls-ech".into(),
+            protocol: InboundProtocol::VlessTls,
+            listen_ip: "127.0.0.1".into(),
+            listen_port: vless_port,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some(cert.cert_path.to_string_lossy().into_owned()),
+                tls_key_path: Some(cert.key_path.to_string_lossy().into_owned()),
+                sni: Some("ech.example.net".into()),
+                ech_public_name: Some(ech.public_name.clone()),
+                ech_config: Some(ech.config_base64.clone()),
+                ech_private_key: Some(ech.private_key_base64.clone()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    store
+        .create_user(CreateUserRequest {
+            username: "ech_user".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec!["ECH".into()],
+            quota_bytes: 0,
+            expires_at_ms: None,
+            reset_day: None,
+        })
+        .unwrap();
+
+    let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+    let users = store.list_users().unwrap();
+    let compiled = compile_node_config(&node, &inbounds, &users, Timestamp::now().as_millisecond())
+        .expect("编译 VLESS+TLS+ECH 配置成功");
+    assert_eq!(
+        compiled.config["inbounds"][0]["security"]["ech"]["config"],
+        ech.config_base64
+    );
+    assert_eq!(
+        compiled.config["inbounds"][0]["security"]["ech"]["private_key"],
+        ech.private_key_base64
+    );
+
+    let rendered = serde_json::to_string_pretty(&compiled.config).unwrap();
+    write_private_atomic(&cfg_path, rendered.as_bytes()).unwrap();
+
+    let out = Command::new(&dubhe_bin)
+        .args(["check", "-c"])
+        .arg(&cfg_path)
+        .output()
+        .expect("调用 dubhe check");
+    assert!(
+        out.status.success(),
+        "真实 dubhe check 校验 ECH 配置失败!\nstdout: {}\nstderr: {}\nconfig:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+        rendered
+    );
+
+    let _child = ChildGuard(
+        Command::new(&dubhe_bin)
+            .args(["run", "-c"])
+            .arg(&cfg_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("启动带 ECH 配置的真实 dubhe 进程失败"),
+    );
+    wait_health(&format!("http://127.0.0.1:{api_port}/healthz"), &api_token).await;
+}

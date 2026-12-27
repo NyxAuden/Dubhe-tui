@@ -3,7 +3,9 @@ use serde_json::{Value, json};
 
 use crate::models::{Inbound, InboundParams, Node, User};
 
-use super::super::common::{has_tls_paths, locked_uuid, password_users, tls_security, vless_users};
+use super::super::common::{
+    locked_uuid, password_users, tls_security, validate_optional_tls_pair, vless_users,
+};
 use super::super::transport::compile_v2ray_transport;
 use super::super::{base_inbound_json, opt_str, opt_trimmed, require_str, set_opt_str};
 
@@ -74,7 +76,7 @@ pub(crate) fn compile_vless_tls(
     let p = &inbound.params;
     let (mut out, transport) = compile_vless_base(node, inbound, active_users)?;
     // RAW VLESS+TLS 必须带 TLS 证书。
-    if has_tls_paths(p) || transport.is_none() {
+    if validate_optional_tls_pair(&inbound.tag, p)? || transport.is_none() {
         out["security"] = tls_security(inbound)?;
     }
     if let Some(tr) = transport {
@@ -95,7 +97,7 @@ pub(crate) fn compile_trojan_tls(
     let transport = compile_v2ray_transport(inbound)?;
     let mut out = base_inbound_json("trojan", inbound);
     out["users"] = json!(password_users(node, inbound, active_users));
-    if has_tls_paths(p) || transport.is_none() {
+    if validate_optional_tls_pair(&inbound.tag, p)? || transport.is_none() {
         out["security"] = tls_security(inbound)?;
     }
     if let Some(tr) = transport {
@@ -131,7 +133,7 @@ pub(crate) fn compile_vmess_ws(
     if let Some(tr) = compile_v2ray_transport(inbound)? {
         out["transport"] = tr;
     }
-    if has_tls_paths(p) {
+    if validate_optional_tls_pair(&inbound.tag, p)? {
         out["security"] = tls_security(inbound)?;
     }
     if let Some(xudp) = p.xudp {

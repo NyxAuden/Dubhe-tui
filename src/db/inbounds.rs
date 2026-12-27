@@ -40,6 +40,8 @@ impl Store {
             bail!("入站监听端口不得为 0");
         }
         autofill_inbound_params(req.protocol, &mut req.params)?;
+        crate::compiler::validate_optional_tls_pair(&tag, &req.params)?;
+        crate::crypto::validate_ech_params(&req.params)?;
         let params_json = serde_json::to_string(&req.params)?;
         let now_ms = Timestamp::now().as_millisecond();
         let id = {
@@ -84,6 +86,8 @@ impl Store {
             bail!("监听端口不能为 0");
         }
         autofill_inbound_params(req.protocol, &mut req.params)?;
+        crate::compiler::validate_optional_tls_pair(tag, &req.params)?;
+        crate::crypto::validate_ech_params(&req.params)?;
         let params_json = serde_json::to_string(&req.params)?;
         {
             let conn = self.lock();
@@ -270,17 +274,39 @@ impl Store {
 
 fn map_inbound(row: &rusqlite::Row<'_>) -> rusqlite::Result<Inbound> {
     let proto_raw: String = row.get(3)?;
-    let protocol = InboundProtocol::parse(&proto_raw).unwrap_or(InboundProtocol::VlessReality);
+    let protocol = InboundProtocol::parse(&proto_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
+    })?;
+    let listen_port_raw: i64 = row.get(5)?;
+    let listen_port = u16::try_from(listen_port_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            5,
+            rusqlite::types::Type::Integer,
+            format!("listen_port 越界 ({listen_port_raw}): {e}").into(),
+        )
+    })?;
+    let public_port = match row.get::<_, Option<i64>>(6)? {
+        Some(p) => Some(u16::try_from(p).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Integer,
+                format!("public_port 越界 ({p}): {e}").into(),
+            )
+        })?),
+        None => None,
+    };
     let params_raw: String = row.get(8)?;
-    let params: InboundParams = serde_json::from_str(&params_raw).unwrap_or_default();
+    let params: InboundParams = serde_json::from_str(&params_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(Inbound {
         id: row.get(0)?,
         node_id: row.get(1)?,
         tag: row.get(2)?,
         protocol,
         listen_ip: row.get(4)?,
-        listen_port: row.get::<_, i64>(5)? as u16,
-        public_port: row.get::<_, Option<i64>>(6)?.map(|p| p as u16),
+        listen_port,
+        public_port,
         enabled: row.get::<_, i64>(7)? != 0,
         params,
         created_at_ms: row.get(9)?,

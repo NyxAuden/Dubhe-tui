@@ -121,17 +121,30 @@ pub struct GeneratedEchKeyPair {
     pub private_key_base64: String,
 }
 
+/// 校验严格 DNS 域名（拒绝空串、空白字符、超 253 字节及 IP 字面量，与 Dubhe `DnsName::try_from` 对齐）。
+pub fn validate_dns_name(raw: &str, label: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("{label} 不得为空");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("{label} 不得包含空白字符");
+    }
+    let name = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if name.is_empty() || name.len() > 253 {
+        anyhow::bail!("{label} 长度必须在 1..=253 字节之间");
+    }
+    if name.parse::<std::net::IpAddr>().is_ok() {
+        anyhow::bail!("{label} 必须是有效 DNS 域名，不能是 IP 地址");
+    }
+    rustls_pki_types::DnsName::try_from(name.to_owned())
+        .map_err(|_| anyhow::anyhow!("{label} 必须是有效 DNS 域名"))?;
+    Ok(name.to_owned())
+}
+
 /// 生成标准 RFC 9849 ECH 密钥对（`DHKEM(X25519, HKDF-SHA256)` + AES-128-GCM / ChaCha20-Poly1305 / AES-256-GCM）。
 pub fn generate_ech_keypair(public_name: &str) -> Result<GeneratedEchKeyPair> {
-    let name = public_name.trim().trim_end_matches('.');
-    if name.is_empty()
-        || name.len() > 253
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        anyhow::bail!("ECH public_name 必须是有效 DNS 域名");
-    }
+    let name = validate_dns_name(public_name, "ECH public_name")?;
     let mut raw = [0u8; 32];
     fill_os_random(&mut raw);
     let secret = StaticSecret::from(raw);
@@ -187,9 +200,25 @@ pub fn format_ech_config_pem(config_base64: &str) -> String {
 }
 
 /// 生成可直接粘贴到 DNS（Cloudflare/BIND）的 HTTPS RR (TYPE65) 记录文本。
+///
+/// 默认不强塞 `alpn="h3,h2"`（并非所有 TCP 代理均适用）；需要显式 ALPN 时请调用 [`format_ech_https_rr_with_alpn`]。
 pub fn format_ech_https_rr(domain: &str, config_base64: &str) -> String {
+    format_ech_https_rr_with_alpn(domain, config_base64, None)
+}
+
+/// 生成带可选 `alpn` 参数的 DNS HTTPS RR (TYPE65) 记录文本。
+pub fn format_ech_https_rr_with_alpn(
+    domain: &str,
+    config_base64: &str,
+    alpn: Option<&str>,
+) -> String {
     let host = domain.trim().trim_end_matches('.');
-    format!("{host}. 300 IN HTTPS 1 . alpn=\"h3,h2\" ech=\"{config_base64}\"")
+    match alpn.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(alpn_val) => {
+            format!("{host}. 300 IN HTTPS 1 . alpn=\"{alpn_val}\" ech=\"{config_base64}\"")
+        }
+        None => format!("{host}. 300 IN HTTPS 1 . ech=\"{config_base64}\""),
+    }
 }
 
 /// 生成 VLESS Encryption（`mlkem768x25519plus` X25519 0-RTT）服务端 `decryption` 与客户端 `encryption` 密钥对。
@@ -261,6 +290,68 @@ pub fn normalize_ech_config_base64(raw: &str) -> Option<String> {
         return None;
     }
     Some(STANDARD.encode(bytes))
+}
+
+/// 校验并归一化 ECH X25519 私钥为标准 Base64（解码后必须恰好为 32 字节）。
+pub fn normalize_ech_private_key_base64(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("ECH 私钥不得为空");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        anyhow::bail!("ECH 私钥不得包含空白字符");
+    }
+    let bytes = STANDARD
+        .decode(trimmed)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+        .context("ECH 私钥 Base64 无效")?;
+    if bytes.len() != 32 {
+        anyhow::bail!(
+            "ECH 私钥长度必须为 32 字节 X25519 密钥，收到 {} 字节",
+            bytes.len()
+        );
+    }
+    Ok(STANDARD.encode(bytes))
+}
+
+fn validate_ech_pair(cfg_opt: Option<&str>, priv_opt: Option<&str>, label: &str) -> Result<bool> {
+    let cfg = cfg_opt.map(str::trim).filter(|s| !s.is_empty());
+    let priv_k = priv_opt.map(str::trim).filter(|s| !s.is_empty());
+    match (cfg, priv_k) {
+        (None, None) => Ok(false),
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("{label} 的 config 与 private_key 必须同时填写")
+        }
+        (Some(c), Some(k)) => {
+            if normalize_ech_config_base64(c).is_none() {
+                anyhow::bail!("{label} 的 config 不是有效的 Base64/PEM ECHConfigList");
+            }
+            let _ = normalize_ech_private_key_base64(k)
+                .with_context(|| format!("{label} 的 private_key 无效"))?;
+            Ok(true)
+        }
+    }
+}
+
+/// 严格校验入站 ECH 参数（拒绝半填密钥、损坏 Base64、非 32 字节私钥及非法 DNS 域名）。
+pub fn validate_ech_params(p: &crate::models::InboundParams) -> Result<()> {
+    let _ = validate_ech_pair(p.ech_config.as_deref(), p.ech_private_key.as_deref(), "ECH")?;
+    if let Some(pub_name) = p
+        .ech_public_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = validate_dns_name(pub_name, "ECH public_name")?;
+    }
+    let _ = validate_ech_pair(
+        p.ech_previous_config.as_deref(),
+        p.ech_previous_private_key.as_deref(),
+        "ECH previous_keys",
+    )?;
+    Ok(())
 }
 
 /// 从标准 Base64 / PEM 的 `ECHConfigList` 提取首个 `ECHConfig.config_id`（用于轮换时避免 ID 冲突）。
@@ -411,10 +502,27 @@ pub fn write_atomic_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<
 
     #[cfg(unix)]
     {
-        std::fs::File::open(parent)
-            .with_context(|| format!("打开父目录失败: {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("同步父目录失败: {}", parent.display()))?;
+        match std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::PermissionDenied
+                        | std::io::ErrorKind::Unsupported
+                        | std::io::ErrorKind::ReadOnlyFilesystem
+                ) =>
+            {
+                tracing::warn!(
+                    parent = %parent.display(),
+                    %err,
+                    "父目录不支持 fsync，已降级忽略（文件本身已完成 fsync 与原子 rename）"
+                );
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("同步父目录失败: {}", parent.display()));
+            }
+        }
     }
     Ok(())
 }

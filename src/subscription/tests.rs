@@ -1618,7 +1618,7 @@ fn protocol_spec_covers_all_19_protocols_consistently() {
         );
         assert!(!spec.default_tag.is_empty());
         assert!(spec.default_port > 0);
-        if spec.supports_ktls {
+        if spec.supports_ktls && !matches!(proto, InboundProtocol::Http | InboundProtocol::Mixed) {
             assert!(
                 spec.supports_ech,
                 "TCP+TLS kTLS protocol {} should also support ECH",
@@ -1635,6 +1635,8 @@ fn protocol_spec_covers_all_19_protocols_consistently() {
     assert!(!InboundProtocol::TrustTunnel.supports_transport());
     assert!(InboundProtocol::TrustTunnel.supports_ech());
     assert!(InboundProtocol::TrustTunnel.supports_ktls());
+    assert!(!InboundProtocol::Http.supports_ech());
+    assert!(!InboundProtocol::Mixed.supports_ech());
     assert!(!InboundProtocol::Sudoku.supports_ech());
     assert!(InboundProtocol::Sudoku.supports_fallbacks());
     assert!(InboundProtocol::Hysteria2.spec().supports_xray);
@@ -2029,4 +2031,118 @@ fn xray_v26_flat_outbounds_hysteria2_finalmask_and_xhttp_extra() {
             assert!(clash.contains("      sc-max-each-post-bytes: 500000\n"));
         }
     }
+}
+
+#[test]
+fn snell_out_of_range_versions_skipped_and_rendered_counts_match() {
+    let store = Store::open_in_memory().unwrap();
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "cnt-node".into(),
+            public_host: "cnt.example.com".into(),
+            group_name: "CNT".into(),
+            mode: NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: Some(100 * 1024 * 1024 * 1024),
+            reset_day: Some(Some(1)),
+            dubhe_bin: "dubhe".into(),
+            dubhe_config_path: "/tmp/cnt.json".into(),
+            dubhe_api_addr: "127.0.0.1:9090".into(),
+            dubhe_api_token: "token_0123456789abcd".into(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+
+    // Valid VLESS+REALITY (supported by all 4)
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "reality-ok".into(),
+            protocol: InboundProtocol::VlessReality,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 443,
+            public_port: None,
+            enabled: true,
+            params: InboundParams::default(),
+        })
+        .unwrap();
+    // Valid Snell v6 (Clash + sing-box only, not Xray or URI)
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "snell-v6-ok".into(),
+            protocol: InboundProtocol::Snell,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 6160,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                snell_version: Some(6),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let user = store
+        .create_user(CreateUserRequest {
+            username: "counter".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec!["CNT".into()],
+            quota_bytes: 0,
+            expires_at_ms: None,
+            reset_day: None,
+        })
+        .unwrap();
+
+    // Out-of-range Snell versions (0, 3, 7) must be skipped by both Clash and sing-box
+    for (idx, bad_ver) in [0u8, 3, 7].into_iter().enumerate() {
+        let ib = Inbound {
+            id: 900 + idx as i64,
+            node_id: node.id,
+            tag: format!("snell-bad-{bad_ver}"),
+            protocol: InboundProtocol::Snell,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 6200 + idx as u16,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                snell_version: Some(bad_ver),
+                snell_psk: Some("0123456789abcdef0123456789abcdef".into()),
+                ..Default::default()
+            },
+            created_at_ms: 0,
+        };
+        let eps = [(&node, &ib)];
+        let clash = render_clash_yaml("T", "rule", &user, &eps, std::slice::from_ref(&user));
+        assert!(
+            !clash.contains(&ib.tag),
+            "Clash must skip snell_version={bad_ver}"
+        );
+        let sb = render_singbox_json("T", "rule", false, &user, &eps, std::slice::from_ref(&user));
+        assert!(
+            !sb.contains(&ib.tag),
+            "sing-box must skip snell_version={bad_ver}"
+        );
+    }
+
+    let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+    let users = store.list_users().unwrap();
+    let preview = build_user_preview(&AppSettings::default(), &user, &[node], &inbounds, &users);
+
+    assert_eq!(preview.node_count, 2);
+    // Quota info label adds 1 display entry to uris, clash, singbox, xray, but rendered_counts excludes it
+    assert_eq!(
+        preview.rendered_counts,
+        Some(crate::models::FormatNodeCounts {
+            clash: 2,
+            singbox: 2,
+            xray: 1,
+            uri: 1,
+        })
+    );
 }

@@ -122,11 +122,14 @@ impl Store {
             std::process::id(),
             generate_secret_token(8)
         ));
-        std::fs::create_dir(&stage_dir)?;
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700));
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir(&stage_dir)?;
         }
         let stage_file = stage_dir.join(file_name);
         let stage_str = stage_file

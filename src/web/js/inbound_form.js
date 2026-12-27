@@ -30,7 +30,7 @@ const TLS_INPUT_SPECS = [
 ];
 const TLS_CHK_SPECS = [chk("allow_insecure", "客户端允许自签证书 (skip-cert-verify)"), chk("tls_kernel_tx", "kTLS TX", { cap: "ktls" }), chk("tls_kernel_rx", "kTLS RX", { cap: "ktls" })];
 const ECH_ROWS = [
-  [2, [f("ech_public_name", "ECH 外层公开域名（留空禁用 ECH）", { placeholder: "例如 cloudflare-ech.com" }), num("ech_rotate_days", "ECH 自动轮换周期（天，0=手动）", { min: 0, max: 365, placeholder: "推荐 14" })]],
+  [2, [f("ech_public_name", "ECH 外层公开域名（留空禁用 ECH）", { placeholder: "例如 ech.example.net（填自己控制的域名）" }), num("ech_rotate_days", "ECH 自动轮换周期（天，0=手动）", { min: 0, max: 365, placeholder: "推荐 14" })]],
   [2, [f("ech_config", "ECH Config (Base64)", { placeholder: "填公开域名后自动生成或点击一键生成" }), f("ech_private_key", "ECH Private Key (Base64)")]],
 ];
 const TRANSPORT_ROWS = [
@@ -256,9 +256,9 @@ function collectTransportParams(fd, params, proto) {
     del(["ws_path", "ws_host", ...XHTTP_EXTRA_KEYS, "httpupgrade_path", "httpupgrade_host"]);
   } else if (tt === "ws" || (!tt && proto === "vmess_ws")) {
     setOrDel("ws_path", tPath); setOrDel("ws_host", tHost);
-    del([...XHTTP_EXTRA_KEYS, "httpupgrade_path", "httpupgrade_host", "http_path"]);
+    del([...XHTTP_EXTRA_KEYS, "httpupgrade_path", "httpupgrade_host", "http_path", "http_hosts"]);
   } else {
-    del(XHTTP_EXTRA_KEYS);
+    del(["ws_path", "ws_host", ...XHTTP_EXTRA_KEYS, "httpupgrade_path", "httpupgrade_host", "http_path", "http_hosts"]);
   }
 }
 

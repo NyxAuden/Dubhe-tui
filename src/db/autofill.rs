@@ -170,26 +170,35 @@ pub(super) fn autofill_inbound_params(
         }
         _ => {}
     }
-    // 若用户显式填写了 ech_public_name 且未手工提供 ECH 密钥对，自动生成标准 X25519 ECH 密钥对。
-    if protocol.supports_ech()
-        && let Some(pub_name) = params
+    // 仅当 ech_public_name 非空且 ech_config 与 ech_private_key 两者均为空时才自动生成；
+    // 若用户只填了其中一个，绝不覆盖用户填写的那一半，交由随后的 validate_ech_params 报错。
+    if protocol.supports_ech() {
+        let pub_name = params
             .ech_public_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        && (params.ech_config.as_deref().unwrap_or("").trim().is_empty()
-            || params
-                .ech_private_key
-                .as_deref()
-                .unwrap_or("")
-                .trim()
-                .is_empty())
-    {
-        let kp = crate::crypto::generate_ech_keypair(pub_name)?;
-        params.ech_config = Some(kp.config_base64);
-        params.ech_private_key = Some(kp.private_key_base64);
-        if params.ech_rotated_at_ms.is_none() {
-            params.ech_rotated_at_ms = Some(Timestamp::now().as_millisecond());
+            .filter(|s| !s.is_empty());
+        let has_cfg = params
+            .ech_config
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_priv = params
+            .ech_private_key
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        if let Some(pub_name) = pub_name
+            && !has_cfg
+            && !has_priv
+        {
+            let kp = crate::crypto::generate_ech_keypair(pub_name)?;
+            params.ech_public_name = Some(kp.public_name);
+            params.ech_config = Some(kp.config_base64);
+            params.ech_private_key = Some(kp.private_key_base64);
+            if params.ech_rotated_at_ms.is_none() {
+                params.ech_rotated_at_ms = Some(Timestamp::now().as_millisecond());
+            }
         }
     }
     Ok(())

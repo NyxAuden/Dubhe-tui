@@ -540,14 +540,26 @@ fn draw_text_viewer_modal(f: &mut Frame, app: &AppState, viewer: &TextViewerModa
 
     let text = viewer.visible_text();
     let total_lines = text.lines().count();
-    let secret_badge = if viewer.redacted_content.is_some() {
-        if viewer.show_secrets {
-            " [明文密钥]"
-        } else {
+    let already_redacted = viewer
+        .redacted_content
+        .as_deref()
+        .is_some_and(|red| red == viewer.content);
+    let secret_badge =
+        if already_redacted || (viewer.redacted_content.is_none() && !viewer.show_secrets) {
             " [密钥已脱敏]"
-        }
+        } else if viewer.redacted_content.is_some() {
+            if viewer.show_secrets {
+                " [明文密钥]"
+            } else {
+                " [密钥已脱敏]"
+            }
+        } else {
+            ""
+        };
+    let subtitle = if already_redacted {
+        "c复制 | o导出JSON | Esc关"
     } else {
-        ""
+        viewer.subtitle.as_str()
     };
     let title = format!(
         " {}{} | 行 {}/{} | {} ",
@@ -555,7 +567,7 @@ fn draw_text_viewer_modal(f: &mut Frame, app: &AppState, viewer: &TextViewerModa
         secret_badge,
         (viewer.scroll as usize + 1).min(total_lines.max(1)),
         total_lines,
-        viewer.subtitle
+        subtitle
     );
 
     let p = Paragraph::new(text.to_owned())

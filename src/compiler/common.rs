@@ -25,15 +25,28 @@ pub(super) fn supports_proxy_protocol(inbound: &Inbound) -> bool {
     true
 }
 
-pub(super) fn has_tls_paths(p: &InboundParams) -> bool {
-    opt_str(&p.tls_cert_path).is_some() && opt_str(&p.tls_key_path).is_some()
+/// 三态 TLS 路径校验：
+/// - 证书与私钥都为空 -> `Ok(false)`；
+/// - 只填其中一个 -> 报错（杜绝静默降级为明文）；
+/// - 两者都非空 -> `Ok(true)`。
+pub fn validate_optional_tls_pair(tag: &str, p: &InboundParams) -> Result<bool> {
+    let cert = opt_trimmed(&p.tls_cert_path);
+    let key = opt_trimmed(&p.tls_key_path);
+    match (cert, key) {
+        (None, None) => Ok(false),
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("入站 {tag} TLS 证书与私钥必须同时填写")
+        }
+        (Some(_), Some(_)) => Ok(true),
+    }
 }
 
 pub(super) fn tls_security(inbound: &Inbound) -> Result<Value> {
-    let cert = opt_str(&inbound.params.tls_cert_path)
+    let cert = opt_trimmed(&inbound.params.tls_cert_path)
         .ok_or_else(|| anyhow::anyhow!("入站 {} 需要 tls_cert_path", inbound.tag))?;
-    let key = opt_str(&inbound.params.tls_key_path)
+    let key = opt_trimmed(&inbound.params.tls_key_path)
         .ok_or_else(|| anyhow::anyhow!("入站 {} 需要 tls_key_path", inbound.tag))?;
+    crate::crypto::validate_ech_params(&inbound.params)?;
     let mut obj = json!({
         "type": "tls",
         "certificate": cert,
@@ -52,27 +65,29 @@ pub(super) fn tls_security(inbound: &Inbound) -> Result<Value> {
         }
     }
     if inbound.protocol != InboundProtocol::Nw3
-        && let (Some(ech_cfg), Some(ech_priv)) = (
-            inbound
-                .params
-                .ech_config
-                .as_deref()
-                .and_then(crate::crypto::normalize_ech_config_base64),
+        && let (Some(ech_cfg_raw), Some(ech_priv_raw)) = (
+            opt_trimmed(&inbound.params.ech_config),
             opt_trimmed(&inbound.params.ech_private_key),
         )
     {
+        let ech_cfg = crate::crypto::normalize_ech_config_base64(ech_cfg_raw)
+            .ok_or_else(|| anyhow::anyhow!("入站 {} ECH config 无效", inbound.tag))?;
+        let ech_priv = crate::crypto::normalize_ech_private_key_base64(ech_priv_raw)
+            .map_err(|e| anyhow::anyhow!("入站 {} {e}", inbound.tag))?;
         let mut ech_obj = json!({
             "config": ech_cfg,
             "private_key": ech_priv
         });
-        if let (Some(prev_cfg), Some(prev_priv)) = (
-            inbound
-                .params
-                .ech_previous_config
-                .as_deref()
-                .and_then(crate::crypto::normalize_ech_config_base64),
+        if let (Some(prev_cfg_raw), Some(prev_priv_raw)) = (
+            opt_trimmed(&inbound.params.ech_previous_config),
             opt_trimmed(&inbound.params.ech_previous_private_key),
         ) {
+            let prev_cfg = crate::crypto::normalize_ech_config_base64(prev_cfg_raw)
+                .ok_or_else(|| anyhow::anyhow!("入站 {} ECH previous_config 无效", inbound.tag))?;
+            let prev_priv = crate::crypto::normalize_ech_private_key_base64(prev_priv_raw)
+                .map_err(|e| {
+                    anyhow::anyhow!("入站 {} ECH previous_private_key 无效: {e}", inbound.tag)
+                })?;
             ech_obj["previous_keys"] = json!([{
                 "config": prev_cfg,
                 "private_key": prev_priv

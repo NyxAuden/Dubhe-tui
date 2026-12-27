@@ -5,10 +5,11 @@
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde_json::Value;
 #[cfg(test)]
-use serde_json::{Value, json};
+use serde_json::json;
 
-use crate::models::{AppSettings, Inbound, Node, User, UserSubscriptionPreview};
+use crate::models::{AppSettings, FormatNodeCounts, Inbound, Node, User, UserSubscriptionPreview};
 
 mod anywhere;
 mod clash;
@@ -187,7 +188,8 @@ pub fn build_user_preview(
     let endpoints = user_endpoints_filtered(user, nodes, inbounds, settings.sub_exclude_offline);
     let info_labels = quota_info_labels(user, nodes, settings.sub_exclude_offline);
     let uris = render_uris_with_info(user, &endpoints, &info_labels);
-    let clash_yaml = render_clash_yaml_full(
+    let uri_count = uris.len().saturating_sub(info_labels.len());
+    let (clash_yaml, clash_count) = clash::render_clash_yaml_counted(
         &settings.profile_title,
         &settings.sub_route_mode,
         false,
@@ -196,7 +198,7 @@ pub fn build_user_preview(
         &endpoints,
         all_users,
     );
-    let singbox_json = render_singbox_json_with_info(
+    let (singbox_json, singbox_count) = singbox::render_singbox_json_counted(
         &settings.profile_title,
         &settings.sub_route_mode,
         false,
@@ -206,6 +208,19 @@ pub fn build_user_preview(
         all_users,
     );
     let xray_json = render_xray_json_with_info(user, &endpoints, &info_labels);
+    let xray_count = serde_json::from_str::<Value>(&xray_json)
+        .ok()
+        .and_then(|v| v.get("outbounds").and_then(Value::as_array).cloned())
+        .map(|obs| {
+            obs.iter()
+                .filter(|o| {
+                    o.get("tag").and_then(Value::as_str).is_some_and(|tag| {
+                        tag != "direct" && tag != "block" && !info_labels.iter().any(|l| l == tag)
+                    })
+                })
+                .count()
+        })
+        .unwrap_or(0);
     let anywhere_json =
         render_anywhere_json_with_info(&settings.profile_title, user, &endpoints, &info_labels);
     let wg_conf = render_wireguard_conf_with_info(user, &endpoints, all_users, &info_labels);
@@ -222,6 +237,12 @@ pub fn build_user_preview(
         url_wg,
         userinfo_header: format_userinfo_header(user),
         node_count: endpoints.len(),
+        rendered_counts: Some(FormatNodeCounts {
+            clash: clash_count,
+            singbox: singbox_count,
+            xray: xray_count,
+            uri: uri_count,
+        }),
         uris,
         clash_yaml,
         singbox_json,

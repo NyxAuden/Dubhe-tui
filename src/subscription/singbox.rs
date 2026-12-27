@@ -281,6 +281,9 @@ fn render_singbox_outbound(
         }
         InboundProtocol::Snell => {
             let ver = p.snell_version.unwrap_or(6);
+            if !(4..=6).contains(&ver) {
+                return None;
+            }
             let wire = if (4..=5).contains(&ver) { 4 } else { 6 };
             let obfs = non_empty(p.snell_obfs_mode.as_deref());
             if wire == 4 && obfs.is_some_and(|m| m.eq_ignore_ascii_case("tls")) {
@@ -398,6 +401,27 @@ pub fn render_singbox_json_with_info(
     endpoints: &[(&Node, &Inbound)],
     all_users: &[User],
 ) -> String {
+    render_singbox_json_counted(
+        title,
+        route_mode,
+        legacy_wg,
+        info_labels,
+        user,
+        endpoints,
+        all_users,
+    )
+    .0
+}
+
+pub(super) fn render_singbox_json_counted(
+    title: &str,
+    route_mode: &str,
+    legacy_wg: bool,
+    info_labels: &[String],
+    user: &User,
+    endpoints: &[(&Node, &Inbound)],
+    all_users: &[User],
+) -> (String, usize) {
     let is_global = route_mode.eq_ignore_ascii_case("global");
     let mut proxy_tags = Vec::new();
     let mut node_outbounds = Vec::new();
@@ -436,6 +460,7 @@ pub fn render_singbox_json_with_info(
         }
     }
 
+    let rendered_count = proxy_tags.len();
     let mut selector_members = vec![if proxy_tags.is_empty() {
         "direct".to_owned()
     } else {
@@ -484,5 +509,9 @@ pub fn render_singbox_json_with_info(
     }
     root.insert("outbounds".into(), json!(outbounds));
     root.insert("route".into(), route);
-    serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_owned()) + "\n"
+    (
+        serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".to_owned())
+            + "\n",
+        rendered_count,
+    )
 }

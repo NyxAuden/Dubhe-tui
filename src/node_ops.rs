@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
-use reqwest::{Certificate, Client};
+use reqwest::{Certificate, Client, Url};
 use serde_json::Value;
 
 use crate::dubhe_client::{DubheAdminClient, apply_local_config_with_client};
@@ -18,6 +18,38 @@ use crate::models::{
     RealityProbeReport, RealityProbeRequest,
 };
 use crate::reality_probe::probe_reality_targets;
+
+/// 严格校验远端 Agent 控制面 URL：
+/// - 禁止控制字符、userinfo（username/password）、query 与 fragment；
+/// - 仅允许 `https`；仅当 host 为显式回环（`127.0.0.1`、`::1`、`localhost`）时允许 `http`。
+pub fn validate_agent_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("agent_url 不得为空");
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("agent_url 不得包含控制字符");
+    }
+    let url = Url::parse(trimmed).context("agent_url 不是合法 URL")?;
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("agent_url 不得包含用户名或密码");
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("agent_url 不得包含查询参数或片段");
+    }
+    let Some(host) = url.host_str() else {
+        bail!("agent_url 缺少主机名");
+    };
+    let is_explicit_loopback =
+        matches!(host, "127.0.0.1" | "::1" | "[::1]") || host.eq_ignore_ascii_case("localhost");
+    match url.scheme() {
+        "https" => {}
+        "http" if is_explicit_loopback => {}
+        "http" => bail!("远端 agent_url 必须使用 https（仅允许对本机回环地址使用 http）"),
+        other => bail!("agent_url 不支持协议 scheme: {other}"),
+    }
+    Ok(trimmed.trim_end_matches('/').to_owned())
+}
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -107,11 +139,11 @@ impl NodeClient {
         if certs.is_empty() {
             bail!("节点 {} 自定义 CA PEM 中不包含有效证书", node.name);
         }
-        let mut builder = Client::builder().timeout(Duration::from_secs(12));
-        for cert in certs {
-            builder = builder.add_root_certificate(cert);
-        }
-        let built = builder.build().context("构建自定义 CA HTTPS 客户端失败")?;
+        let built = Client::builder()
+            .timeout(Duration::from_secs(12))
+            .tls_certs_only(certs)
+            .build()
+            .context("构建自定义 CA HTTPS 客户端失败")?;
 
         let mut cache = self.ca_clients.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() > 256 {
@@ -122,13 +154,15 @@ impl NodeClient {
         Ok(built)
     }
 
-    fn agent_creds<'a>(&self, node: &'a Node) -> Result<(&'a str, &'a str)> {
-        let url = node
+    fn agent_creds<'a>(&self, node: &'a Node) -> Result<(String, &'a str)> {
+        let raw_url = node
             .agent_url
             .as_deref()
-            .map(|s| s.trim().trim_end_matches('/'))
+            .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("节点 {} 缺少 agent_url", node.name))?;
+        let url = validate_agent_url(raw_url)
+            .with_context(|| format!("节点 {} 的 agent_url 无效", node.name))?;
         let token = node
             .agent_token
             .as_deref()
@@ -153,11 +187,15 @@ impl NodeClient {
                 if !resp.status().is_success() {
                     bail!("远端 Agent /agent/health 返回 {}", resp.status());
                 }
-                let val: Value = resp.json().await.unwrap_or_default();
-                if val["dubhe_healthy"].as_bool() == Some(false) {
-                    bail!("远端 Agent 在线，但 dubhe 内核未就绪");
+                let val: Value = resp
+                    .json()
+                    .await
+                    .context("解析远端 Agent /agent/health 响应 JSON 失败")?;
+                match val.get("dubhe_healthy").and_then(Value::as_bool) {
+                    Some(true) => Ok(()),
+                    Some(false) => bail!("远端 Agent 在线，但 dubhe 内核未就绪"),
+                    None => bail!("远端 Agent /agent/health 响应缺少布尔字段 dubhe_healthy"),
                 }
-                Ok(())
             }
         }
     }

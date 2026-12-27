@@ -25,8 +25,8 @@
 | 角色 / 子命令 | 核心职责 |
 | :--- | :--- |
 | **控制平面守护进程 (`serve`)** | 运行回环 Admin REST API（`/api/v1/*`）、Prometheus 指标（`/metrics`）、内嵌 WebUI、后台对账同步引擎（`SyncEngine`）以及独立端口的 HTTP/HTTPS 订阅服务（`/sub/{token}`） |
-| **内嵌零构建 WebUI** | 通过 `include_str!` 编译进单二进制的深/浅双主题响应式控制台，支持在管理口 `/` 与公网 HTTPS 订阅口隐藏路径 `/<web_secret_path>/` 双模式挂载 |
-| **远端节点代理 (`agent`)** | 部署于远端 VPS，经 Bearer 认证与原生 Rustls HTTPS（支持控制面逐节点 CA 钉扎）桥接目标机 `dubhe` Admin API、原子校验热更新（`dubhe check` + `SIGHUP`）、实时日志采集与可选子进程托管（`--manage`） |
+| **内嵌零构建 WebUI** | 通过 `include_str!` 编译进单二进制的 9 模块原生 ES Module 深/浅双主题响应式控制台（`src/web/js/*.js`），支持在管理口 `/` 与公网 HTTPS 订阅口隐藏路径 `/<web_secret_path>/` 双模式挂载 |
+| **远端节点代理 (`agent`)** | 默认安全回环监听（`127.0.0.1:9290`，非回环明文监听须显式 `--allow-insecure-listen`），经 Bearer 认证与原生 Rustls HTTPS（支持控制面逐节点 CA 钉扎）桥接目标机 `dubhe` Admin API、原子校验热更新（`dubhe check` + `SIGHUP`）、实时日志采集与可选子进程托管（`--manage`） |
 | **交互式终端 TUI (`ui`)** | 基于 `ratatui` + `crossterm` 的全异步非阻塞终端界面（默认子命令），支持连接运行中的控制面或以 `--standalone` 单进程模式直启 |
 | **运维命令行 (`node` / `inbound` / `user` / `cert` / `deploy` / `backup` / `probe-reality` / `keygen`)** | 面向脚本与自动化运维的非交互 CLI 工具集 |
 
@@ -129,7 +129,8 @@ flowchart TB
 
 - **认证隔离**：WebUI 使用 `admin_token` 调用 `POST /api/v1/auth/login` 换取 256-bit 内存会话令牌（24 小时滑动过期、上限 256 会话淘汰），下发严格路径隔离的 `HttpOnly; SameSite=Strict`（HTTPS 下强制 `; Secure`）Cookie；`GET /api/v1/auth/session` 仅校验 Cookie，不接受 Bearer 令牌；显式携带 `Authorization` 头时严格校验 Bearer，禁止回退到 Cookie。
 - **防爆破、限流与订阅泄露检测**：Admin API 与 Remote Agent 均内置每 IP 鉴权失败限流（20 次/分钟触发 `429 Retry-After: 60`）；订阅端点内置每 IP 60 次/分钟限流（超限请求快速返回 `429` 且不写 SQLite，防止审计日志驱逐与写放大）以及**滑动窗口订阅泄露检测**（单用户 15 分钟内被 ≥ 5 个不同来源 IP 拉取订阅时自动写入去重 `sub_leak` 警告审计日志，轮换 `sub_token` 后自动重置窗口）；仅当对端来自回环地址时才信任 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`。
-- **CSRF 与响应头加固**：非 Bearer 发起的所有 `/api/v1/*` 状态变更请求（`POST`/`PUT`/`DELETE`/`PATCH`）必须携带 `X-Requested-With: dubhe-web`；WebUI 静态资源强制下发 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`base-uri 'none'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`；矢量二维码端点 `/api/v1/qr.svg` 额外附加 `Content-Security-Policy: default-src 'none'; sandbox`。
+- **TLS 三态与严格 ECH 校验**：`ProtocolSpec.tls_mode` 区分 `required` / `optional` / `none` 三态语义；ECH 公开域名严格校验为合法 DNS 名（拒绝空白字符、超长与 IP 字面量），`POST /api/v1/inbounds/keygen?public_name=...` 默认占位域名为 `ech.example.net` 且 HTTPS RR 域名与 `ech_public_name` 严格一致；`HTTP` / `Mixed` 能力矩阵已对齐客户端实际渲染（`supports_ech = false`）。
+- **CSRF、脱敏与响应头加固**：控制面显式挂载 2 MiB `DefaultBodyLimit`，内部 500 错误仅写结构化日志并向客户端返回脱敏短消息 `"internal server error"`；节点配置预览（`GET /api/v1/nodes/{id}/config`）与部署历史（`GET /api/v1/nodes/{id}/deployments`）在服务端自动脱敏所有密钥/Token/UUID/私钥；非 Bearer 发起的所有 `/api/v1/*` 状态变更请求（`POST`/`PUT`/`DELETE`/`PATCH`）必须携带 `X-Requested-With: dubhe-web`；WebUI 静态资源强制下发 `Content-Security-Policy`（`script-src 'self'`、`frame-ancestors 'none'`、`base-uri 'none'`）、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer` 与 `Cache-Control: no-store`；矢量二维码支持 **`POST /api/v1/qr.svg`**（WebUI 已全面迁移至 POST + `Blob` ObjectURL，彻底避免订阅 Token 进入 URL query 与访问日志；保留 `GET /api/v1/qr.svg` 兼容既有调用），并附加 `Content-Security-Policy: default-src 'none'; sandbox`。
 
 ---
 
@@ -178,7 +179,7 @@ dubhe-tui ui --theme mocha
 
 ```bash
 dubhe-tui agent \
-  --listen 0.0.0.0:9290 \
+  --listen 127.0.0.1:9290 \
   --token-file /etc/dubhe-tui/agent.token \
   --dubhe-bin /usr/local/bin/dubhe \
   --dubhe-config /etc/dubhe/config.json \
@@ -188,6 +189,8 @@ dubhe-tui agent \
   --tls-key /etc/dubhe/certs/key.pem \
   --manage
 ```
+
+若需在私网或 Tailscale 等受信任网络上以非回环明文 HTTP 监听（未配 TLS），需显式追加 `--allow-insecure-listen`。
 
 在控制面 WebUI 或 TUI 中新增节点时选择 `Agent` 模式，填入 `agent_url`（如 `https://node.example.com:9290`）、`agent_token` 及可选自签 CA PEM 路径即可纳管。
 

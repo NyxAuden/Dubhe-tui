@@ -584,3 +584,372 @@ fn setting_reset_day_after_current_day_does_not_wipe_existing_usage() {
     assert_eq!(store.get_user(user.id).unwrap().unwrap().used_total(), 0);
     assert_eq!(store.run_billing_resets(next_ts).unwrap(), 0);
 }
+
+#[test]
+fn fail_closed_on_corrupted_sqlite_rows_and_out_of_range_ints() {
+    let store = Store::open_in_memory().unwrap();
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "fc-node".into(),
+            public_host: "fc.example.com".into(),
+            group_name: "default".into(),
+            mode: NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: None,
+            reset_day: None,
+            dubhe_bin: "dubhe".into(),
+            dubhe_config_path: "/tmp/fc.json".into(),
+            dubhe_api_addr: "127.0.0.1:9090".into(),
+            dubhe_api_token: "0123456789abcdef0123".into(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+    let inbound = store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "fc-in".into(),
+            protocol: InboundProtocol::Socks5,
+            listen_ip: "127.0.0.1".into(),
+            listen_port: 1080,
+            public_port: None,
+            enabled: true,
+            params: InboundParams::default(),
+        })
+        .unwrap();
+    let user = store
+        .create_user(CreateUserRequest {
+            username: "alice".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec!["HK".into()],
+            quota_bytes: 0,
+            expires_at_ms: None,
+            reset_day: None,
+        })
+        .unwrap();
+
+    // 损坏 user.allowed_groups 必须报错，绝不能静默变成 [] 放开全部分组访问
+    store
+        .lock()
+        .execute(
+            "UPDATE users SET allowed_groups = '{bad json' WHERE id = ?1",
+            params![user.id],
+        )
+        .unwrap();
+    assert!(store.get_user(user.id).is_err());
+    assert!(store.list_users().is_err());
+
+    // 修复 allowed_groups 后，越界 reset_day 必须报错
+    store
+        .lock()
+        .execute(
+            "UPDATE users SET allowed_groups = '[\"HK\"]', reset_day = 29 WHERE id = ?1",
+            params![user.id],
+        )
+        .unwrap();
+    assert!(store.get_user(user.id).is_err());
+
+    // 损坏 inbound.protocol 必须报错，绝不能静默变成 VlessReality
+    store
+        .lock()
+        .execute(
+            "UPDATE inbounds SET protocol = 'unknown_proto' WHERE id = ?1",
+            params![inbound.id],
+        )
+        .unwrap();
+    assert!(store.get_inbound(inbound.id).is_err());
+
+    // 损坏 inbound.params_json 必须报错
+    store
+        .lock()
+        .execute(
+            "UPDATE inbounds SET protocol = 'socks5', params_json = 'not-json' WHERE id = ?1",
+            params![inbound.id],
+        )
+        .unwrap();
+    assert!(store.get_inbound(inbound.id).is_err());
+
+    // 越界 listen_port 必须报错
+    store
+        .lock()
+        .execute(
+            "UPDATE inbounds SET params_json = '{}', listen_port = 70000 WHERE id = ?1",
+            params![inbound.id],
+        )
+        .unwrap();
+    assert!(store.get_inbound(inbound.id).is_err());
+
+    // 损坏 node.mode 与 extra_config_json 及越界 reset_day 必须报错
+    store
+        .lock()
+        .execute(
+            "UPDATE nodes SET mode = 'bogus' WHERE id = ?1",
+            params![node.id],
+        )
+        .unwrap();
+    assert!(store.get_node(node.id).is_err());
+
+    store
+        .lock()
+        .execute(
+            "UPDATE nodes SET mode = 'local', extra_config_json = '{bad' WHERE id = ?1",
+            params![node.id],
+        )
+        .unwrap();
+    assert!(store.get_node(node.id).is_err());
+
+    store
+        .lock()
+        .execute(
+            "UPDATE nodes SET extra_config_json = '{}', reset_day = 99 WHERE id = ?1",
+            params![node.id],
+        )
+        .unwrap();
+    assert!(store.get_node(node.id).is_err());
+}
+
+#[test]
+fn users_reject_negative_quota_expiry_and_renew_days() {
+    let store = Store::open_in_memory().unwrap();
+    // 负数 quota / expires 必须拒绝
+    assert!(
+        store
+            .create_user(CreateUserRequest {
+                username: "neg-quota".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: -1,
+                expires_at_ms: None,
+                reset_day: None,
+            })
+            .is_err()
+    );
+    assert!(
+        store
+            .create_user(CreateUserRequest {
+                username: "neg-exp".into(),
+                note: String::new(),
+                enabled: true,
+                allowed_groups: vec![],
+                quota_bytes: 0,
+                expires_at_ms: Some(-100),
+                reset_day: None,
+            })
+            .is_err()
+    );
+
+    // 0 表示不限流量 / 永不过期，必须允许
+    let user = store
+        .create_user(CreateUserRequest {
+            username: "valid-zero".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec![],
+            quota_bytes: 0,
+            expires_at_ms: Some(0),
+            reset_day: None,
+        })
+        .unwrap();
+    assert_eq!(user.quota_bytes, 0);
+    assert_eq!(user.expires_at_ms, None);
+
+    // 更新为负数必须拒绝
+    assert!(
+        store
+            .update_user(
+                user.id,
+                UpdateUserRequest {
+                    quota_bytes: Some(-5),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .update_user(
+                user.id,
+                UpdateUserRequest {
+                    expires_at_ms: Some(Some(-1)),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+    );
+
+    // renew_user 负数天必须拒绝，0 天允许（永不过期）
+    assert!(
+        store
+            .renew_user(
+                user.id,
+                crate::models::RenewUserRequest {
+                    days: -1,
+                    reset_traffic: false,
+                },
+            )
+            .is_err()
+    );
+    let renewed = store
+        .renew_user(
+            user.id,
+            crate::models::RenewUserRequest {
+                days: 0,
+                reset_traffic: false,
+            },
+        )
+        .unwrap();
+    assert_eq!(renewed.expires_at_ms, None);
+}
+
+#[test]
+fn inbound_rejects_half_filled_tls_and_ech_without_overwriting() {
+    let store = Store::open_in_memory().unwrap();
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "sec-node".into(),
+            public_host: "sec.example.com".into(),
+            group_name: "default".into(),
+            mode: NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: None,
+            reset_day: None,
+            dubhe_bin: "dubhe".into(),
+            dubhe_config_path: "/tmp/sec.json".into(),
+            dubhe_api_addr: "127.0.0.1:9090".into(),
+            dubhe_api_token: "0123456789abcdef0123".into(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+
+    // TLS 只填 cert 或只填 key 必须报错
+    assert!(
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "tls-cert-only".into(),
+                protocol: InboundProtocol::VmessWs,
+                listen_ip: "::".into(),
+                listen_port: 8443,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: Some("/tmp/cert.pem".into()),
+                    tls_key_path: None,
+                    ..Default::default()
+                },
+            })
+            .is_err()
+    );
+    assert!(
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "tls-key-only".into(),
+                protocol: InboundProtocol::Http,
+                listen_ip: "::".into(),
+                listen_port: 8444,
+                public_port: None,
+                enabled: true,
+                params: InboundParams {
+                    tls_cert_path: None,
+                    tls_key_path: Some("/tmp/key.pem".into()),
+                    ..Default::default()
+                },
+            })
+            .is_err()
+    );
+
+    // ECH 半填（即使填了 ech_public_name）必须报错，且 autofill 绝不覆盖用户填写的那一半
+    let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").unwrap();
+    let mut half_params = InboundParams {
+        tls_cert_path: Some("/tmp/cert.pem".into()),
+        tls_key_path: Some("/tmp/key.pem".into()),
+        ech_public_name: Some("cloudflare-ech.com".into()),
+        ech_config: Some(ech.config_base64.clone()),
+        ech_private_key: None,
+        ..Default::default()
+    };
+    super::autofill::autofill_inbound_params(InboundProtocol::AnyTls, &mut half_params).unwrap();
+    assert_eq!(
+        half_params.ech_config.as_deref(),
+        Some(ech.config_base64.as_str())
+    );
+    assert!(half_params.ech_private_key.is_none());
+    assert!(crate::crypto::validate_ech_params(&half_params).is_err());
+
+    assert!(
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "ech-half".into(),
+                protocol: InboundProtocol::AnyTls,
+                listen_ip: "::".into(),
+                listen_port: 8445,
+                public_port: None,
+                enabled: true,
+                params: half_params,
+            })
+            .is_err()
+    );
+
+    // ECH public_name 为 IP / 空白 / 非法 DNS 域名必须报错
+    assert!(crate::crypto::generate_ech_keypair("1.1.1.1").is_err());
+    assert!(crate::crypto::generate_ech_keypair("bad domain.com").is_err());
+    assert!(crate::crypto::generate_ech_keypair("").is_err());
+
+    // ECH previous_keys 半填必须报错
+    let bad_prev = InboundParams {
+        ech_config: Some(ech.config_base64.clone()),
+        ech_private_key: Some(ech.private_key_base64.clone()),
+        ech_previous_config: Some(ech.config_base64.clone()),
+        ech_previous_private_key: None,
+        ..Default::default()
+    };
+    assert!(crate::crypto::validate_ech_params(&bad_prev).is_err());
+
+    // 损坏 ECH config / 非 32 字节私钥在编译期也必须报错
+    let mut bad_priv = InboundParams {
+        tls_cert_path: Some("/tmp/cert.pem".into()),
+        tls_key_path: Some("/tmp/key.pem".into()),
+        ech_config: Some(ech.config_base64.clone()),
+        ech_private_key: Some("AQID".into()),
+        ..Default::default()
+    };
+    assert!(crate::crypto::validate_ech_params(&bad_priv).is_err());
+    bad_priv.ech_config = Some("!!!invalid!!!".into());
+    bad_priv.ech_private_key = Some(ech.private_key_base64.clone());
+    assert!(crate::crypto::validate_ech_params(&bad_priv).is_err());
+
+    // format_ech_https_rr 默认不强塞 alpn="h3,h2"，with_alpn 可按需追加
+    let rr_default = crate::crypto::format_ech_https_rr("example.com", &ech.config_base64);
+    assert!(!rr_default.contains("alpn="));
+    assert!(rr_default.contains(&format!("ech=\"{}\"", ech.config_base64)));
+    let rr_alpn =
+        crate::crypto::format_ech_https_rr_with_alpn("example.com", &ech.config_base64, Some("h2"));
+    assert!(rr_alpn.contains("alpn=\"h2\""));
+
+    // validate_agent_url 严格校验
+    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290").is_ok());
+    assert!(crate::node_ops::validate_agent_url("http://127.0.0.1:9290").is_ok());
+    assert!(crate::node_ops::validate_agent_url("http://[::1]:9290").is_ok());
+    assert!(crate::node_ops::validate_agent_url("http://localhost:9290").is_ok());
+    assert!(crate::node_ops::validate_agent_url("http://agent.example.com:9290").is_err());
+    assert!(
+        crate::node_ops::validate_agent_url("https://user:pass@agent.example.com:9290").is_err()
+    );
+    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290?a=1").is_err());
+    assert!(crate::node_ops::validate_agent_url("ftp://agent.example.com:9290").is_err());
+    assert!(crate::node_ops::validate_agent_url("https://agent.example.com:9290\n").is_ok()); // trimmed
+    assert!(crate::node_ops::validate_agent_url("https://agent.example.com\x07:9290").is_err());
+}

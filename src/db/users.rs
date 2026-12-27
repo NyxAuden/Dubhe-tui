@@ -100,8 +100,14 @@ impl Store {
         let (wg_priv, wg_pub) = generate_wireguard_keypair();
         let sub_token = generate_secret_token(24);
         let groups_json = serde_json::to_string(&req.allowed_groups)?;
+        if req.quota_bytes < 0 {
+            bail!("用户流量配额不得为负数（0 表示不限）");
+        }
+        if req.expires_at_ms.is_some_and(|v| v < 0) {
+            bail!("用户到期时间不得为负数（0 或空表示永不过期）");
+        }
         let expires = req.expires_at_ms.filter(|v| *v > 0);
-        let quota = req.quota_bytes.max(0);
+        let quota = req.quota_bytes;
 
         let id = {
             let conn = self.lock();
@@ -152,9 +158,15 @@ impl Store {
             user.allowed_groups = groups;
         }
         if let Some(quota) = req.quota_bytes {
-            user.quota_bytes = quota.max(0);
+            if quota < 0 {
+                bail!("用户流量配额不得为负数（0 表示不限）");
+            }
+            user.quota_bytes = quota;
         }
         if let Some(expires) = req.expires_at_ms {
+            if expires.is_some_and(|v| v < 0) {
+                bail!("用户到期时间不得为负数（0 或空表示永不过期）");
+            }
             user.expires_at_ms = expires.filter(|v| *v > 0);
         }
         let old_reset_day = user.reset_day;
@@ -199,6 +211,9 @@ impl Store {
     }
 
     pub fn renew_user(&self, id: i64, req: RenewUserRequest) -> Result<User> {
+        if req.days < 0 {
+            bail!("续期天数不得为负数（0 表示设为永不过期）");
+        }
         let user = self
             .get_user(id)?
             .ok_or_else(|| anyhow::anyhow!("用户不存在: {id}"))?;
@@ -281,7 +296,29 @@ impl Store {
 
 fn map_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
     let groups_raw: String = row.get(11)?;
-    let allowed_groups: Vec<String> = serde_json::from_str(&groups_raw).unwrap_or_default();
+    let allowed_groups: Vec<String> = serde_json::from_str(&groups_raw).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let reset_day = match row.get::<_, Option<i64>>(16)? {
+        Some(d) => {
+            let day = u8::try_from(d).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    16,
+                    rusqlite::types::Type::Integer,
+                    format!("user reset_day 越界 ({d}): {e}").into(),
+                )
+            })?;
+            if !(1..=28).contains(&day) {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    16,
+                    rusqlite::types::Type::Integer,
+                    format!("user reset_day 超出 1..=28 范围: {day}").into(),
+                ));
+            }
+            Some(day)
+        }
+        None => None,
+    };
     Ok(User {
         id: row.get(0)?,
         username: row.get(1)?,
@@ -299,7 +336,7 @@ fn map_user(row: &rusqlite::Row<'_>) -> rusqlite::Result<User> {
         used_uplink: row.get(13)?,
         used_downlink: row.get(14)?,
         expires_at_ms: row.get(15)?,
-        reset_day: row.get::<_, Option<i64>>(16)?.map(|d| d as u8),
+        reset_day,
         last_reset_ym: row.get(17)?,
         last_sub_pull_ms: row.get(18)?,
         last_sub_ip: row.get(19)?,

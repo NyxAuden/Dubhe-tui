@@ -1077,3 +1077,211 @@ async fn api_sync_all_nodes_returns_502_when_any_enabled_node_fails() {
         "expected error mentioning failed node, got: {body}"
     );
 }
+
+#[tokio::test]
+async fn post_qr_svg_enforces_csrf_and_returns_sandboxed_svg() {
+    let store = Store::open_in_memory().unwrap();
+    let sync = SyncEngine::new(store.clone());
+    let token = "SuperSecretAdminToken123456";
+    let state = ControlState::new(store, sync, token.into());
+    let router = build_admin_router(state);
+
+    let payload =
+        serde_json::to_string(&json!({ "text": "https://sub.example.com/sub/secret-tok" }))
+            .unwrap();
+
+    // Missing CSRF header without Bearer -> 403
+    let (status, _, _) = send_in_memory_http(
+        router.clone(),
+        "POST",
+        "/api/v1/qr.svg",
+        &[("Content-Type", "application/json")],
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    // Bearer auth succeeds with security headers
+    let bearer = format!("Bearer {token}");
+    let (status, headers, body) = send_in_memory_http(
+        router.clone(),
+        "POST",
+        "/api/v1/qr.svg",
+        &[
+            ("Authorization", &bearer),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        headers.get("content-type").map(String::as_str),
+        Some("image/svg+xml; charset=utf-8")
+    );
+    assert_eq!(
+        headers.get("x-content-type-options").map(String::as_str),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("content-security-policy").map(String::as_str),
+        Some("default-src 'none'; sandbox")
+    );
+    assert_eq!(
+        headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert!(body.contains("<svg") && body.contains("<path"));
+}
+
+#[tokio::test]
+async fn preview_node_config_redacts_secrets_and_keygen_matches_ech_domain() {
+    let store = Store::open_in_memory().unwrap();
+    let api_secret = "node-preview-api-secret-987654321";
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "preview-redact".into(),
+            public_host: "preview.example.com".into(),
+            group_name: "PR".into(),
+            mode: crate::models::NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: None,
+            reset_day: None,
+            dubhe_bin: "dubhe".into(),
+            dubhe_config_path: "/etc/dubhe/config.json".into(),
+            dubhe_api_addr: "127.0.0.1:9090".into(),
+            dubhe_api_token: api_secret.into(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+    let ech = crate::crypto::generate_ech_keypair("ech.example.net").unwrap();
+    let ib = store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "vless-tls-ech".into(),
+            protocol: InboundProtocol::VlessTls,
+            listen_ip: "127.0.0.1".into(),
+            listen_port: 8443,
+            public_port: None,
+            enabled: true,
+            params: crate::models::InboundParams {
+                tls_cert_path: Some("/etc/dubhe/cert.pem".into()),
+                tls_key_path: Some("/etc/dubhe/key.pem".into()),
+                sni: Some("preview.example.com".into()),
+                ech_public_name: Some("ech.example.net".into()),
+                ech_config: Some(ech.config_base64),
+                ech_private_key: Some(ech.private_key_base64.clone()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let user = store
+        .create_user(CreateUserRequest {
+            username: "charlie".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec!["PR".into()],
+            quota_bytes: 0,
+            expires_at_ms: None,
+            reset_day: None,
+        })
+        .unwrap();
+
+    let sync = SyncEngine::new(store.clone());
+    let token = "SuperSecretAdminToken123456";
+    let bearer = format!("Bearer {token}");
+    let state = ControlState::new(store, sync, token.into());
+    let router = build_admin_router(state);
+
+    let (status, _, body) = send_in_memory_http(
+        router.clone(),
+        "GET",
+        &format!("/api/v1/nodes/{}/config", node.id),
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    for secret in [
+        api_secret,
+        &user.uuid,
+        &user.password,
+        &ech.private_key_base64,
+        ib.params.ech_private_key.as_deref().unwrap(),
+    ] {
+        assert!(
+            !body.contains(secret),
+            "preview config leaked secret: {secret}"
+        );
+    }
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["config"]["api"]["token"], json!("[REDACTED]"));
+    assert_eq!(
+        parsed["config"]["inbounds"][0]["security"]["ech"]["private_key"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        parsed["config"]["inbounds"][0]["users"][0]["uuid"],
+        json!("[REDACTED]")
+    );
+
+    // keygen default uses ech.example.net (not cloudflare-ech.com) and matches HTTPS RR domain
+    let (status, _, kg_default) = send_in_memory_http(
+        router.clone(),
+        "POST",
+        "/api/v1/inbounds/keygen",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let kg: Value = serde_json::from_str(&kg_default).unwrap();
+    assert_eq!(kg["ech_public_name"], json!("ech.example.net"));
+    assert!(
+        kg["ech_https_rr"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("ech.example.net. 300 IN HTTPS 1 . ech="))
+    );
+
+    // keygen custom public_name matches HTTPS RR
+    let (status, _, kg_custom) = send_in_memory_http(
+        router.clone(),
+        "POST",
+        "/api/v1/inbounds/keygen?public_name=cdn.my-domain.org",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let kgc: Value = serde_json::from_str(&kg_custom).unwrap();
+    assert_eq!(kgc["ech_public_name"], json!("cdn.my-domain.org"));
+    assert!(
+        kgc["ech_https_rr"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("cdn.my-domain.org. 300 IN HTTPS 1 . ech="))
+    );
+
+    // keygen rejects invalid DNS public_name
+    let (status, _, _) = send_in_memory_http(
+        router,
+        "POST",
+        "/api/v1/inbounds/keygen?public_name=127.0.0.1",
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn internal_err_sanitizes_http_message() {
+    let (status, axum::Json(body)) =
+        super::internal_err(anyhow::anyhow!("sqlite path /secret/panel.db corrupt"));
+    assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(body, json!({ "error": "internal server error" }));
+}
