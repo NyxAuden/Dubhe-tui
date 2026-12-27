@@ -3,16 +3,24 @@
 use std::collections::{HashSet, VecDeque};
 use std::time::Instant;
 
-use jiff::{Timestamp, tz::TimeZone};
-
 use crate::models::{
-    ClusterConnection, Inbound, InboundParams, InboundProtocol, Node, NodeDeployment, NodeMode,
-    OverviewResponse, User, UserStatus, UserSubscriptionPreview, days_until_expiry,
+    ClusterConnection, Inbound, InboundParams, Node, NodeDeployment, OverviewResponse, User,
+    UserStatus, UserSubscriptionPreview, days_until_expiry,
 };
 
 use super::theme::{Theme, ThemeId};
 
 pub const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn cycle_enum<T: Copy + PartialEq>(all: &'static [T], cur: T, forward: bool) -> T {
+    let idx = all.iter().position(|x| *x == cur).unwrap_or(0);
+    let next = if forward {
+        idx + 1
+    } else {
+        idx + all.len() - 1
+    };
+    all[next % all.len()]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -57,11 +65,11 @@ impl Tab {
     }
 
     pub fn next(self) -> Self {
-        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn prev(self) -> Self {
-        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, false)
     }
 }
 
@@ -97,8 +105,7 @@ impl UserFilter {
     }
 
     pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn matches(self, user: &User, now_ms: i64) -> bool {
@@ -150,13 +157,11 @@ impl UserSort {
     }
 
     pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn prev(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, false)
     }
 }
 
@@ -190,13 +195,11 @@ impl NodeSort {
     }
 
     pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn prev(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, false)
     }
 }
 
@@ -227,13 +230,11 @@ impl ConnSort {
     }
 
     pub fn next(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn prev(self) -> Self {
-        let i = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, false)
     }
 }
 
@@ -281,13 +282,11 @@ impl SubUrlKind {
     }
 
     pub fn next(self) -> Self {
-        let idx = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(idx + 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, true)
     }
 
     pub fn prev(self) -> Self {
-        let idx = Self::ALL.iter().position(|x| *x == self).unwrap_or(0);
-        Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
+        cycle_enum(Self::ALL, self, false)
     }
 
     pub fn pick_url(self, preview: &UserSubscriptionPreview) -> &str {
@@ -313,17 +312,6 @@ impl SubUrlKind {
         }
     }
 }
-
-pub const TRANSPORT_CHOICES: &[&str] = &[
-    "default/raw",
-    "ws",
-    "grpc",
-    "xhttp",
-    "httpupgrade",
-    "kcp",
-    "http",
-    "quic",
-];
 
 /// 表单枚举选择器行（独立占一个焦点槽，避免与文本光标 `←/→` 冲突）。
 #[derive(Clone, Debug)]
@@ -535,44 +523,6 @@ impl FormModal {
             .checked_sub(self.selectors.len())
             .and_then(|idx| self.fields.get_mut(idx))
     }
-
-    pub fn sync_inbound_protocol_defaults(&mut self) {
-        if !matches!(self.kind, FormKind::AddInbound { .. }) {
-            return;
-        }
-        let Some(proto_sel) = self.selectors.get(1) else {
-            return;
-        };
-        let proto = InboundProtocol::ALL
-            .get(proto_sel.selected)
-            .copied()
-            .unwrap_or(InboundProtocol::VlessReality);
-        let (tag, port, sni, extra_hint) = protocol_defaults(proto);
-        if let Some(f) = self.fields.get_mut(0) {
-            f.set_default(tag, "节点内唯一标识");
-        }
-        if let Some(f) = self.fields.get_mut(1) {
-            f.set_default(port.to_string(), "1-65535");
-        }
-        if let Some(f) = self.fields.get_mut(3) {
-            f.set_default(sni, "REALITY 伪装目标或 TLS SNI");
-        }
-        if let Some(f) = self.fields.get_mut(6) {
-            f.hint = extra_hint.to_owned();
-        }
-    }
-}
-
-pub fn protocol_defaults(
-    proto: InboundProtocol,
-) -> (&'static str, u16, &'static str, &'static str) {
-    let spec = proto.spec();
-    (
-        spec.default_tag,
-        spec.default_port,
-        spec.default_sni,
-        spec.extra_hint,
-    )
 }
 
 #[derive(Clone, Debug)]
@@ -1176,648 +1126,6 @@ impl AppState {
 
     pub fn open_command_palette(&mut self) {
         self.modal = Some(Modal::CommandPalette(CommandPaletteModal::default()));
-        self.dirty = true;
-    }
-
-    pub fn open_backup_modal(&mut self) {
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::BackupDb,
-            title: "SQLite 在线一致热备份 (VACUUM INTO)".to_owned(),
-            selectors: vec![],
-            focused: 0,
-            fields: vec![FormField::new(
-                "备份路径",
-                "exports/dubhe-tui-backup.db",
-                "单文件一致快照路径（权限自动 0600）",
-            )],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_add_node_modal(&mut self) {
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::AddNode,
-            title: "新增节点（支持本机 Local 与远端 HTTPS Agent + CA 钉扎）".to_owned(),
-            selectors: vec![FormSelector {
-                label: "接入模式",
-                choices: vec![
-                    NodeMode::Local.as_str().to_owned(),
-                    NodeMode::Agent.as_str().to_owned(),
-                ],
-                selected: 0,
-            }],
-            focused: 0,
-            fields: vec![
-                FormField::new("节点名称", "", "例如 hk-edge-01"),
-                FormField::new("公网地址", "", "域名或公网 IP（订阅使用）"),
-                FormField::new("分组标签", "default", "例如 HK / JP / US / default"),
-                FormField::new(
-                    "流量倍率",
-                    "1.0",
-                    "计费倍率，例如 0.5 优惠 / 1.0 标准 / 2.0 专线",
-                ),
-                FormField::new("dubhe API", "127.0.0.1:9090", "本机回环 Admin API 地址"),
-                FormField::new("API Token", "", "留空自动生成 >=24B 密钥，或填已有密钥"),
-                FormField::new("dubhe 路径", "/etc/dubhe/config.json", "dubhe 配置文件路径"),
-                FormField::new("dubhe 命令", "dubhe", "dubhe 可执行文件路径"),
-                FormField::new(
-                    "Agent URL",
-                    "",
-                    "Agent 模式填 https://ip:9290 或 http://ip:9290",
-                ),
-                FormField::new("Agent Token", "", "Agent 模式 Bearer 认证密钥"),
-                FormField::new(
-                    "自定义 CA",
-                    "",
-                    "可选：自签 HTTPS Agent 的 PEM 证书文件路径（严格校验）",
-                ),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_edit_node_modal(&mut self) {
-        let Some(node) = self.current_node() else {
-            return;
-        };
-        let mode_idx = usize::from(node.mode == NodeMode::Agent);
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::EditNode {
-                node_id: node.id,
-                enabled: node.enabled,
-                dubhe_pid_file: node.dubhe_pid_file.clone(),
-            },
-            title: format!("编辑节点 [{}]", node.name),
-            selectors: vec![FormSelector {
-                label: "接入模式",
-                choices: vec![
-                    NodeMode::Local.as_str().to_owned(),
-                    NodeMode::Agent.as_str().to_owned(),
-                ],
-                selected: mode_idx,
-            }],
-            focused: 1,
-            fields: vec![
-                FormField::new("节点名称", node.name, "节点唯一名称"),
-                FormField::new("公网地址", node.public_host, "域名或公网 IP"),
-                FormField::new("分组标签", node.group_name, "例如 HK / JP / default"),
-                FormField::new(
-                    "流量倍率",
-                    format!("{:.2}", node.traffic_multiplier),
-                    "计费倍率 (0.0..=100.0)",
-                ),
-                FormField::new("dubhe API", node.dubhe_api_addr, "回环 Admin API 地址"),
-                FormField::new("API Token", node.dubhe_api_token, "留空保持原密钥不变"),
-                FormField::new("dubhe 路径", node.dubhe_config_path, "dubhe 配置文件路径"),
-                FormField::new("dubhe 命令", node.dubhe_bin, "dubhe 可执行文件路径"),
-                FormField::new(
-                    "Agent URL",
-                    node.agent_url.unwrap_or_default(),
-                    "Agent 模式填 https://ip:9290",
-                ),
-                FormField::new(
-                    "Agent Token",
-                    node.agent_token.unwrap_or_default(),
-                    "Agent 模式 Bearer 密钥",
-                ),
-                FormField::new(
-                    "自定义 CA",
-                    node.agent_ca_cert.unwrap_or_default(),
-                    "可选：自签 HTTPS Agent 的 PEM 证书路径",
-                ),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_add_inbound_modal(&mut self) {
-        let Some(ov) = &self.overview else {
-            self.set_toast(true, "尚未加载数据");
-            return;
-        };
-        if ov.nodes.is_empty() {
-            self.set_toast(true, "请先在 [2 节点] 中添加至少一个节点");
-            return;
-        }
-        let node_ids: Vec<i64> = ov.nodes.iter().map(|n| n.id).collect();
-        let node_names: Vec<String> = ov
-            .nodes
-            .iter()
-            .map(|n| format!("#{} {}", n.id, n.name))
-            .collect();
-        let initial_node_idx = self
-            .current_node()
-            .and_then(|n| node_ids.iter().position(|id| *id == n.id))
-            .unwrap_or(0);
-
-        let mut modal = FormModal {
-            kind: FormKind::AddInbound { node_ids },
-            title: "新增协议入站（切协议自动填默认端口，密钥留空自动生成）".to_owned(),
-            selectors: vec![
-                FormSelector {
-                    label: "所属节点",
-                    choices: node_names,
-                    selected: initial_node_idx,
-                },
-                FormSelector {
-                    label: "协议类型",
-                    choices: InboundProtocol::ALL
-                        .iter()
-                        .map(|p| p.label().to_owned())
-                        .collect(),
-                    selected: 0,
-                },
-                FormSelector {
-                    label: "传输层",
-                    choices: TRANSPORT_CHOICES.iter().map(|s| (*s).to_owned()).collect(),
-                    selected: 0,
-                },
-            ],
-            focused: 1,
-            fields: vec![
-                FormField::new("入站 Tag", "reality-443", "节点内唯一标识"),
-                FormField::new("监听端口", "443", "1-65535"),
-                FormField::new("公网端口", "", "留空则同监听端口"),
-                FormField::new(
-                    "SNI / 目标",
-                    "auto",
-                    "填 auto 自动实测最近目标，或手填 REALITY/TLS 域名",
-                ),
-                FormField::new(
-                    "TLS 证书路径",
-                    "",
-                    "TLS/HY2/TUIC/Trojan 必填（可在入站页按 g 生成）",
-                ),
-                FormField::new("TLS 私钥路径", "", "TLS/HY2/TUIC/Trojan 必填"),
-                FormField::new("扩展参数", "", "REALITY 密钥与 ShortID 留空自动生成"),
-                FormField::new("ECH 轮换天数", "", "如 14（填>0 自动启用并定期轮换 ECH）"),
-                FormField::new("Hy2 端口跳跃", "", "如 20000-25000 或 20000-25000@30"),
-                FormField::new(
-                    "回落 / 反代伪装",
-                    "",
-                    "Hy2 填 https://... 反代；AnyTLS/VLESS 填 host:port 回落",
-                ),
-                FormField::new("后量子加密(PQ)", "", "VLESS 填 auto 自动生成，填 off 清除"),
-            ],
-        };
-        modal.sync_inbound_protocol_defaults();
-        self.modal = Some(Modal::Form(modal));
-        self.dirty = true;
-    }
-
-    pub fn open_edit_inbound_modal(&mut self) {
-        let Some(ov) = &self.overview else { return };
-        let Some(inb) = self.current_inbound() else {
-            return;
-        };
-        let node_ids: Vec<i64> = ov.nodes.iter().map(|n| n.id).collect();
-        let node_names: Vec<String> = ov
-            .nodes
-            .iter()
-            .map(|n| format!("#{} {}", n.id, n.name))
-            .collect();
-        let node_idx = node_ids
-            .iter()
-            .position(|id| *id == inb.node_id)
-            .unwrap_or(0);
-        let proto_idx = InboundProtocol::ALL
-            .iter()
-            .position(|p| *p == inb.protocol)
-            .unwrap_or(0);
-
-        let sni_val = match inb.protocol {
-            InboundProtocol::VlessReality => inb
-                .params
-                .reality_server_name
-                .clone()
-                .or_else(|| inb.params.reality_target.clone())
-                .unwrap_or_default(),
-            InboundProtocol::ShadowTls => inb
-                .params
-                .shadowtls_handshake_server
-                .clone()
-                .unwrap_or_default(),
-            _ => inb.params.sni.clone().unwrap_or_default(),
-        };
-        let tr_idx = inb
-            .params
-            .transport_type
-            .as_deref()
-            .and_then(|t| {
-                TRANSPORT_CHOICES
-                    .iter()
-                    .position(|c| c.eq_ignore_ascii_case(t))
-            })
-            .unwrap_or(0);
-        let extra_val = match inb.protocol {
-            InboundProtocol::Hysteria2 => inb.params.obfs_password.clone().unwrap_or_default(),
-            InboundProtocol::Shadowsocks => inb.params.ss_method.clone().unwrap_or_default(),
-            InboundProtocol::Wireguard => inb.params.wg_subnet.clone().unwrap_or_default(),
-            InboundProtocol::VmessWs
-            | InboundProtocol::VlessTls
-            | InboundProtocol::VlessReality
-            | InboundProtocol::TrojanTls => inb
-                .params
-                .ws_path
-                .clone()
-                .or_else(|| inb.params.grpc_path.clone())
-                .or_else(|| inb.params.xhttp_path.clone())
-                .or_else(|| inb.params.httpupgrade_path.clone())
-                .or_else(|| inb.params.http_path.clone())
-                .unwrap_or_default(),
-            InboundProtocol::Tuic => inb.params.congestion_control.clone().unwrap_or_default(),
-            InboundProtocol::Nw3 => match (&inb.params.nw3_grade, &inb.params.nw3_cipher) {
-                (Some(g), Some(c)) => format!("{g}:{c}"),
-                (Some(g), None) => g.clone(),
-                _ => String::new(),
-            },
-            InboundProtocol::Snell => {
-                let v = inb.params.snell_version.unwrap_or(6);
-                let tail = inb
-                    .params
-                    .snell_mode
-                    .as_deref()
-                    .or(inb.params.snell_obfs_mode.as_deref());
-                if let Some(m) = tail {
-                    format!("{v}:{m}")
-                } else {
-                    v.to_string()
-                }
-            }
-            InboundProtocol::Naive => {
-                if inb.params.naive_h3 {
-                    "h3".to_owned()
-                } else {
-                    String::new()
-                }
-            }
-            InboundProtocol::ShadowTls => inb.params.shadowtls_detour.clone().unwrap_or_default(),
-            InboundProtocol::DokodemoDoor => {
-                match (&inb.params.dokodemo_address, inb.params.dokodemo_port) {
-                    (Some(a), Some(p)) if a.contains(':') && !a.starts_with('[') => {
-                        format!("[{a}]:{p}")
-                    }
-                    (Some(a), Some(p)) => format!("{a}:{p}"),
-                    (Some(a), None) => a.clone(),
-                    _ => String::new(),
-                }
-            }
-            InboundProtocol::TrustTunnel => {
-                let mut parts = vec![if inb.params.tt_h3 {
-                    "h3=true".to_owned()
-                } else {
-                    "h3=false".to_owned()
-                }];
-                if let Some(idle) = inb.params.tt_udp_idle_timeout_secs.filter(|s| *s > 0) {
-                    parts.push(format!("idle={idle}"));
-                }
-                parts.join(" ")
-            }
-            InboundProtocol::Sudoku => {
-                let mut parts = Vec::new();
-                if let Some(m) = inb
-                    .params
-                    .sudoku_httpmask_mode
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(format!("mode={m}"));
-                }
-                if let Some(a) = inb.params.sudoku_aead.as_deref().filter(|s| !s.is_empty()) {
-                    parts.push(format!("aead={a}"));
-                }
-                if let Some(t) = inb
-                    .params
-                    .sudoku_table_type
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(format!("table={t}"));
-                }
-                if let Some(c) = inb
-                    .params
-                    .sudoku_custom_table
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(format!("custom={c}"));
-                }
-                if inb.params.sudoku_padding_min.is_some()
-                    || inb.params.sudoku_padding_max.is_some()
-                {
-                    let (min, max) = inb.params.effective_sudoku_padding();
-                    parts.push(format!("pad={min}-{max}"));
-                }
-                if inb.params.sudoku_pure_downlink == Some(false) {
-                    parts.push("pure=false".to_owned());
-                }
-                if let Some(path) = inb
-                    .params
-                    .sudoku_httpmask_path_root
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                {
-                    parts.push(format!("path={path}"));
-                }
-                if inb.params.sudoku_httpmask_tls {
-                    parts.push("tls=true".to_owned());
-                }
-                if inb.params.sudoku_httpmask_disable {
-                    parts.push("disable=true".to_owned());
-                }
-                if let Some(mux) = inb
-                    .params
-                    .sudoku_multiplex
-                    .as_deref()
-                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("off"))
-                {
-                    parts.push(format!("mux={mux}"));
-                }
-                parts.join(" ")
-            }
-            _ => String::new(),
-        };
-        let (_, _, _, extra_hint) = protocol_defaults(inb.protocol);
-        let ech_rot_val = inb
-            .params
-            .ech_rotate_days
-            .filter(|d| *d > 0)
-            .map(|d| d.to_string())
-            .unwrap_or_default();
-        let hy2_hop_val = match (&inb.params.hy2_ports, inb.params.hy2_hop_interval) {
-            (Some(ports), Some(sec)) if !ports.trim().is_empty() && sec > 0 => {
-                format!("{ports}@{sec}")
-            }
-            (Some(ports), _) if !ports.trim().is_empty() => ports.clone(),
-            _ => String::new(),
-        };
-        let masq_val = if let Some(m) = &inb.params.masquerade {
-            m.get("url")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_default()
-        } else if let Some(fb) = inb.params.fallbacks.first() {
-            fb.get("dest")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let pq_val = if inb
-            .params
-            .vless_decryption
-            .as_deref()
-            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "none")
-        {
-            "enabled".to_owned()
-        } else {
-            String::new()
-        };
-
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::EditInbound {
-                inbound_id: inb.id,
-                node_ids,
-                listen_ip: inb.listen_ip.clone(),
-                enabled: inb.enabled,
-                original_params: Box::new(inb.params.clone()),
-            },
-            title: format!("编辑入站 [{}]（保留已有私钥，修改即时触发热更新）", inb.tag),
-            selectors: vec![
-                FormSelector {
-                    label: "所属节点",
-                    choices: node_names,
-                    selected: node_idx,
-                },
-                FormSelector {
-                    label: "协议类型",
-                    choices: InboundProtocol::ALL
-                        .iter()
-                        .map(|p| p.label().to_owned())
-                        .collect(),
-                    selected: proto_idx,
-                },
-                FormSelector {
-                    label: "传输层",
-                    choices: TRANSPORT_CHOICES.iter().map(|s| (*s).to_owned()).collect(),
-                    selected: tr_idx,
-                },
-            ],
-            focused: 3,
-            fields: vec![
-                FormField::new("入站 Tag", inb.tag, "节点内唯一标识"),
-                FormField::new("监听端口", inb.listen_port.to_string(), "1-65535"),
-                FormField::new(
-                    "公网端口",
-                    inb.public_port.map(|p| p.to_string()).unwrap_or_default(),
-                    "留空则同监听端口",
-                ),
-                FormField::new("SNI / 目标", sni_val, "REALITY 伪装目标或 TLS SNI"),
-                FormField::new(
-                    "TLS 证书路径",
-                    inb.params.tls_cert_path.unwrap_or_default(),
-                    "TLS/HY2/TUIC/Trojan 必填",
-                ),
-                FormField::new(
-                    "TLS 私钥路径",
-                    inb.params.tls_key_path.unwrap_or_default(),
-                    "TLS/HY2/TUIC/Trojan 必填",
-                ),
-                FormField::new("扩展参数", extra_val, extra_hint),
-                FormField::new(
-                    "ECH 轮换天数",
-                    ech_rot_val,
-                    "如 14（填>0 自动启用并定期轮换 ECH，留空/0 仅手动）",
-                ),
-                FormField::new(
-                    "Hy2 端口跳跃",
-                    hy2_hop_val,
-                    "如 20000-25000 或 20000-25000@30（留空关闭）",
-                ),
-                FormField::new(
-                    "回落 / 反代伪装",
-                    masq_val,
-                    "Hy2 填 https://... 反代；AnyTLS/VLESS 填 host:port 回落",
-                ),
-                FormField::new(
-                    "后量子加密(PQ)",
-                    pq_val,
-                    "VLESS 填 auto 自动生成，填 off 清除，保持 enabled 不变",
-                ),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_generate_cert_modal(&mut self) {
-        let default_domain = self
-            .current_node()
-            .map(|n| n.public_host)
-            .unwrap_or_else(|| "example.com".to_owned());
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::GenerateCert,
-            title: "一键生成自签名 ECDSA TLS 证书（cert.pem + 0600 key.pem）".to_owned(),
-            selectors: vec![],
-            focused: 0,
-            fields: vec![
-                FormField::new(
-                    "域名 / IP",
-                    default_domain,
-                    "逗号分隔，例如 hk.example.com,127.0.0.1",
-                ),
-                FormField::new("有效天数", "3650", "1-3650 天"),
-                FormField::new("输出目录", "/etc/dubhe/certs", "证书与私钥保存目录"),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_add_user_modal(&mut self) {
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::AddUser,
-            title: "新增用户（UUID / 密码 / WG 密钥 / 订阅 Token 自动生成）".to_owned(),
-            selectors: vec![],
-            focused: 0,
-            fields: vec![
-                FormField::new("用户名", "", "仅限字母数字及 _ - . @"),
-                FormField::new("备注", "", "可选描述"),
-                FormField::new("流量配额", "100G", "如 500M / 100G / 1T，0 表示无限"),
-                FormField::new("有效天数", "30", "如 30 / 365，0 表示永不过期"),
-                FormField::new("月度重置日", "1", "1-28（每月该日自动清零，留空关闭）"),
-                FormField::new("授权节点分组", "*", "逗号分隔，如 HK,JP，留空或 * 全部"),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_edit_user_modal(&mut self) {
-        let Some(user) = self.current_user() else {
-            return;
-        };
-        let quota = if user.quota_bytes <= 0 {
-            "0".to_owned()
-        } else {
-            let gib = user.quota_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            if (gib - gib.round()).abs() < 0.01 && gib >= 1.0 {
-                format!("{}G", gib.round() as i64)
-            } else {
-                format!("{}", user.quota_bytes)
-            }
-        };
-        let exp_str = user
-            .expires_at_ms
-            .filter(|v| *v > 0)
-            .and_then(|ms| Timestamp::from_millisecond(ms).ok())
-            .map(|ts| ts.to_zoned(TimeZone::UTC).date().to_string())
-            .unwrap_or_default();
-        let reset_str = user.reset_day.map(|d| d.to_string()).unwrap_or_default();
-        let groups_str = if user.allowed_groups.is_empty() {
-            "*".to_owned()
-        } else {
-            user.allowed_groups.join(",")
-        };
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::EditUser { user_id: user.id },
-            title: format!("编辑用户 [{}]", user.username),
-            selectors: vec![],
-            focused: 0,
-            fields: vec![
-                FormField::new("备注", user.note, "可选描述"),
-                FormField::new("流量配额", quota, "如 100G / 1T，0 表示无限"),
-                FormField::new("到期日期", exp_str, "YYYY-MM-DD，留空设为永不过期"),
-                FormField::new("月度重置日", reset_str, "1-28，留空关闭自动重置"),
-                FormField::new("授权节点分组", groups_str, "逗号分隔或 * 表示全部"),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_edit_settings_modal(&mut self) {
-        let settings = self
-            .overview
-            .as_ref()
-            .map(|o| o.settings.clone())
-            .unwrap_or_default();
-        self.modal = Some(Modal::Form(FormModal {
-            kind: FormKind::EditSettings,
-            title: "编辑全局订阅与同步设置".to_owned(),
-            selectors: vec![
-                FormSelector {
-                    label: "离线节点策略",
-                    choices: vec![
-                        "保留离线节点（防瞬时抖动）".to_owned(),
-                        "自动剔除离线节点".to_owned(),
-                    ],
-                    selected: usize::from(settings.sub_exclude_offline),
-                },
-                FormSelector {
-                    label: "订阅路由模式",
-                    choices: vec![
-                        "rule (私网直连+规则分流)".to_owned(),
-                        "global (全局代理)".to_owned(),
-                    ],
-                    selected: usize::from(settings.sub_route_mode.eq_ignore_ascii_case("global")),
-                },
-            ],
-            focused: 2,
-            fields: vec![
-                FormField::new(
-                    "订阅基础 URL",
-                    settings.sub_base_url,
-                    "例如 https://sub.example.com",
-                ),
-                FormField::new("订阅配置标题", settings.profile_title, "客户端显示的组名"),
-                FormField::new(
-                    "巡检间隔(秒)",
-                    settings.sync_interval_secs.to_string(),
-                    "多节点对账与到期检查周期 (2-3600)",
-                ),
-            ],
-        }));
-        self.dirty = true;
-    }
-
-    pub fn open_agent_command_modal(&mut self) {
-        let Some(node) = self.current_node() else {
-            return;
-        };
-        let token_hint = node
-            .agent_token
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("<AGENT_TOKEN>");
-        let api_token_hint = if node.dubhe_api_token.trim().is_empty() {
-            "<DUBHE_API_TOKEN>"
-        } else {
-            node.dubhe_api_token.as_str()
-        };
-        let tls_hint = if node
-            .agent_url
-            .as_deref()
-            .is_some_and(|u| u.starts_with("https://"))
-        {
-            " \\\n  --tls-cert /etc/dubhe/certs/cert.pem \\\n  --tls-key /etc/dubhe/certs/key.pem"
-        } else {
-            ""
-        };
-        let cmd = format!(
-            "dubhe-tui agent \\\n  --listen 0.0.0.0:9290 \\\n  --token {token_hint} \\\n  --dubhe-bin {} \\\n  --dubhe-config {} \\\n  --dubhe-api {} \\\n  --dubhe-api-token {api_token_hint}{tls_hint} \\\n  --manage",
-            node.dubhe_bin, node.dubhe_config_path, node.dubhe_api_addr
-        );
-        let redacted = format!(
-            "dubhe-tui agent \\\n  --listen 0.0.0.0:9290 \\\n  --token [REDACTED] \\\n  --dubhe-bin {} \\\n  --dubhe-config {} \\\n  --dubhe-api {} \\\n  --dubhe-api-token [REDACTED]{tls_hint} \\\n  --manage",
-            node.dubhe_bin, node.dubhe_config_path, node.dubhe_api_addr
-        );
-        self.modal = Some(Modal::TextViewer(Box::new(TextViewerModal {
-            title: format!("远端节点 Agent 一键启动命令 [{}]", node.name),
-            subtitle: "c复制 | p显隐密钥 | o导出脚本 | Esc关".to_owned(),
-            content: cmd,
-            redacted_content: Some(redacted),
-            show_secrets: false,
-            export_filename: format!("agent-{}.sh", node.name),
-            scroll: 0,
-        })));
         self.dirty = true;
     }
 }
