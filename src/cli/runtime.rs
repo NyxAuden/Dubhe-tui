@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use dubhe_tui::agent::{AgentConfig, run_agent};
+use dubhe_tui::agent::{AgentConfig, run_agent_with_policy};
 use dubhe_tui::api_client::PanelClient;
 use dubhe_tui::crypto::{generate_secret_token, write_private_atomic};
 use dubhe_tui::db::Store;
@@ -188,17 +188,20 @@ pub async fn handle_agent(args: AgentArgs) -> Result<()> {
         "--dubhe-api-token",
     )?;
     let tls = TlsIdentity::from_optional(args.tls_cert, args.tls_key, "Agent HTTPS")?;
-    run_agent(AgentConfig {
-        listen: args.listen,
-        agent_token,
-        dubhe_bin: args.dubhe_bin,
-        dubhe_config_path: args.dubhe_config,
-        dubhe_api_addr: args.dubhe_api,
-        dubhe_api_token: api_token,
-        dubhe_pid_file: args.dubhe_pid_file,
-        manage_process: args.manage,
-        tls,
-    })
+    run_agent_with_policy(
+        AgentConfig {
+            listen: args.listen,
+            agent_token,
+            dubhe_bin: args.dubhe_bin,
+            dubhe_config_path: args.dubhe_config,
+            dubhe_api_addr: args.dubhe_api,
+            dubhe_api_token: api_token,
+            dubhe_pid_file: args.dubhe_pid_file,
+            manage_process: args.manage,
+            tls,
+        },
+        args.allow_insecure_listen,
+    )
     .await
 }
 

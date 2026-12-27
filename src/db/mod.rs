@@ -41,13 +41,46 @@ impl Store {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
+            let newly_created = !parent.exists();
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("创建数据库目录失败: {}", parent.display()))?;
+            // 仅收紧本次新建的最终父目录；已存在目录（如 /var/lib 或共享目录）绝不改权限。
+            #[cfg(unix)]
+            if newly_created {
+                tighten_dir_permissions(parent)?;
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // 已有文件先收紧权限再打开；新库文件在 SQLite 打开前就以 0600 创建，
+            // 避免默认 umask 产生 0644 暴露窗口。
+            tighten_db_file_permissions(path)?;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("创建数据库文件失败: {}", path.display()))?;
+            tighten_db_file_permissions(path)?;
         }
         let conn = Connection::open(path)
             .with_context(|| format!("打开 SQLite 数据库失败: {}", path.display()))?;
+        #[cfg(unix)]
+        tighten_db_file_permissions(path)?;
         let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        schema::init_conn(conn, Some(canonical))
+        let store = schema::init_conn(conn, Some(canonical))?;
+        #[cfg(unix)]
+        {
+            tighten_db_file_permissions(path)?;
+            for suffix in ["-wal", "-shm"] {
+                let mut os = path.as_os_str().to_os_string();
+                os.push(suffix);
+                tighten_db_file_permissions(&PathBuf::from(os))?;
+            }
+        }
+        Ok(store)
     }
 
     /// 内存数据库（供单测与集成测试使用）。
@@ -164,6 +197,52 @@ impl Store {
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn tighten_dir_permissions(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let meta = std::fs::metadata(dir)
+        .with_context(|| format!("读取数据库目录元数据失败: {}", dir.display()))?;
+    let mode = meta.permissions().mode() & 0o7777;
+    // 共享 sticky 临时目录（如 /tmp）不剥夺其他用户权限；其他目录收紧为属主 0700，
+    // 保留 setuid/setgid/sticky 等特殊位。
+    let shared_sticky = mode & 0o1000 != 0 && mode & 0o002 != 0;
+    let desired = if shared_sticky {
+        mode | 0o700
+    } else {
+        (mode & 0o7000) | 0o700
+    };
+    if desired != mode {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(desired))
+            .with_context(|| format!("收紧数据库目录权限失败: {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn tighten_db_file_permissions(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("读取数据库文件元数据失败: {}", path.display()));
+        }
+    };
+    if meta.uid() != unsafe { libc::geteuid() } {
+        return Ok(());
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    let desired = (mode & 0o7000) | 0o600;
+    if desired != mode {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(desired))
+            .with_context(|| format!("收紧数据库文件权限失败: {}", path.display()))?;
+    }
+    Ok(())
 }
 
 pub(super) fn get_settings_conn(conn: &Connection) -> Result<AppSettings> {

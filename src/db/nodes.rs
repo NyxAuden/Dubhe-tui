@@ -354,6 +354,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn clear_node_business_hash(&self, id: i64) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE nodes SET last_business_hash = NULL WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_node_deployment(
         &self,

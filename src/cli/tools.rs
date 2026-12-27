@@ -148,23 +148,23 @@ pub fn handle_deploy(action: DeployCmd) -> Result<()> {
             let files: Vec<(&str, String)> = match role.to_ascii_lowercase().as_str() {
                 "dubhe" => vec![(
                     "dubhe.service",
-                    render_dubhe_service(&dubhe_bin, &dubhe_config, &user),
+                    render_dubhe_service(&dubhe_bin, &dubhe_config, &user)?,
                 )],
                 "panel" => vec![(
                     "dubhe-tui-panel.service",
-                    render_panel_service(&tui_bin, &panel_config, &data_dir, &user),
+                    render_panel_service(&tui_bin, &panel_config, &data_dir, &user)?,
                 )],
-                "agent" => vec![("dubhe-tui-agent.service", agent_unit())],
+                "agent" => vec![("dubhe-tui-agent.service", agent_unit()?)],
                 "all" => vec![
                     (
                         "dubhe.service",
-                        render_dubhe_service(&dubhe_bin, &dubhe_config, &user),
+                        render_dubhe_service(&dubhe_bin, &dubhe_config, &user)?,
                     ),
                     (
                         "dubhe-tui-panel.service",
-                        render_panel_service(&tui_bin, &panel_config, &data_dir, &user),
+                        render_panel_service(&tui_bin, &panel_config, &data_dir, &user)?,
                     ),
-                    ("dubhe-tui-agent.service", agent_unit()),
+                    ("dubhe-tui-agent.service", agent_unit()?),
                 ],
                 other => bail!("未知 role: {other}（可选 dubhe / panel / agent / all）"),
             };
@@ -184,7 +184,7 @@ pub fn handle_deploy(action: DeployCmd) -> Result<()> {
             sub_upstream,
             out_dir,
         } => {
-            let content = render_caddyfile(&sub_domain, &sub_upstream);
+            let content = render_caddyfile(&sub_domain, &sub_upstream)?;
             if let Some(dir) = out_dir {
                 let p = write_deploy_file(&dir, "Caddyfile", &content)?;
                 println!("已生成: {}", p.display());
@@ -199,7 +199,7 @@ pub fn handle_deploy(action: DeployCmd) -> Result<()> {
             key,
             out_dir,
         } => {
-            let content = render_nginx_conf(&sub_domain, &sub_upstream, &cert, &key);
+            let content = render_nginx_conf(&sub_domain, &sub_upstream, &cert, &key)?;
             if let Some(dir) = out_dir {
                 let p = write_deploy_file(&dir, "dubhe-sub.conf", &content)?;
                 println!("已生成: {}", p.display());

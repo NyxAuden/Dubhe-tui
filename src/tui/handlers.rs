@@ -1195,35 +1195,4 @@ fn execute_palette_action(disp: &Dispatcher, app: &mut AppState, action: Palette
     }
 }
 
-/// 递归脱敏预览 JSON 中的敏感密钥字段（私钥、密码、UUID、API Token）。
-pub(super) fn redact_config_secrets(val: &Value) -> Value {
-    match val {
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                let sensitive = matches!(
-                    k.as_str(),
-                    "token"
-                        | "password"
-                        | "private_key"
-                        | "preshared_key"
-                        | "uuid"
-                        | "key"
-                        | "decryption"
-                        | "mldsa65_seed"
-                        | "psk"
-                        | "userkey"
-                        | "seed"
-                );
-                if sensitive && v.is_string() {
-                    out.insert(k.clone(), Value::String("[REDACTED]".to_owned()));
-                } else {
-                    out.insert(k.clone(), redact_config_secrets(v));
-                }
-            }
-            Value::Object(out)
-        }
-        Value::Array(arr) => Value::Array(arr.iter().map(redact_config_secrets).collect()),
-        other => other.clone(),
-    }
-}
+pub(super) use crate::crypto::redact_config_secrets;

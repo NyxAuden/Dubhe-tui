@@ -3,13 +3,13 @@
 //! 可选直接托管启动 `dubhe run` 子进程。
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::extract::{ConnectInfo, Path as AxumPath, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -22,7 +22,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpListener;
 
 use crate::crypto::{constant_time_eq, extract_bearer};
-use crate::dubhe_client::{DubheAdminClient, apply_local_config_with_client, resolve_dubhe_pid};
+use crate::dubhe_client::{
+    DubheAdminClient, apply_local_config_with_client, resolve_dubhe_pid_for_bin,
+};
 use crate::models::{
     AgentApplyRequest, AgentApplyResponse, AgentInfo, AgentLogsResponse, RealityProbeReport,
     RealityProbeRequest,
@@ -32,6 +34,8 @@ use crate::server::SubRateLimiter;
 use crate::tls::{TlsIdentity, serve_router_maybe_tls_with_shutdown, shutdown_signal};
 
 const LOG_RING_CAPACITY: usize = 1000;
+const MAX_CONCURRENT_REALITY_PROBES: usize = 2;
+const MAX_CONCURRENT_LOG_REQUESTS: usize = 8;
 
 pub type AgentLogBuffer = Arc<Mutex<VecDeque<String>>>;
 
@@ -85,7 +89,53 @@ struct AgentState {
     managed_pid: Arc<Mutex<Option<u32>>>,
     logs: AgentLogBuffer,
     apply_lock: Arc<tokio::sync::Mutex<()>>,
+    probe_sem: Arc<tokio::sync::Semaphore>,
+    logs_sem: Arc<tokio::sync::Semaphore>,
     auth_limiter: SubRateLimiter,
+}
+
+fn is_private_or_tailscale(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                // Tailscale / CGNAT 100.64.0.0/10
+                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            // fc00::/7 unique local 与 fe80::/10 link-local
+            (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+/// 校验 Agent 监听安全策略：
+/// - 回环监听无需 TLS；
+/// - 任意非回环监听启用 TLS 即允许（公网部署显式配置 `--listen` + TLS 不被破坏）；
+/// - 非回环且未启用 TLS 默认拒绝；仅在私网/Tailscale 地址上显式允许
+///   `allow_insecure_private` 时才放行。
+pub fn validate_agent_listen_policy(
+    listen: SocketAddr,
+    tls_enabled: bool,
+    allow_insecure_private: bool,
+) -> Result<()> {
+    let ip = listen.ip().to_canonical();
+    if tls_enabled || ip.is_loopback() {
+        return Ok(());
+    }
+    if allow_insecure_private && is_private_or_tailscale(ip) {
+        return Ok(());
+    }
+    if is_private_or_tailscale(ip) {
+        bail!(
+            "Agent 监听 {listen} 为非回环私网/Tailscale 地址且未配置 TLS；请配置 --tls-cert/--tls-key，或仅在私网/Tailscale 场景显式追加 --allow-insecure-listen"
+        );
+    }
+    bail!(
+        "Agent 监听 {listen} 为公网/未指定地址且未配置 TLS；公网部署必须配置 --tls-cert/--tls-key，或改为监听回环 127.0.0.1:9290"
+    )
 }
 
 /// 构造 Agent Axum 路由（抽离为独立函数，便于端到端集成测试直接绑定 `:0` 运行）。
@@ -102,6 +152,16 @@ pub fn build_agent_router_with_logs(
     managed_pid: Arc<Mutex<Option<u32>>>,
     logs: AgentLogBuffer,
 ) -> Result<Router> {
+    build_agent_router_inner(cfg, managed_pid, logs, false)
+}
+
+fn build_agent_router_inner(
+    cfg: AgentConfig,
+    managed_pid: Arc<Mutex<Option<u32>>>,
+    logs: AgentLogBuffer,
+    allow_insecure_private: bool,
+) -> Result<Router> {
+    validate_agent_listen_policy(cfg.listen, cfg.tls.is_some(), allow_insecure_private)?;
     let admin = DubheAdminClient::new(&cfg.dubhe_api_addr, &cfg.dubhe_api_token)?;
     push_agent_log(
         &logs,
@@ -119,6 +179,8 @@ pub fn build_agent_router_with_logs(
         managed_pid,
         logs,
         apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+        probe_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REALITY_PROBES)),
+        logs_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOG_REQUESTS)),
         auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
     };
 
@@ -172,8 +234,20 @@ async fn agent_auth_rate_limit(
     resp
 }
 
-/// 启动远端节点 Agent HTTP/HTTPS 服务（可选托管 `dubhe run` 子进程并实时采集日志）。
+/// 启动远端节点 Agent HTTP/HTTPS 服务（默认拒绝非回环明文监听）。
 pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
+    run_agent_with_policy(cfg, false).await
+}
+
+/// 启动远端节点 Agent；`allow_insecure_private` 仅允许私网/Tailscale 地址上的明文监听。
+pub async fn run_agent_with_policy(cfg: AgentConfig, allow_insecure_private: bool) -> Result<()> {
+    validate_agent_listen_policy(cfg.listen, cfg.tls.is_some(), allow_insecure_private)?;
+    if cfg.tls.is_none() && !cfg.listen.ip().to_canonical().is_loopback() {
+        tracing::warn!(
+            listen = %cfg.listen,
+            "Agent 在私网/Tailscale 地址上以无 TLS 明文模式启动（已显式允许）"
+        );
+    }
     let managed_pid = Arc::new(Mutex::new(None));
     let logs: AgentLogBuffer = Arc::new(Mutex::new(VecDeque::new()));
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -297,7 +371,7 @@ pub async fn run_agent(cfg: AgentConfig) -> Result<()> {
 
     let listen = cfg.listen;
     let tls = cfg.tls.clone();
-    let router = build_agent_router_with_logs(cfg, managed_pid, logs)?;
+    let router = build_agent_router_inner(cfg, managed_pid, logs, allow_insecure_private)?;
     let listener = TcpListener::bind(listen)
         .await
         .with_context(|| format!("Agent 监听绑定失败: {listen}"))?;
@@ -355,7 +429,8 @@ async fn handle_info(
     check_auth(&headers, &state.cfg.agent_token)?;
     let managed = *state.managed_pid.lock().unwrap_or_else(|e| e.into_inner());
     let pid = managed.or_else(|| {
-        resolve_dubhe_pid(
+        resolve_dubhe_pid_for_bin(
+            &state.cfg.dubhe_bin,
             state.cfg.dubhe_pid_file.as_deref(),
             &state.cfg.dubhe_config_path,
         )
@@ -487,6 +562,12 @@ async fn handle_logs(
     Query(q): Query<LogsQuery>,
 ) -> Result<Json<AgentLogsResponse>, (StatusCode, Json<Value>)> {
     check_auth(&headers, &state.cfg.agent_token)?;
+    let _permit = state.logs_sem.clone().try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many concurrent log requests" })),
+        )
+    })?;
     let tail = q.tail.unwrap_or(200).clamp(1, LOG_RING_CAPACITY);
     let guard = state.logs.lock().unwrap_or_else(|e| e.into_inner());
     let skip = guard.len().saturating_sub(tail);
@@ -539,6 +620,12 @@ async fn handle_probe_reality(
     Json(req): Json<RealityProbeRequest>,
 ) -> Result<Json<RealityProbeReport>, (StatusCode, Json<Value>)> {
     check_auth(&headers, &state.cfg.agent_token)?;
+    let _permit = state.probe_sem.clone().try_acquire_owned().map_err(|_| {
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({ "error": "too many concurrent reality probes" })),
+        )
+    })?;
     let report = probe_reality_targets(&req).await;
     push_agent_log(
         &state.logs,
@@ -552,4 +639,74 @@ async fn handle_probe_reality(
         ),
     );
     Ok(Json(report))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_listen_policy_defaults_safe_but_keeps_explicit_tls_and_private_opt_in() {
+        let loopback: SocketAddr = "127.0.0.1:9290".parse().unwrap();
+        let public: SocketAddr = "0.0.0.0:9290".parse().unwrap();
+        let private: SocketAddr = "10.0.0.5:9290".parse().unwrap();
+        let tailscale: SocketAddr = "100.64.0.5:9290".parse().unwrap();
+        let public_ip: SocketAddr = "203.0.113.5:9290".parse().unwrap();
+
+        assert!(validate_agent_listen_policy(loopback, false, false).is_ok());
+        assert!(validate_agent_listen_policy(public, true, false).is_ok());
+        assert!(validate_agent_listen_policy(public, false, false).is_err());
+        assert!(validate_agent_listen_policy(public, false, true).is_err());
+        assert!(validate_agent_listen_policy(public_ip, true, false).is_ok());
+        assert!(validate_agent_listen_policy(public_ip, false, true).is_err());
+        assert!(validate_agent_listen_policy(private, false, false).is_err());
+        assert!(validate_agent_listen_policy(private, false, true).is_ok());
+        assert!(validate_agent_listen_policy(tailscale, false, true).is_ok());
+        assert!(validate_agent_listen_policy("[::1]:9290".parse().unwrap(), false, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn handle_probe_reality_returns_429_when_probe_sem_exhausted() {
+        let token = "test-agent-token-0123456789";
+        let cfg = AgentConfig {
+            listen: "127.0.0.1:9290".parse().unwrap(),
+            agent_token: token.to_owned(),
+            dubhe_bin: "dubhe".to_owned(),
+            dubhe_config_path: PathBuf::from("/tmp/dubhe-agent-test.json"),
+            dubhe_api_addr: "127.0.0.1:9090".to_owned(),
+            dubhe_api_token: "test-api-token".to_owned(),
+            dubhe_pid_file: None,
+            manage_process: false,
+            tls: None,
+        };
+        let state = AgentState {
+            admin: DubheAdminClient::new(&cfg.dubhe_api_addr, &cfg.dubhe_api_token).unwrap(),
+            cfg: Arc::new(cfg),
+            hostname: "test-host".to_owned(),
+            managed_pid: Arc::new(Mutex::new(None)),
+            logs: Arc::new(Mutex::new(VecDeque::new())),
+            apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+            probe_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_REALITY_PROBES)),
+            logs_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOG_REQUESTS)),
+            auth_limiter: SubRateLimiter::new(20, Duration::from_secs(60)),
+        };
+
+        // 占满全部探测并发 permit
+        let _p1 = state.probe_sem.clone().try_acquire_owned().unwrap();
+        let _p2 = state.probe_sem.clone().try_acquire_owned().unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let err = handle_probe_reality(State(state), headers, Json(RealityProbeRequest::default()))
+            .await
+            .expect_err("并发 permit 耗尽时应返回 429");
+        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            err.1.0["error"],
+            json!("too many concurrent reality probes")
+        );
+    }
 }

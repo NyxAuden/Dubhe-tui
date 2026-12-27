@@ -107,8 +107,8 @@ pub struct ServeArgs {
 
 #[derive(Args)]
 pub struct AgentArgs {
-    /// Agent 监听地址（建议仅绑定私网/Tailscale 或启用 --tls-cert/--tls-key）
-    #[arg(long, default_value = "0.0.0.0:9290")]
+    /// Agent 监听地址（默认仅回环；公网部署请显式监听并配置 --tls-cert/--tls-key）
+    #[arg(long, default_value = "127.0.0.1:9290")]
     pub listen: SocketAddr,
     /// Agent Bearer 认证密钥（或通过 --token-file 读取）
     #[arg(long, env = "DUBHE_AGENT_TOKEN")]
@@ -138,6 +138,9 @@ pub struct AgentArgs {
     /// 可选：为 Agent 启用原生 HTTPS 的 PEM 私钥路径
     #[arg(long)]
     pub tls_key: Option<PathBuf>,
+    /// 仅在私网/Tailscale 地址上显式允许无 TLS 明文监听（公网仍强制 TLS）
+    #[arg(long)]
+    pub allow_insecure_listen: bool,
     /// 直接由 Agent 托管启动并守护 `dubhe run` 子进程
     #[arg(long)]
     pub manage: bool,

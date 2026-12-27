@@ -2,6 +2,9 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result};
 use base64::Engine as _;
@@ -343,11 +346,13 @@ pub fn extract_bearer(header_val: Option<&str>) -> Option<&str> {
     }
 }
 
-/// 原子写入 0600 敏感配置文件（先创建同目录 0600 临时文件，fsync 后 rename 替换）。
-pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
+/// 原子写入指定权限文件（自动创建父目录、同目录唯一临时文件写入并 fsync、rename 替换，Unix 下再 fsync 父目录）。
+pub fn write_atomic_with_mode(path: &Path, content: &[u8], mode: u32) -> Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("创建目录失败: {}", parent.display()))?;
     }
@@ -355,7 +360,11 @@ pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "config.json".to_owned());
-    let tmp_name = format!(".{file_name}.{}.tmp", generate_short_id(4));
+    let tmp_name = format!(
+        ".{file_name}.{}.{}.tmp",
+        std::process::id(),
+        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_res = (|| -> Result<()> {
@@ -365,24 +374,29 @@ pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .mode(0o600)
+                .mode(mode)
                 .open(&tmp_path)
                 .with_context(|| format!("创建临时文件失败: {}", tmp_path.display()))?
         };
         #[cfg(not(unix))]
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .with_context(|| format!("创建临时文件失败: {}", tmp_path.display()))?;
+        let mut file = {
+            let _ = mode;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+                .with_context(|| format!("创建临时文件失败: {}", tmp_path.display()))?
+        };
 
-        file.write_all(content)?;
-        file.sync_all()?;
+        file.write_all(content)
+            .with_context(|| format!("写入临时文件失败: {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("同步临时文件失败: {}", tmp_path.display()))?;
         drop(file);
 
         std::fs::rename(&tmp_path, path).with_context(|| {
             format!(
-                "原子替换配置文件失败: {} -> {}",
+                "原子替换文件失败: {} -> {}",
                 tmp_path.display(),
                 path.display()
             )
@@ -393,5 +407,59 @@ pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
     if write_res.is_err() {
         let _ = std::fs::remove_file(&tmp_path);
     }
-    write_res
+    write_res?;
+
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)
+            .with_context(|| format!("打开父目录失败: {}", parent.display()))?
+            .sync_all()
+            .with_context(|| format!("同步父目录失败: {}", parent.display()))?;
+    }
+    Ok(())
+}
+
+/// 原子写入 0600 敏感配置文件（先创建同目录 0600 临时文件，fsync 后 rename 替换并 fsync 父目录）。
+pub fn write_private_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_with_mode(path, content, 0o600)
+}
+
+/// 递归脱敏预览与 API JSON 中的敏感密钥字段（私钥、密码、UUID、API Token）。
+pub fn redact_config_secrets(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let sensitive = matches!(
+                    k.as_str(),
+                    "token"
+                        | "password"
+                        | "private_key"
+                        | "previous_private_key"
+                        | "client_key"
+                        | "preshared_key"
+                        | "uuid"
+                        | "key"
+                        | "decryption"
+                        | "mldsa65_seed"
+                        | "psk"
+                        | "userkey"
+                        | "seed"
+                );
+                if sensitive && v.is_string() {
+                    out.insert(
+                        k.clone(),
+                        serde_json::Value::String("[REDACTED]".to_owned()),
+                    );
+                } else {
+                    out.insert(k.clone(), redact_config_secrets(v));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.iter().map(redact_config_secrets).collect())
+        }
+        other => other.clone(),
+    }
 }

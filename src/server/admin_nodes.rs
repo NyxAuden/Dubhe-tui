@@ -252,10 +252,23 @@ pub(super) async fn api_node_deployments(
     Query(q): Query<DeploymentsQuery>,
 ) -> Result<Json<Value>, ApiErr> {
     auth(&headers, &state)?;
-    let list = state
+    let list: Vec<_> = state
         .store
         .list_node_deployments(id, q.limit.unwrap_or(20).clamp(1, 100))
-        .map_err(internal_err)?;
+        .map_err(internal_err)?
+        .into_iter()
+        .map(|mut dep| {
+            dep.config_json = match serde_json::from_str::<Value>(&dep.config_json) {
+                Ok(parsed) => {
+                    let redacted = crate::crypto::redact_config_secrets(&parsed);
+                    serde_json::to_string_pretty(&redacted)
+                        .unwrap_or_else(|_| "[REDACTED]".to_owned())
+                }
+                Err(_) => "[REDACTED]".to_owned(),
+            };
+            dep
+        })
+        .collect();
     Ok(Json(json!(list)))
 }
 

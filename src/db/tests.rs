@@ -10,6 +10,36 @@ use crate::models::{
 
 use super::Store;
 
+#[cfg(unix)]
+#[test]
+fn open_tightens_parent_dir_and_db_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().unwrap();
+    let parent = dir.path().join("data");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let db_path = parent.join("panel.db");
+    std::fs::write(&db_path, b"").unwrap();
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let _store = Store::open(&db_path).unwrap();
+    let dir_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+    let file_mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    // 已存在目录保持原权限，仅收紧数据库文件。
+    assert_eq!(dir_mode, 0o755);
+    assert_eq!(file_mode, 0o600);
+
+    // 本次新建的最终父目录收紧到 0700。
+    let nested = dir.path().join("nested");
+    let nested_db = nested.join("panel.db");
+    let _store = Store::open(&nested_db).unwrap();
+    let nested_mode = std::fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+    assert_eq!(nested_mode, 0o700);
+    let nested_file_mode = std::fs::metadata(&nested_db).unwrap().permissions().mode() & 0o777;
+    assert_eq!(nested_file_mode, 0o600);
+}
+
 #[test]
 fn traffic_multiplier_restart_safety_daily_analytics_and_backup() {
     let dir = TempDir::new().unwrap();

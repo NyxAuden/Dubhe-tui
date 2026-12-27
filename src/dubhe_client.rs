@@ -2,7 +2,9 @@
 
 use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -216,7 +218,7 @@ fn encode_query(val: &str) -> String {
 /// 在本机执行完整部署闭环：
 /// 1. 写入临时 0600 文件并用 `dubhe check -c` 预校验；
 /// 2. 原子替换目标配置文件；
-/// 3. 查找 PID 发送 `SIGHUP`（若提供了运行中的 `dubhe` 进程）；
+/// 3. 校验 PID 确为配置的 `dubhe` 进程且使用目标配置后发送 `SIGHUP`；
 /// 4. 轮询回环 `GET /status` 最多 8 秒确认 `deployment_id` 生效或回滚。
 #[allow(clippy::too_many_arguments)]
 pub async fn apply_local_config(
@@ -289,21 +291,52 @@ pub async fn apply_local_config_with_client(
     let previous = tokio::fs::read(config_path).await.ok();
     write_private_atomic(config_path, rendered.as_bytes())?;
 
-    // 3. 定位 dubhe PID 并发送 SIGHUP。
-    let pid = explicit_pid.or_else(|| resolve_dubhe_pid(pid_file, config_path));
+    // 3. 定位并校验 dubhe PID 后发送 SIGHUP。显式 PID 与自动发现都必须是
+    //    配置的可执行文件，且命令行包含 `run` 与目标 `-c/--config <config_path>`。
+    let mut pid_reject_note = None;
+    let pid = if let Some(pid) = explicit_pid {
+        if is_expected_dubhe_process(pid, dubhe_bin, config_path) {
+            Some(pid)
+        } else {
+            pid_reject_note = Some(format!(
+                "显式 PID {pid} 未通过 Dubhe 进程校验（可执行文件或配置路径不匹配）"
+            ));
+            resolve_dubhe_pid_for_bin(dubhe_bin, pid_file, config_path)
+        }
+    } else {
+        resolve_dubhe_pid_for_bin(dubhe_bin, pid_file, config_path)
+    };
     let Some(pid) = pid else {
+        let detail = pid_reject_note
+            .map(|note| format!("；{note}"))
+            .unwrap_or_default();
         return Ok(AgentApplyResponse {
-            applied: true,
+            applied: false,
             mode: "write_only".into(),
-            result: "written".into(),
+            result: "unconfirmed".into(),
             active_deployment_id: None,
             active_revision: 0,
             message: format!(
-                "配置已校验并写入 {}（未检测到运行中的 dubhe PID，未发 SIGHUP）",
+                "配置已校验并写入 {}（未检测到可确认的运行中 Dubhe 进程，未发 SIGHUP；运行态未确认）{detail}",
                 config_path.display()
             ),
         });
     };
+
+    // 发送信号前再次校验，缩小 PID 复用竞态窗口。
+    if !is_expected_dubhe_process(pid, dubhe_bin, config_path) {
+        return Ok(AgentApplyResponse {
+            applied: false,
+            mode: "write_only".into(),
+            result: "unconfirmed".into(),
+            active_deployment_id: None,
+            active_revision: 0,
+            message: format!(
+                "配置已校验并写入 {}，但 PID {pid} 在发送 SIGHUP 前未通过 Dubhe 进程校验（可执行文件或配置路径不匹配），未发信号；运行态未确认",
+                config_path.display()
+            ),
+        });
+    }
 
     if let Err(err) = send_sighup(pid) {
         let rollback_note = restore_previous_config(config_path, previous.as_deref());
@@ -324,20 +357,8 @@ pub async fn apply_local_config_with_client(
 
     while Instant::now() < deadline {
         if let Ok(status) = client.status().await {
-            if status.active_deployment_id.as_deref() == Some(deployment_id) {
-                let (mode, res) = status
-                    .last_apply
-                    .as_ref()
-                    .map(|r| (r.mode.clone(), r.result.clone()))
-                    .unwrap_or_else(|| ("hot".into(), "applied".into()));
-                return Ok(AgentApplyResponse {
-                    applied: true,
-                    mode,
-                    result: res,
-                    active_deployment_id: status.active_deployment_id,
-                    active_revision: status.active_revision,
-                    message: "配置已热更新并确认生效".into(),
-                });
+            if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
+                return Ok(resp);
             }
             if let Some(ref rec) = status.last_apply
                 && rec.requested_deployment_id.as_deref() == Some(deployment_id)
@@ -361,19 +382,159 @@ pub async fn apply_local_config_with_client(
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
 
-    let rollback_note = restore_previous_config(config_path, previous.as_deref());
-    Ok(AgentApplyResponse {
+    // 轮询窗口结束、进入受控回滚分支前再复查一次 /status，防止刚落地的新配置被误回滚。
+    if let Ok(status) = client.status().await {
+        if let Some(resp) = applied_response_if_matched(&status, deployment_id) {
+            return Ok(resp);
+        }
+        last_status = Some(status);
+    }
+
+    // 5. 超时：运行态未知。不能只恢复磁盘文件而假设内核仍在跑旧配置：
+    //    - 从未拿到 /status 或没有旧配置可回滚时，保留本次新配置在磁盘并明确返回 unknown；
+    //    - /status 可达且存在旧配置时，执行受控回滚（恢复旧文件 + 再次 SIGHUP），
+    //      只有轮询确认旧 deployment_id 已生效才报告 rolled_back，否则返回 unknown。
+    let (active_dep, active_rev) = last_status
+        .as_ref()
+        .map(|s| (s.active_deployment_id.clone(), s.active_revision))
+        .unwrap_or((None, 0));
+    let Some(previous_bytes) = previous.as_deref() else {
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id；磁盘无旧配置可回滚，保留本次新配置，运行态未确认（unknown）"
+                .into(),
+        ));
+    };
+    if last_status.is_none() {
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id 且 /status 不可达；磁盘保留本次新配置，未执行磁盘回滚，运行态未确认（unknown）"
+                .into(),
+        ));
+    }
+    if !is_expected_dubhe_process(pid, dubhe_bin, config_path) {
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            format!(
+                "已发送 SIGHUP，但 8s 内未确认生效；PID {pid} 已不匹配目标 Dubhe 进程，磁盘保留本次新配置，未执行回滚，运行态未确认（unknown）"
+            ),
+        ));
+    }
+    if let Err(err) = write_private_atomic(config_path, previous_bytes) {
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            format!(
+                "已发送 SIGHUP，但 8s 内未确认生效；恢复磁盘旧配置失败: {err}，运行态未确认（unknown）"
+            ),
+        ));
+    }
+    if let Err(err) = send_sighup(pid) {
+        let restore_note = match write_private_atomic(config_path, rendered.as_bytes()) {
+            Ok(()) => "已把本次新配置重新写回磁盘".to_owned(),
+            Err(restore_err) => format!("重新写回本次新配置也失败: {restore_err}"),
+        };
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            format!(
+                "已发送 SIGHUP，但 8s 内未确认生效；恢复旧配置后发送回滚 SIGHUP 失败: {err}，{restore_note}；运行态未确认（unknown）"
+            ),
+        ));
+    }
+
+    let Some(previous_dep_id) = deployment_id_from_config(previous_bytes) else {
+        return Ok(unknown_timeout_response(
+            active_dep,
+            active_rev,
+            "已发送 SIGHUP，但 8s 内未确认生效；已恢复磁盘旧配置并发送回滚 SIGHUP，但旧配置缺少 deployment_id，无法确认运行态（unknown）"
+                .into(),
+        ));
+    };
+
+    let rollback_deadline = Instant::now() + Duration::from_secs(3);
+    let mut rollback_status: Option<DubheStatus> = None;
+    while Instant::now() < rollback_deadline {
+        if let Ok(status) = client.status().await {
+            let settled = status
+                .last_apply
+                .as_ref()
+                .is_none_or(|rec| rec.result != "pending");
+            if settled && status.active_deployment_id.as_deref() == Some(previous_dep_id.as_str()) {
+                return Ok(AgentApplyResponse {
+                    applied: false,
+                    mode: "timeout".into(),
+                    result: "rolled_back".into(),
+                    active_deployment_id: status.active_deployment_id,
+                    active_revision: status.active_revision,
+                    message: format!(
+                        "已发送 SIGHUP，但 8s 内未确认新配置生效；已恢复磁盘旧配置并确认内核回滚至旧 deployment_id {previous_dep_id}（受控回滚已确认）"
+                    ),
+                });
+            }
+            rollback_status = Some(status);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+
+    let (dep, rev) = rollback_status
+        .or(last_status)
+        .map(|s| (s.active_deployment_id, s.active_revision))
+        .unwrap_or((None, 0));
+    Ok(unknown_timeout_response(
+        dep,
+        rev,
+        "已发送 SIGHUP，但 8s 内未确认新配置生效；已恢复磁盘旧配置并发送回滚 SIGHUP，但未能在确认窗口内确认内核运行态（unknown），请人工核查"
+            .into(),
+    ))
+}
+
+fn applied_response_if_matched(
+    status: &DubheStatus,
+    deployment_id: &str,
+) -> Option<AgentApplyResponse> {
+    if status.active_deployment_id.as_deref() != Some(deployment_id) {
+        return None;
+    }
+    let (mode, res) = status
+        .last_apply
+        .as_ref()
+        .map(|r| (r.mode.clone(), r.result.clone()))
+        .unwrap_or_else(|| ("hot".into(), "applied".into()));
+    Some(AgentApplyResponse {
+        applied: true,
+        mode,
+        result: res,
+        active_deployment_id: status.active_deployment_id.clone(),
+        active_revision: status.active_revision,
+        message: "配置已热更新并确认生效".into(),
+    })
+}
+
+fn unknown_timeout_response(
+    active_deployment_id: Option<String>,
+    active_revision: u64,
+    message: String,
+) -> AgentApplyResponse {
+    AgentApplyResponse {
         applied: false,
         mode: "timeout".into(),
-        result: "timeout".into(),
-        active_deployment_id: last_status
-            .as_ref()
-            .and_then(|s| s.active_deployment_id.clone()),
-        active_revision: last_status.map(|s| s.active_revision).unwrap_or(0),
-        message: format!(
-            "已发送 SIGHUP，但 8s 内未在 /status 观察到目标 deployment_id{rollback_note}"
-        ),
-    })
+        result: "unknown".into(),
+        active_deployment_id,
+        active_revision,
+        message,
+    }
+}
+
+fn deployment_id_from_config(bytes: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(bytes)
+        .ok()?
+        .get("deployment_id")?
+        .as_str()
+        .map(str::to_owned)
 }
 
 fn restore_previous_config(config_path: &Path, previous: Option<&[u8]>) -> String {
@@ -386,22 +547,34 @@ fn restore_previous_config(config_path: &Path, previous: Option<&[u8]>) -> Strin
     }
 }
 
-/// 发现本机运行中的 `dubhe` PID（优先读取 pid_file，其次用 `pgrep -f` 匹配配置路径）。
+/// 发现本机运行中的 `dubhe` PID（优先读取 pid_file，其次用 `ps` 匹配配置路径）。
+/// 兼容旧调用方：默认可执行文件名为 `dubhe`；节点/Agent 路径应使用
+/// [`resolve_dubhe_pid_for_bin`] 校验配置的实际可执行文件。
 pub fn resolve_dubhe_pid(pid_file: Option<&Path>, config_path: &Path) -> Option<u32> {
+    resolve_dubhe_pid_for_bin("dubhe", pid_file, config_path)
+}
+
+/// 发现本机运行中的指定 `dubhe_bin` 进程：必须同时匹配可执行文件与目标 `config_path`。
+pub fn resolve_dubhe_pid_for_bin(
+    dubhe_bin: &str,
+    pid_file: Option<&Path>,
+    config_path: &Path,
+) -> Option<u32> {
     if let Some(path) = pid_file
         && let Ok(text) = std::fs::read_to_string(path)
         && let Ok(pid) = text.trim().parse::<u32>()
-        && is_pid_alive(pid)
+        && is_expected_dubhe_process(pid, dubhe_bin, config_path)
     {
         return Some(pid);
     }
 
     #[cfg(unix)]
     {
-        let cfg_str = config_path.to_string_lossy();
-        // 使用 `ps -eo pid=,args=` 精确校验可执行文件名为 `dubhe` 且参数包含配置路径，
+        // 使用 `ps -eo pid=,args=` 列出候选 PID，再通过进程可执行文件/命令行精确校验，
         // 避免 `pgrep -f` 正则误匹配编辑器或 `dubhe-tui agent` 等非内核进程。
-        if let Ok(out) = Command::new("ps").args(["-eo", "pid=,args="]).output()
+        if let Ok(out) = Command::new("ps")
+            .args(["-ww", "-eo", "pid=,args="])
+            .output()
             && out.status.success()
         {
             let me = std::process::id();
@@ -416,21 +589,176 @@ pub fn resolve_dubhe_pid(pid_file: Option<&Path>, config_path: &Path) -> Option<
                 if pid == me || !is_pid_alive(pid) {
                     continue;
                 }
-                let mut parts = args.split_whitespace();
-                let Some(exe) = parts.next() else {
+                let args_vec: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+                if !args_mention_run_and_config(&args_vec, config_path) {
                     continue;
-                };
-                let exe_name = Path::new(exe)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if exe_name == "dubhe" && parts.any(|a| a == cfg_str.as_ref()) {
+                }
+                if is_expected_dubhe_process(pid, dubhe_bin, config_path) {
                     return Some(pid);
                 }
             }
         }
     }
     None
+}
+
+struct ProcessInvocation {
+    exe: String,
+    args: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn process_invocation(pid: u32) -> Option<ProcessInvocation> {
+    let exe_raw = std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .to_string_lossy()
+        .into_owned();
+    let exe = exe_raw
+        .strip_suffix(" (deleted)")
+        .unwrap_or(&exe_raw)
+        .to_owned();
+    let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let mut args: Vec<String> = cmdline
+        .split(|b| *b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    if args.is_empty() {
+        args.push(exe.clone());
+    }
+    Some(ProcessInvocation { exe, args })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_invocation(pid: u32) -> Option<ProcessInvocation> {
+    let pid_str = pid.to_string();
+    let comm = Command::new("ps")
+        .args(["-ww", "-p", &pid_str, "-o", "comm="])
+        .output()
+        .ok()?;
+    if !comm.status.success() {
+        return None;
+    }
+    let exe = String::from_utf8_lossy(&comm.stdout).trim().to_owned();
+    if exe.is_empty() {
+        return None;
+    }
+    let args_out = Command::new("ps")
+        .args(["-ww", "-p", &pid_str, "-o", "args="])
+        .output()
+        .ok()?;
+    if !args_out.status.success() {
+        return None;
+    }
+    let args = String::from_utf8_lossy(&args_out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    Some(ProcessInvocation { exe, args })
+}
+
+#[cfg(not(unix))]
+fn process_invocation(_pid: u32) -> Option<ProcessInvocation> {
+    None
+}
+
+fn args_mention_run_and_config(args: &[String], config_path: &Path) -> bool {
+    args.iter().any(|arg| arg == "run")
+        && extract_config_arg(args).is_some_and(|arg| path_arg_matches(arg, config_path))
+}
+
+fn extract_config_arg(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "-c" || arg == "--config" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(value) = arg.strip_prefix("--config=") {
+            return Some(value);
+        }
+        if let Some(value) = arg.strip_prefix("-c=") {
+            return Some(value);
+        }
+        if arg.starts_with("-c") && arg.len() > 2 && !arg.starts_with("--") {
+            return Some(&arg[2..]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn path_arg_matches(arg: &str, target: &Path) -> bool {
+    let arg_path = Path::new(arg);
+    if arg_path == target {
+        return true;
+    }
+    if let (Ok(a), Ok(b)) = (
+        std::fs::canonicalize(arg_path),
+        std::fs::canonicalize(target),
+    ) {
+        return a == b;
+    }
+    false
+}
+
+fn invocation_matches_executable(inv: &ProcessInvocation, dubhe_bin: &str) -> bool {
+    let mut candidates: Vec<&str> = vec![inv.exe.as_str()];
+    if let Some(argv0) = inv.args.first() {
+        candidates.push(argv0.as_str());
+    }
+    // 兼容测试/包装脚本：解释器进程的第二个参数可能是配置的脚本路径。
+    let is_shell = |path: &str| {
+        let name = Path::new(path)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        matches!(name, "sh" | "bash" | "dash" | "zsh" | "ksh" | "ash")
+    };
+    if (is_shell(&inv.exe) || inv.args.first().is_some_and(|arg| is_shell(arg)))
+        && let Some(script) = inv.args.get(1)
+        && !script.starts_with('-')
+    {
+        candidates.push(script.as_str());
+    }
+    candidates
+        .into_iter()
+        .any(|candidate| path_matches_executable(candidate, dubhe_bin))
+}
+
+fn path_matches_executable(candidate: &str, configured: &str) -> bool {
+    if candidate.is_empty() || configured.is_empty() {
+        return false;
+    }
+    let candidate_path = Path::new(candidate);
+    let configured_path = Path::new(configured);
+    if candidate_path == configured_path {
+        return true;
+    }
+    if let (Ok(cand), Ok(cfg)) = (
+        std::fs::canonicalize(candidate_path),
+        std::fs::canonicalize(configured_path),
+    ) && cand == cfg
+    {
+        return true;
+    }
+    // 配置为 PATH 中的命令名（如默认 `dubhe`）时按可执行文件 basename 匹配。
+    let configured_is_bare = !configured.contains('/') && !configured.contains('\\');
+    configured_is_bare && candidate_path.file_name().and_then(|s| s.to_str()) == Some(configured)
+}
+
+/// 校验 PID 对应的进程确实是配置的 Dubhe 可执行文件，并以目标 `config_path` 运行 `run`。
+pub fn is_expected_dubhe_process(pid: u32, dubhe_bin: &str, config_path: &Path) -> bool {
+    if !is_pid_alive(pid) {
+        return false;
+    }
+    let Some(inv) = process_invocation(pid) else {
+        return false;
+    };
+    if !invocation_matches_executable(&inv, dubhe_bin) {
+        return false;
+    }
+    args_mention_run_and_config(&inv.args, config_path)
 }
 
 #[cfg(unix)]
@@ -446,7 +774,7 @@ pub fn is_pid_alive(_pid: u32) -> bool {
 
 #[cfg(unix)]
 pub fn send_sighup(pid: u32) -> Result<()> {
-    // SAFETY: 目标 PID 由本地管理员配置或受管子进程提供，仅发标准 SIGHUP。
+    // SAFETY: 目标 PID 已由调用方按可执行文件与配置路径校验，仅发标准 SIGHUP。
     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
     if rc != 0 {
         bail!(
@@ -488,13 +816,18 @@ mod tests {
         std::fs::write(&config_path, original).unwrap();
 
         let mock_dubhe = dir.path().join("mock-dubhe");
-        std::fs::write(&mock_dubhe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            &mock_dubhe,
+            "#!/bin/sh\nif [ \"$1\" = check ]; then exit 0; fi\ntrap '' HUP\nsleep 10\n",
+        )
+        .unwrap();
         std::fs::set_permissions(&mock_dubhe, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 启动忽略 SIGHUP 的轻量占位进程，避免向测试进程自身发信号
+        // 以 `run -c <config_path>` 启动忽略 SIGHUP 的占位进程，满足 PID 校验。
         let dummy = ChildGuard(
-            Command::new("sh")
-                .args(["-c", "trap '' HUP; sleep 10"])
+            Command::new(&mock_dubhe)
+                .args(["run", "-c"])
+                .arg(&config_path)
                 .spawn()
                 .unwrap(),
         );
@@ -552,5 +885,39 @@ mod tests {
         );
         let disk_after = std::fs::read_to_string(&config_path).unwrap();
         assert_eq!(disk_after, original);
+    }
+
+    #[tokio::test]
+    async fn apply_local_config_reports_not_running_when_pid_invalid_or_missing() {
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, r#"{"old":true}"#).unwrap();
+        let mock_dubhe = dir.path().join("mock-dubhe");
+        std::fs::write(&mock_dubhe, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&mock_dubhe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 当前进程不是目标 dubhe 进程，显式 PID 必须被拒绝且不得发送 SIGHUP。
+        let resp = apply_local_config_with_client(
+            mock_dubhe.to_str().unwrap(),
+            &config_path,
+            "127.0.0.1:1",
+            "test-token-0123456789",
+            None,
+            Some(std::process::id()),
+            "dep-not-running-test",
+            &json!({ "new": true }),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert!(!resp.applied);
+        assert_eq!(resp.mode, "write_only");
+        assert_eq!(resp.result, "unconfirmed");
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("\"new\"")
+        );
     }
 }

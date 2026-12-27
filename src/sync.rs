@@ -24,12 +24,16 @@ use crate::node_ops::NodeClient;
 
 type LimitCacheKey = (i64, String, String);
 
+const MAX_CONCURRENT_NODE_SYNCS: usize = 8;
+const NODE_SYNC_TIMEOUT: Duration = Duration::from_secs(45);
+
 #[derive(Clone)]
 pub struct SyncEngine {
     pub store: Store,
     pub client: NodeClient,
     pub wake: Arc<Notify>,
     node_locks: Arc<Mutex<HashMap<i64, Arc<AsyncMutex<()>>>>>,
+    sync_sem: Arc<tokio::sync::Semaphore>,
     pushed_limits: Arc<Mutex<HashMap<LimitCacheKey, (u64, u64)>>>,
     warned_empty_inbounds: Arc<Mutex<HashSet<i64>>>,
 }
@@ -41,6 +45,7 @@ impl SyncEngine {
             client: NodeClient::new(),
             wake: Arc::new(Notify::new()),
             node_locks: Arc::new(Mutex::new(HashMap::new())),
+            sync_sem: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_NODE_SYNCS)),
             pushed_limits: Arc::new(Mutex::new(HashMap::new())),
             warned_empty_inbounds: Arc::new(Mutex::new(HashSet::new())),
         }
@@ -118,7 +123,12 @@ impl SyncEngine {
             handles.push((
                 node_id,
                 node_name,
-                tokio::spawn(async move { engine.sync_single_node(node_id, force_apply).await }),
+                tokio::spawn(async move {
+                    run_bounded_node_sync(engine.sync_sem.clone(), NODE_SYNC_TIMEOUT, || {
+                        engine.sync_single_node(node_id, force_apply)
+                    })
+                    .await
+                }),
             ));
         }
         let mut failures = Vec::new();
@@ -303,7 +313,9 @@ impl SyncEngine {
             &resp.message,
         );
 
-        if resp.applied {
+        let unconfirmed = resp.mode == "write_only" || resp.result == "unknown";
+
+        if resp.applied && !unconfirmed {
             self.invalidate_node_limits(node.id);
             self.store.set_node_applied_hash(
                 node.id,
@@ -324,21 +336,43 @@ impl SyncEngine {
                 ),
             );
         } else {
+            // write_only/unknown 表示运行态未确认：保留已知活跃部署信息，
+            // 不把未生效误标为成功；清空 hash 以确保下一轮必定重试下发。
+            let active_dep = if unconfirmed {
+                None
+            } else {
+                resp.active_deployment_id.as_deref()
+            };
+            let active_rev = if unconfirmed {
+                None
+            } else {
+                Some(resp.active_revision as i64)
+            };
             let _ = self.store.update_node_runtime(
                 node.id,
                 node.online,
                 Some(&resp.message),
-                resp.active_deployment_id.as_deref(),
-                Some(resp.active_revision as i64),
+                active_dep,
+                active_rev,
                 Some(&resp.result),
                 None,
                 None,
                 None,
             );
+            if unconfirmed {
+                self.store.clear_node_business_hash(node.id)?;
+            }
+            let (level, action) = if resp.mode == "write_only" {
+                ("warn", "配置已写入但运行态未确认")
+            } else if unconfirmed {
+                ("warn", "配置下发结果未确认")
+            } else {
+                ("error", "下发失败")
+            };
             let _ = self.store.record_event(
-                "error",
+                level,
                 "deploy",
-                &format!("节点 {} 下发失败: {}", node.name, resp.message),
+                &format!("节点 {} {action}: {}", node.name, resp.message),
             );
         }
 
@@ -685,6 +719,25 @@ impl SyncEngine {
     }
 }
 
+/// 受全局并发信号量与单节点超时约束执行一次节点同步。
+async fn run_bounded_node_sync<T, F, Fut>(
+    sem: Arc<tokio::sync::Semaphore>,
+    timeout: Duration,
+    work: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let _permit = sem
+        .acquire_owned()
+        .await
+        .map_err(|_| anyhow::anyhow!("节点同步信号量已关闭"))?;
+    tokio::time::timeout(timeout, work())
+        .await
+        .map_err(|_| anyhow::anyhow!("节点同步超时（超过 {}s）", timeout.as_secs()))?
+}
+
 /// 计算下发给 `dubhe` 内核的内存级原始字节软限额（`0` 表示不限）。
 ///
 /// 内核配额对比的是进程当前累计原始字节 `uplink + downlink`，因此必须用
@@ -870,6 +923,281 @@ mod tests {
                 .is_none()
         );
         assert_eq!(warn_events(), 2);
+    }
+
+    #[tokio::test]
+    async fn compile_and_apply_keeps_active_state_on_timeout_unknown() {
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::post;
+        use serde_json::json;
+
+        let app = Router::new().route(
+            "/agent/apply",
+            post(|| async {
+                Json(json!({
+                    "applied": false,
+                    "mode": "timeout",
+                    "result": "unknown",
+                    "active_deployment_id": null,
+                    "active_revision": 0,
+                    "message": "已发送 SIGHUP，但 8s 内未确认新配置生效（unknown）"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "unknown-node".to_owned(),
+                public_host: "unknown.example.com".to_owned(),
+                group_name: "default".to_owned(),
+                mode: NodeMode::Agent,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: String::new(),
+                dubhe_config_path: String::new(),
+                dubhe_api_addr: String::new(),
+                dubhe_api_token: String::new(),
+                dubhe_pid_file: None,
+                agent_url: Some(format!("http://{addr}")),
+                agent_token: Some("test-agent-token".to_owned()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "in-socks".to_owned(),
+                protocol: InboundProtocol::Socks5,
+                listen_ip: "127.0.0.1".to_owned(),
+                listen_port: 1080,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        store
+            .update_node_runtime(
+                node.id,
+                true,
+                None,
+                Some("dep-old"),
+                Some(7),
+                Some("applied"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_node_applied_hash(node.id, "old-hash", "dep-old", "applied")
+            .unwrap();
+
+        let engine = SyncEngine::new(store.clone());
+        let resp = engine
+            .compile_and_apply(&node, true)
+            .await
+            .unwrap()
+            .expect("应返回下发结果");
+        srv.abort();
+
+        assert_eq!(resp.result, "unknown");
+        assert!(!resp.applied);
+        let updated = store.get_node(node.id).unwrap().unwrap();
+        assert_eq!(updated.active_deployment_id.as_deref(), Some("dep-old"));
+        assert_eq!(updated.active_revision, 7);
+        assert_eq!(updated.last_business_hash, None);
+        assert_eq!(updated.last_apply_result.as_deref(), Some("unknown"));
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_apply_clears_matching_hash_and_retries_next_sync() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use axum::Json;
+        use axum::Router;
+        use axum::routing::{get, post};
+        use serde_json::json;
+
+        use crate::compiler::compile_node_config;
+
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let recovered = Arc::new(AtomicBool::new(false));
+        let apply_calls_srv = Arc::clone(&apply_calls);
+        let recovered_srv = Arc::clone(&recovered);
+
+        let app = Router::new()
+            .route(
+                "/agent/health",
+                get(|| async { Json(json!({ "status": "ok", "dubhe_healthy": true })) }),
+            )
+            .route(
+                "/agent/status",
+                get(|| async {
+                    Json(json!({
+                        "api_version": 1,
+                        "instance_id": "mock-inst",
+                        "active_revision": 7,
+                        "active_deployment_id": "dep-old",
+                        "last_apply": null
+                    }))
+                }),
+            )
+            .route(
+                "/agent/stats",
+                get(|| async {
+                    Json(json!({
+                        "connections": 0,
+                        "tcp_flows": 0,
+                        "udp_associations": 0,
+                        "grpc_streams": 0,
+                        "xhttp_sessions": 0,
+                        "uplink": 0,
+                        "downlink": 0,
+                        "dropped": 0,
+                        "rejected": 0
+                    }))
+                }),
+            )
+            .route("/agent/stats/users", get(|| async { Json(json!([])) }))
+            .route(
+                "/agent/apply",
+                post(move || {
+                    let calls = Arc::clone(&apply_calls_srv);
+                    let recovered = Arc::clone(&recovered_srv);
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if recovered.load(Ordering::SeqCst) {
+                            Json(json!({
+                                "applied": true,
+                                "mode": "hot_reload",
+                                "result": "applied",
+                                "active_deployment_id": "dep-new",
+                                "active_revision": 8,
+                                "message": "ok"
+                            }))
+                        } else {
+                            Json(json!({
+                                "applied": false,
+                                "mode": "timeout",
+                                "result": "unknown",
+                                "active_deployment_id": null,
+                                "active_revision": 0,
+                                "message": "未确认"
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let store = Store::open_in_memory().unwrap();
+        let node = store
+            .create_node(CreateNodeRequest {
+                name: "retry-node".to_owned(),
+                public_host: "retry.example.com".to_owned(),
+                group_name: "default".to_owned(),
+                mode: NodeMode::Agent,
+                enabled: true,
+                traffic_multiplier: 1.0,
+                quota_bytes: None,
+                reset_day: None,
+                dubhe_bin: String::new(),
+                dubhe_config_path: String::new(),
+                dubhe_api_addr: String::new(),
+                dubhe_api_token: String::new(),
+                dubhe_pid_file: None,
+                agent_url: Some(format!("http://{addr}")),
+                agent_token: Some("test-agent-token".to_owned()),
+                agent_ca_cert: None,
+                extra_config: None,
+            })
+            .unwrap();
+        store
+            .create_inbound(CreateInboundRequest {
+                node_id: node.id,
+                tag: "in-socks".to_owned(),
+                protocol: InboundProtocol::Socks5,
+                listen_ip: "127.0.0.1".to_owned(),
+                listen_port: 1080,
+                public_port: None,
+                enabled: true,
+                params: InboundParams::default(),
+            })
+            .unwrap();
+        let candidate = compile_node_config(
+            &node,
+            &store.list_inbounds(Some(node.id)).unwrap(),
+            &store.list_users().unwrap(),
+            jiff::Timestamp::now().as_millisecond(),
+        )
+        .unwrap();
+        store
+            .update_node_runtime(
+                node.id,
+                true,
+                None,
+                Some("dep-old"),
+                Some(7),
+                Some("applied"),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .set_node_applied_hash(node.id, &candidate.business_hash, "dep-old", "applied")
+            .unwrap();
+
+        let engine = SyncEngine::new(store.clone());
+
+        let first = engine
+            .sync_single_node(node.id, true)
+            .await
+            .unwrap()
+            .expect("强制同步应返回下发结果");
+        assert_eq!(first.result, "unknown");
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+        let after_unknown = store.get_node(node.id).unwrap().unwrap();
+        assert_eq!(after_unknown.last_business_hash, None);
+        assert_eq!(
+            after_unknown.active_deployment_id.as_deref(),
+            Some("dep-old")
+        );
+        assert_eq!(after_unknown.active_revision, 7);
+
+        recovered.store(true, Ordering::SeqCst);
+        let second = engine
+            .sync_single_node(node.id, false)
+            .await
+            .unwrap()
+            .expect("节点恢复后下一轮必须重新申请应用");
+        assert!(second.applied);
+        assert_eq!(apply_calls.load(Ordering::SeqCst), 2);
+        let after_recovered = store.get_node(node.id).unwrap().unwrap();
+        assert_eq!(
+            after_recovered.last_business_hash.as_deref(),
+            Some(candidate.business_hash.as_str())
+        );
+        assert_eq!(
+            after_recovered.last_apply_result.as_deref(),
+            Some("applied")
+        );
+        srv.abort();
     }
 
     #[tokio::test]
@@ -1078,5 +1406,56 @@ mod tests {
             "应记录 user_stats 失败原因，实际: {:?}",
             updated.last_error
         );
+    }
+
+    #[tokio::test]
+    async fn sync_sem_limits_global_concurrency_and_enforces_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let store = Store::open_in_memory().unwrap();
+        let engine = SyncEngine::new(store);
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..24 {
+            let sem = engine.sync_sem.clone();
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(tokio::spawn(async move {
+                super::run_bounded_node_sync(sem, Duration::from_secs(5), || async {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            }));
+        }
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+        let observed_peak = peak.load(Ordering::SeqCst);
+        assert!(
+            observed_peak <= super::MAX_CONCURRENT_NODE_SYNCS,
+            "并发峰值 {observed_peak} 不得超过上限 {}",
+            super::MAX_CONCURRENT_NODE_SYNCS
+        );
+        assert!(observed_peak >= 2, "应实际并发执行而非完全串行");
+
+        let timeout_err = super::run_bounded_node_sync(
+            engine.sync_sem.clone(),
+            Duration::from_millis(20),
+            || async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("超过单节点超时应返回错误");
+        assert!(timeout_err.to_string().contains("超时"));
     }
 }

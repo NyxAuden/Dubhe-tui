@@ -761,6 +761,124 @@ async fn api_redacts_secrets_and_preserves_tokens_on_empty_update() {
             "{path} leaked newly created agent_token"
         );
     }
+
+    // 4. 部署历史 API 必须递归脱敏 config_json（含 previous_private_key / client_key），
+    //    同时保留数据库内原始快照供 rollback_node 使用；损坏 JSON 统一返回 "[REDACTED]"。
+    let dep_token = "dep-api-token-plain-secret";
+    let dep_password = "dep-password-plain-secret";
+    let dep_priv = "dep-private-key-plain-secret";
+    let dep_prev_priv = "dep-prev-private-key-plain-secret";
+    let dep_client_key = "dep-client-key-plain-secret";
+    let dep_uuid = "11111111-2222-4333-8444-555555555555";
+    let raw_snapshot = serde_json::to_string(&json!({
+        "admin": { "token": dep_token },
+        "inbounds": [{
+            "tls": {
+                "private_key": dep_priv,
+                "previous_private_key": dep_prev_priv
+            },
+            "users": [{
+                "password": dep_password,
+                "uuid": dep_uuid,
+                "client_key": dep_client_key
+            }]
+        }]
+    }))
+    .unwrap();
+    store
+        .record_node_deployment(
+            node.id,
+            "dep-redact-001",
+            "hash-001",
+            "hot",
+            "applied",
+            1,
+            &raw_snapshot,
+            "ok",
+        )
+        .unwrap();
+    store
+        .record_node_deployment(
+            node.id,
+            "dep-corrupt-002",
+            "hash-002",
+            "hot",
+            "applied",
+            0,
+            "{not-valid-json secret-leak-check",
+            "corrupt",
+        )
+        .unwrap();
+
+    let (status, _, deps_body) = send_in_memory_http(
+        router,
+        "GET",
+        &format!("/api/v1/nodes/{}/deployments", node.id),
+        &[("Authorization", &bearer)],
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    for secret in [
+        dep_token,
+        dep_password,
+        dep_priv,
+        dep_prev_priv,
+        dep_client_key,
+        dep_uuid,
+        "secret-leak-check",
+    ] {
+        assert!(
+            !deps_body.contains(secret),
+            "deployments API leaked secret: {secret}"
+        );
+    }
+    let deps_json: Value = serde_json::from_str(&deps_body).unwrap();
+    let arr = deps_json.as_array().unwrap();
+    let valid_dep = arr
+        .iter()
+        .find(|d| d["deployment_id"] == "dep-redact-001")
+        .unwrap();
+    let parsed_cfg: Value =
+        serde_json::from_str(valid_dep["config_json"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_cfg["admin"]["token"], json!("[REDACTED]"));
+    assert_eq!(
+        parsed_cfg["inbounds"][0]["tls"]["private_key"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        parsed_cfg["inbounds"][0]["tls"]["previous_private_key"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        parsed_cfg["inbounds"][0]["users"][0]["password"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        parsed_cfg["inbounds"][0]["users"][0]["uuid"],
+        json!("[REDACTED]")
+    );
+    assert_eq!(
+        parsed_cfg["inbounds"][0]["users"][0]["client_key"],
+        json!("[REDACTED]")
+    );
+
+    let corrupt_dep = arr
+        .iter()
+        .find(|d| d["deployment_id"] == "dep-corrupt-002")
+        .unwrap();
+    assert_eq!(corrupt_dep["config_json"], json!("[REDACTED]"));
+
+    // 数据库内原样保留未脱敏快照，确保回滚可用。
+    let stored_dep = store
+        .get_node_deployment(node.id, "dep-redact-001")
+        .unwrap()
+        .unwrap();
+    assert!(stored_dep.config_json.contains(dep_token));
+    assert!(stored_dep.config_json.contains(dep_priv));
+    assert!(stored_dep.config_json.contains(dep_prev_priv));
+    assert!(stored_dep.config_json.contains(dep_client_key));
+    assert!(stored_dep.config_json.contains(dep_uuid));
 }
 
 #[tokio::test]

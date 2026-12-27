@@ -764,6 +764,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
     // 验证 systemd / Caddy / Nginx 模板生成内容完整。
     assert!(
         render_dubhe_service("/usr/local/bin/dubhe", "/etc/dubhe/config.json", "dubhe")
+            .unwrap()
             .contains("ExecReload=/bin/kill -HUP")
     );
     assert!(
@@ -773,6 +774,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
             "/var/lib/dubhe-tui",
             "dubhe"
         )
+        .unwrap()
         .contains("serve")
     );
     assert!(
@@ -789,9 +791,14 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
             true,
             "dubhe"
         )
+        .unwrap()
         .contains("--tls-cert")
     );
-    assert!(render_caddyfile("sub.example.com", "127.0.0.1:8080").contains("handle /sub/*"));
+    assert!(
+        render_caddyfile("sub.example.com", "127.0.0.1:8080")
+            .unwrap()
+            .contains("handle /sub/*")
+    );
     assert!(
         render_nginx_conf(
             "sub.example.com",
@@ -799,6 +806,7 @@ async fn native_https_subscription_rate_limit_and_deploy_templates_work() {
             "/etc/c.pem",
             "/etc/k.pem"
         )
+        .unwrap()
         .contains("location /sub/")
     );
 }
