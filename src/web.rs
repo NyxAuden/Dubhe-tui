@@ -1,13 +1,23 @@
 //! 单二进制内嵌零构建 WebUI 静态资源与隐藏路径校验。
 
 use anyhow::{Result, bail};
-use axum::extract::OriginalUri;
+use axum::extract::{OriginalUri, Path};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 pub const INDEX_HTML: &str = include_str!("web/index.html");
 pub const APP_CSS: &str = include_str!("web/app.css");
-pub const APP_JS: &str = include_str!("web/app.js");
+pub const WEB_JS_FILES: &[(&str, &str)] = &[
+    ("main.js", include_str!("web/js/main.js")),
+    ("core.js", include_str!("web/js/core.js")),
+    ("dashboard.js", include_str!("web/js/dashboard.js")),
+    ("nodes.js", include_str!("web/js/nodes.js")),
+    ("inbounds.js", include_str!("web/js/inbounds.js")),
+    ("inbound_form.js", include_str!("web/js/inbound_form.js")),
+    ("users.js", include_str!("web/js/users.js")),
+    ("connections.js", include_str!("web/js/connections.js")),
+    ("settings.js", include_str!("web/js/settings.js")),
+];
 
 const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
@@ -90,8 +100,12 @@ pub async fn serve_css() -> Response {
     resp
 }
 
-pub async fn serve_js() -> Response {
-    let mut resp = (StatusCode::OK, APP_JS).into_response();
+/// 按严格白名单返回内嵌 ES Module，避免任意路径遍历。
+pub async fn serve_js_module(Path(name): Path<String>) -> Response {
+    let Some((_, body)) = WEB_JS_FILES.iter().find(|(file, _)| *file == name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut resp = (StatusCode::OK, *body).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/javascript; charset=utf-8"),
@@ -123,32 +137,41 @@ mod tests {
 
     #[test]
     fn app_js_uses_protocol_metadata_and_csp_safe_markup() {
-        assert!(APP_JS.contains("const API_BASE = \"./api/v1\";"));
-        assert!(APP_JS.contains("apiFetch(\"/meta/protocols\")"));
-        assert!(!APP_JS.contains("19 种代理协议"));
-        assert!(!APP_JS.contains("TLS_PROTOS"));
-        assert!(!APP_JS.contains("TRANSPORT_PROTOS"));
+        let all_js: String = WEB_JS_FILES
+            .iter()
+            .map(|(_, content)| *content)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all_js.contains("const API_BASE = \"./api/v1\";"));
+        assert!(all_js.contains("apiFetch(\"/meta/protocols\")"));
+        assert!(!all_js.contains("19 种代理协议"));
+        assert!(!all_js.contains("TLS_PROTOS"));
+        assert!(!all_js.contains("TRANSPORT_PROTOS"));
         for cap in ["tls", "ech", "ktls", "transport", "fallbacks"] {
             assert!(
-                APP_JS.contains(&format!("data-cap=\"{cap}\"")),
+                all_js.contains(&format!("data-cap=\"{cap}\"")),
                 "missing data-cap={cap}"
             );
         }
         // Only single-protocol sections may use data-protos
-        for (idx, _) in APP_JS.match_indices("data-protos=\"") {
-            let rest = &APP_JS[idx + "data-protos=\"".len()..];
-            let end = rest.find('"').expect("unterminated data-protos attribute");
-            assert!(
-                !rest[..end].contains(','),
-                "multi-protocol data-protos found: {}",
-                &rest[..end]
-            );
+        for (name, content) in WEB_JS_FILES {
+            for (idx, _) in content.match_indices("data-protos=\"") {
+                let rest = &content[idx + "data-protos=\"".len()..];
+                let end = rest.find('"').expect("unterminated data-protos attribute");
+                assert!(
+                    !rest[..end].contains(','),
+                    "multi-protocol data-protos found in {name}: {}",
+                    &rest[..end]
+                );
+            }
+            for bad in ["onclick=", "onchange=", "oninput=", "onsubmit="] {
+                assert!(
+                    !content.contains(bad),
+                    "inline handler found in {name}: {bad}"
+                );
+            }
         }
         for bad in ["onclick=", "onchange=", "oninput=", "onsubmit="] {
-            assert!(
-                !APP_JS.contains(bad),
-                "inline handler found in app.js: {bad}"
-            );
             assert!(
                 !INDEX_HTML.contains(bad),
                 "inline handler found in index.html: {bad}"
