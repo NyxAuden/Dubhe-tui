@@ -415,14 +415,14 @@ fn renders_new_protocols_transports_and_anywhere_ajson() {
             .any(|o| o["type"] == "shadowsocks" && o["detour"] == "hk-2-stls-in-stls")
     );
 
-    // Xray: VLESS XHTTP + VLESS encryption
+    // Xray v26 flat: VLESS XHTTP + VLESS encryption
     let xr: Value = serde_json::from_str(&preview.xray_json).unwrap();
     let xobs = xr["outbounds"].as_array().unwrap();
     assert!(xobs.iter().any(|o| {
         o["tag"] == "hk-2-vless-xhttp"
             && o["streamSettings"]["network"] == "xhttp"
-            && o["settings"]["vnext"][0]["users"][0]["encryption"]
-                == "mlkem768x25519plus.native.0rtt.test"
+            && o["settings"]["encryption"] == "mlkem768x25519plus.native.0rtt.test"
+            && o["settings"].get("vnext").is_none()
     }));
 
     // Anywhere AJSON: NW3 + VLESS XHTTP + Hy2 Gecko
@@ -1637,4 +1637,373 @@ fn protocol_spec_covers_all_19_protocols_consistently() {
     assert!(InboundProtocol::TrustTunnel.supports_ktls());
     assert!(!InboundProtocol::Sudoku.supports_ech());
     assert!(InboundProtocol::Sudoku.supports_fallbacks());
+    assert!(InboundProtocol::Hysteria2.spec().supports_xray);
+}
+
+#[test]
+fn xray_v26_flat_outbounds_hysteria2_finalmask_and_xhttp_extra() {
+    let store = Store::open_in_memory().unwrap();
+    let node = store
+        .create_node(CreateNodeRequest {
+            name: "sg-1".into(),
+            public_host: "sg.example.com".into(),
+            group_name: "SG".into(),
+            mode: NodeMode::Local,
+            enabled: true,
+            traffic_multiplier: 1.0,
+            quota_bytes: None,
+            reset_day: None,
+            dubhe_bin: "dubhe".into(),
+            dubhe_config_path: "/tmp/sg.json".into(),
+            dubhe_api_addr: "127.0.0.1:9090".into(),
+            dubhe_api_token: "token_0123456789abcd".into(),
+            dubhe_pid_file: None,
+            agent_url: None,
+            agent_token: None,
+            agent_ca_cert: None,
+            extra_config: None,
+        })
+        .unwrap();
+
+    // Backward-compat: legacy JSON without new XHTTP fields deserializes cleanly
+    let legacy_params: InboundParams =
+        serde_json::from_str(r#"{"transport_type":"xhttp","xhttp_path":"/old"}"#).unwrap();
+    assert_eq!(legacy_params.xhttp_x_padding_bytes, None);
+    assert!(!legacy_params.xhttp_no_sse_header);
+    assert_eq!(legacy_params.xhttp_sc_max_each_post_bytes, None);
+    assert_eq!(legacy_params.xhttp_sc_max_buffered_posts, None);
+    assert_eq!(legacy_params.xhttp_sc_stream_up_server_secs, None);
+    let ser = serde_json::to_value(&legacy_params).unwrap();
+    assert!(ser.get("xhttp_no_sse_header").is_none());
+    assert!(ser.get("xhttp_x_padding_bytes").is_none());
+
+    // 1. VLESS+REALITY + xhttp_h3 (must NOT emit h3/alpn) + XHTTP extra
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "reality-xh".into(),
+            protocol: InboundProtocol::VlessReality,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 443,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                reality_server_name: Some("www.apple.com".into()),
+                reality_public_key: Some("pbk-test".into()),
+                reality_short_id: Some("abcd".into()),
+                reality_mldsa65_verify: Some("pqv-test".into()),
+                transport_type: Some("xhttp".into()),
+                xhttp_path: Some("/xh".into()),
+                xhttp_host: Some("cdn.example.com".into()),
+                xhttp_mode: Some("packet-up".into()),
+                xhttp_h3: true,
+                xhttp_x_padding_bytes: Some("100-1000".into()),
+                xhttp_no_sse_header: true,
+                xhttp_sc_max_each_post_bytes: Some(1_000_000),
+                xhttp_sc_max_buffered_posts: Some(30),
+                xhttp_sc_stream_up_server_secs: Some("20-80".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    // 2. VLESS+TLS + allow_insecure=false (must omit allowInsecure)
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "vless-tls".into(),
+            protocol: InboundProtocol::VlessTls,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8443,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some("/tmp/c.pem".into()),
+                tls_key_path: Some("/tmp/k.pem".into()),
+                sni: Some("tls.example.com".into()),
+                allow_insecure: false,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    // 3. Trojan+TLS + allow_insecure=true
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "trojan-in".into(),
+            protocol: InboundProtocol::TrojanTls,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8444,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some("/tmp/c.pem".into()),
+                tls_key_path: Some("/tmp/k.pem".into()),
+                allow_insecure: true,
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    // 4. Hysteria2 + salamander + bandwidth
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "hy2-sal".into(),
+            protocol: InboundProtocol::Hysteria2,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8445,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some("/tmp/c.pem".into()),
+                tls_key_path: Some("/tmp/k.pem".into()),
+                sni: Some("hy2.example.com".into()),
+                obfs_type: Some("salamander".into()),
+                obfs_password: Some("sal-pw".into()),
+                up_mbps: Some(50),
+                down_mbps: Some(200),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    // 5. Hysteria2 + gecko
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "hy2-gecko".into(),
+            protocol: InboundProtocol::Hysteria2,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8446,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some("/tmp/c.pem".into()),
+                tls_key_path: Some("/tmp/k.pem".into()),
+                obfs_type: Some("gecko".into()),
+                obfs_password: Some("gecko-pw".into()),
+                gecko_min_packet_size: Some(64),
+                gecko_max_packet_size: Some(1200),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    // 6. VMess + SOCKS5 + HTTP
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "vmess-in".into(),
+            protocol: InboundProtocol::VmessWs,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 10086,
+            public_port: None,
+            enabled: true,
+            params: InboundParams::default(),
+        })
+        .unwrap();
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "socks-in".into(),
+            protocol: InboundProtocol::Socks5,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 1080,
+            public_port: None,
+            enabled: true,
+            params: InboundParams::default(),
+        })
+        .unwrap();
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "http-in".into(),
+            protocol: InboundProtocol::Http,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8081,
+            public_port: None,
+            enabled: true,
+            params: InboundParams::default(),
+        })
+        .unwrap();
+
+    // 7. VLESS+TLS + XHTTP (without h3 so Clash exports xhttp-opts)
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "tls-xh".into(),
+            protocol: InboundProtocol::VlessTls,
+            listen_ip: "0.0.0.0".into(),
+            listen_port: 8447,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                tls_cert_path: Some("/tmp/c.pem".into()),
+                tls_key_path: Some("/tmp/k.pem".into()),
+                transport_type: Some("xhttp".into()),
+                xhttp_path: Some("/xh-tls".into()),
+                xhttp_x_padding_bytes: Some("100-1000".into()),
+                xhttp_no_sse_header: true,
+                xhttp_sc_max_each_post_bytes: Some(500_000),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+
+    let user = store
+        .create_user(CreateUserRequest {
+            username: "carol".into(),
+            note: String::new(),
+            enabled: true,
+            allowed_groups: vec!["SG".into()],
+            quota_bytes: 0,
+            expires_at_ms: None,
+            reset_day: None,
+        })
+        .unwrap();
+    let inbounds = store.list_inbounds(Some(node.id)).unwrap();
+    let users = vec![user.clone()];
+    let endpoints: Vec<(&Node, &Inbound)> = inbounds.iter().map(|ib| (&node, ib)).collect();
+
+    // Compiler: REALITY+xhttp_h3 omits h3; emits x_padding object, no_sse_header, sc_max_*, sc_stream_up_server_secs
+    let compiled = crate::compiler::compile_node_config(&node, &inbounds, &users, 0).unwrap();
+    let comp_xh = compiled.config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["tag"] == "reality-xh")
+        .unwrap();
+    assert!(comp_xh["transport"].get("h3").is_none());
+    assert_eq!(
+        comp_xh["transport"]["x_padding"],
+        json!({ "from": 100, "to": 1000 })
+    );
+    assert_eq!(comp_xh["transport"]["no_sse_header"], true);
+    assert_eq!(comp_xh["transport"]["sc_max_each_post_bytes"], 1_000_000);
+    assert_eq!(comp_xh["transport"]["sc_max_buffered_posts"], 30);
+    assert_eq!(comp_xh["transport"]["sc_stream_up_server_secs"], "20-80");
+
+    // Xray v26 JSON
+    let xr: Value = serde_json::from_str(&render_xray_json_with_info(
+        &user,
+        &endpoints,
+        &["INFO-NODE".to_owned()],
+    ))
+    .unwrap();
+    let obs = xr["outbounds"].as_array().unwrap();
+    let find = |tag: &str| obs.iter().find(|o| o["tag"] == tag).unwrap();
+
+    let rx = find("sg-1-reality-xh");
+    assert_eq!(rx["settings"]["address"], "sg.example.com");
+    assert_eq!(rx["settings"]["port"], 443);
+    assert_eq!(rx["settings"]["id"], user.uuid);
+    assert_eq!(rx["settings"]["encryption"], "none");
+    assert!(rx["settings"].get("vnext").is_none());
+    assert!(rx["settings"].get("flow").is_none());
+    let reality_ib = inbounds.iter().find(|i| i.tag == "reality-xh").unwrap();
+    let expected_pbk = reality_ib.params.reality_public_key.as_deref().unwrap();
+    assert!(!expected_pbk.is_empty());
+    assert_eq!(
+        rx["streamSettings"]["realitySettings"]["password"],
+        expected_pbk
+    );
+    assert!(
+        rx["streamSettings"]["realitySettings"]
+            .get("publicKey")
+            .is_none()
+    );
+    assert_eq!(
+        rx["streamSettings"]["realitySettings"]["mldsa65Verify"],
+        "pqv-test"
+    );
+    assert_eq!(
+        rx["streamSettings"]["xhttpSettings"]["extra"],
+        json!({
+            "xPaddingBytes": "100-1000",
+            "noSSEHeader": true,
+            "scMaxEachPostBytes": 1_000_000,
+            "scMaxBufferedPosts": 30,
+            "scStreamUpServerSecs": "20-80"
+        })
+    );
+
+    let vt = find("sg-1-vless-tls");
+    assert_eq!(vt["settings"]["flow"], "xtls-rprx-vision");
+    assert!(
+        vt["streamSettings"]["tlsSettings"]
+            .get("allowInsecure")
+            .is_none()
+    );
+
+    let tr = find("sg-1-trojan-in");
+    assert_eq!(tr["settings"]["address"], "sg.example.com");
+    assert_eq!(tr["settings"]["password"], user.password);
+    assert!(tr["settings"].get("servers").is_none());
+    assert_eq!(tr["streamSettings"]["tlsSettings"]["allowInsecure"], true);
+
+    let hy_sal = find("sg-1-hy2-sal");
+    assert_eq!(hy_sal["protocol"], "hysteria");
+    assert_eq!(
+        hy_sal["settings"],
+        json!({ "version": 2, "address": "sg.example.com", "port": 8445 })
+    );
+    assert_eq!(hy_sal["streamSettings"]["network"], "hysteria");
+    assert_eq!(hy_sal["streamSettings"]["security"], "tls");
+    assert_eq!(
+        hy_sal["streamSettings"]["hysteriaSettings"],
+        json!({ "version": 2, "auth": user.password, "up_mbps": 50, "down_mbps": 200 })
+    );
+    assert_eq!(
+        hy_sal["streamSettings"]["finalmask"]["udp"][0],
+        json!({ "type": "salamander", "settings": { "password": "sal-pw" } })
+    );
+
+    let hy_gecko = find("sg-1-hy2-gecko");
+    assert_eq!(
+        hy_gecko["streamSettings"]["finalmask"]["udp"][0],
+        json!({ "type": "salamander", "settings": { "password": "gecko-pw", "packetSize": "64-1200" } })
+    );
+
+    let vm = find("sg-1-vmess-in");
+    assert_eq!(
+        vm["settings"],
+        json!({ "address": "sg.example.com", "port": 10086, "id": user.uuid, "security": "auto" })
+    );
+
+    let sk = find("sg-1-socks-in");
+    assert_eq!(
+        sk["settings"],
+        json!({ "address": "sg.example.com", "port": 1080, "user": "carol", "pass": user.password })
+    );
+
+    let hp = find("sg-1-http-in");
+    assert_eq!(
+        hp["settings"],
+        json!({ "address": "sg.example.com", "port": 8081, "user": "carol", "pass": user.password })
+    );
+
+    let info = find("INFO-NODE");
+    assert_eq!(
+        info["settings"],
+        json!({ "address": "127.0.0.1", "port": 1, "method": "aes-128-gcm", "password": "info" })
+    );
+
+    // URI: REALITY + xhttp_h3 must NOT include &alpn=h3; extra must be encoded
+    let uris = render_uris(&user, &endpoints);
+    let rx_uri = uris
+        .iter()
+        .find(|u| u.contains("sg%2D1%2Dreality%2Dxh"))
+        .unwrap();
+    assert!(!rx_uri.contains("alpn=h3"));
+    assert!(rx_uri.contains("&extra="));
+    assert!(rx_uri.contains("xPaddingBytes"));
+    assert!(rx_uri.contains("noSSEHeader"));
+
+    // Clash Mihomo xhttp-opts
+    let clash = render_clash_yaml("Test", "rule", &user, &endpoints, &users);
+    assert!(clash.contains("      no-sse-header: true\n"));
+    assert!(clash.contains("      x-padding-bytes: \"100-1000\"\n"));
+    assert!(clash.contains("      sc-max-each-post-bytes: 500000\n"));
 }

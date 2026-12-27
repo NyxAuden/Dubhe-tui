@@ -410,7 +410,7 @@ impl InboundProtocol {
                 supports_uri: true,
                 supports_clash: true,
                 supports_singbox: true,
-                supports_xray: false,
+                supports_xray: true,
                 supports_anywhere: true,
             },
             Self::Tuic => &ProtocolSpec {
@@ -938,9 +938,24 @@ pub struct InboundParams {
     /// XHTTP 模式：`auto` | `stream-one` | `stream-up` | `packet-up`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xhttp_mode: Option<String>,
-    /// XHTTP over QUIC/HTTP3（需真实 TLS 证书）。
+    /// XHTTP over QUIC/HTTP3（需真实 TLS 证书，REALITY 不支持）。
     #[serde(default)]
     pub xhttp_h3: bool,
+    /// XHTTP padding 字节范围（如 `"100-1000"` 或 `"256"`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_x_padding_bytes: Option<String>,
+    /// XHTTP 禁用 SSE 响应头（`text/event-stream`）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub xhttp_no_sse_header: bool,
+    /// XHTTP 单个 POST 请求体上限（字节）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_sc_max_each_post_bytes: Option<u64>,
+    /// XHTTP 单会话最大缓冲 POST 请求数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_sc_max_buffered_posts: Option<u64>,
+    /// XHTTP stream-up 服务端保活周期秒数（如 `"20-80"` 或 `"30"`；仅客户端导出，Dubhe 服务端暂不支持）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp_sc_stream_up_server_secs: Option<String>,
     /// HTTPUpgrade path 与 host。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub httpupgrade_path: Option<String>,
@@ -1744,4 +1759,8 @@ pub fn days_until_expiry(expires_at_ms: i64, now_ms: i64) -> i64 {
     } else {
         diff_secs / 86_400
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

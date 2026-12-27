@@ -76,6 +76,15 @@ fn append_clash_transport(
             if let Some(host) = non_empty(p.xhttp_host.as_deref()) {
                 block.push_str(&format!("      host: {}\n", yaml_quote(host)));
             }
+            if p.xhttp_no_sse_header {
+                block.push_str("      no-sse-header: true\n");
+            }
+            if let Some(pad) = non_empty(p.xhttp_x_padding_bytes.as_deref()) {
+                block.push_str(&format!("      x-padding-bytes: {}\n", yaml_quote(pad)));
+            }
+            if let Some(max_post) = p.xhttp_sc_max_each_post_bytes.filter(|v| *v > 0) {
+                block.push_str(&format!("      sc-max-each-post-bytes: {max_post}\n"));
+            }
             true
         }
         Some("kcp")

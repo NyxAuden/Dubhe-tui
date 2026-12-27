@@ -10,7 +10,7 @@
     { id: "vless_reality", label: "VLESS+REALITY", default_tag: "reality-443", default_port: 443, default_sni: "auto", extra_hint: "REALITY 密钥与 ShortID 留空自动生成；目标填 auto 自动实测最近站点", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
     { id: "vless_tls", label: "VLESS+TLS", default_tag: "vless-tls", default_port: 443, default_sni: "example.com", extra_hint: "可选 WS 路径（如 /vless），留空走 Vision TCP", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
     { id: "trojan_tls", label: "Trojan+TLS", default_tag: "trojan-443", default_port: 443, default_sni: "example.com", extra_hint: "无需额外参数", tls_mode: "optional", supports_ech: true, supports_ktls: true, supports_transport: true, supports_proxy_protocol: true, supports_fallbacks: true, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
-    { id: "hysteria2", label: "Hysteria2", default_tag: "hy2-8443", default_port: 8443, default_sni: "example.com", extra_hint: "可选 Salamander 混淆密码（留空不混淆）", tls_mode: "required", supports_ech: true, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: true },
+    { id: "hysteria2", label: "Hysteria2", default_tag: "hy2-8443", default_port: 8443, default_sni: "example.com", extra_hint: "可选 Salamander 混淆密码（留空不混淆）", tls_mode: "required", supports_ech: true, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
     { id: "tuic", label: "TUIC v5", default_tag: "tuic-8443", default_port: 8443, default_sni: "example.com", extra_hint: "拥塞控制（默认 bbr）", tls_mode: "required", supports_ech: true, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
     { id: "shadowsocks", label: "Shadowsocks", default_tag: "ss2022-8388", default_port: 8388, default_sni: "", extra_hint: "加密方式（默认 2022-blake3-aes-128-gcm）", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: true, supports_fallbacks: false, supports_uri: true, supports_clash: true, supports_singbox: true, supports_xray: true, supports_anywhere: true },
     { id: "wireguard", label: "WireGuard", default_tag: "wg-51820", default_port: 51820, default_sni: "", extra_hint: "服务端内网子网 CIDR（默认 10.88.0.1/24）", tls_mode: "none", supports_ech: false, supports_ktls: false, supports_transport: false, supports_proxy_protocol: false, supports_fallbacks: false, supports_uri: false, supports_clash: true, supports_singbox: true, supports_xray: false, supports_anywhere: false },
@@ -1822,6 +1822,18 @@
               <label class="field"><span>Host Header</span><input type="text" name="transport_host" value="${esc(p.xhttp_host || p.ws_host || p.httpupgrade_host || "")}" placeholder="可选"></label>
               <label class="field"><span>gRPC Path</span><input type="text" name="grpc_path" value="${esc(p.grpc_path || "")}" placeholder="/grpc/Tun"></label>
             </div>
+            <div class="toolbar-group">
+              <label class="check-line"><input type="checkbox" name="xhttp_h3" ${p.xhttp_h3 ? "checked" : ""}><span>XHTTP/3 (仅 TLS 生效，REALITY 不支持)</span></label>
+              <label class="check-line"><input type="checkbox" name="xhttp_no_sse_header" ${p.xhttp_no_sse_header ? "checked" : ""}><span>禁用 SSE 响应头 (noSSEHeader)</span></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>XHTTP xPaddingBytes</span><input type="text" name="xhttp_x_padding_bytes" value="${esc(p.xhttp_x_padding_bytes || "")}" placeholder="100-1000"></label>
+              <label class="field"><span>XHTTP scMaxEachPostBytes</span><input type="number" name="xhttp_sc_max_each_post_bytes" min="1" value="${p.xhttp_sc_max_each_post_bytes ?? ""}" placeholder="1000000"></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>XHTTP scMaxBufferedPosts</span><input type="number" name="xhttp_sc_max_buffered_posts" min="1" value="${p.xhttp_sc_max_buffered_posts ?? ""}" placeholder="30"></label>
+              <label class="field"><span>XHTTP scStreamUpServerSecs</span><input type="text" name="xhttp_sc_stream_up_server_secs" value="${esc(p.xhttp_sc_stream_up_server_secs || "")}" placeholder="20-80"></label>
+            </div>
             <div class="field-row">
               <label class="field"><span>VLESS PQ Decryption（服务端）</span><input type="text" name="vless_decryption" value="${esc(p.vless_decryption || "")}" placeholder="mlkem768x25519plus..."></label>
               <label class="field"><span>VLESS PQ Encryption（客户端导出）</span><input type="text" name="vless_encryption" value="${esc(p.vless_encryption || "")}" placeholder="mlkem768x25519plus..."></label>
@@ -2230,6 +2242,9 @@
               "xudp", "packetaddr", "allow_insecure_transport",
               "ws_path", "ws_host", "grpc_path", "grpc_multi_path",
               "xhttp_path", "xhttp_host", "xhttp_mode", "xhttp_h3",
+              "xhttp_x_padding_bytes", "xhttp_no_sse_header",
+              "xhttp_sc_max_each_post_bytes", "xhttp_sc_max_buffered_posts",
+              "xhttp_sc_stream_up_server_secs",
               "httpupgrade_path", "httpupgrade_host",
               "kcp_mtu", "kcp_tti", "kcp_seed", "kcp_header",
               "http_path", "http_hosts",
@@ -2331,13 +2346,32 @@
               setOrDel("vless_flow", strOpt("vless_flow"));
               setOrDel("vless_decryption", strOpt("vless_decryption"));
               setOrDel("vless_encryption", strOpt("vless_encryption"));
-              setOrDel("xhttp_mode", strOpt("xhttp_mode"));
               setOrDel("grpc_path", strOpt("grpc_path"));
               const tPath = strOpt("transport_path");
               const tHost = strOpt("transport_host");
+              const clearXhttpExtra = () => {
+                delete params.xhttp_mode;
+                delete params.xhttp_path;
+                delete params.xhttp_host;
+                delete params.xhttp_h3;
+                delete params.xhttp_x_padding_bytes;
+                delete params.xhttp_no_sse_header;
+                delete params.xhttp_sc_max_each_post_bytes;
+                delete params.xhttp_sc_max_buffered_posts;
+                delete params.xhttp_sc_stream_up_server_secs;
+              };
               if (tt === "xhttp") {
+                setOrDel("xhttp_mode", strOpt("xhttp_mode"));
                 setOrDel("xhttp_path", tPath);
                 setOrDel("xhttp_host", tHost);
+                if (proto !== "vless_reality" && fd.get("xhttp_h3") === "on") params.xhttp_h3 = true;
+                else delete params.xhttp_h3;
+                setOrDel("xhttp_x_padding_bytes", strOpt("xhttp_x_padding_bytes"));
+                if (fd.get("xhttp_no_sse_header") === "on") params.xhttp_no_sse_header = true;
+                else delete params.xhttp_no_sse_header;
+                setOrDel("xhttp_sc_max_each_post_bytes", numOpt("xhttp_sc_max_each_post_bytes"));
+                setOrDel("xhttp_sc_max_buffered_posts", numOpt("xhttp_sc_max_buffered_posts"));
+                setOrDel("xhttp_sc_stream_up_server_secs", strOpt("xhttp_sc_stream_up_server_secs"));
                 delete params.ws_path;
                 delete params.ws_host;
                 delete params.httpupgrade_path;
@@ -2348,8 +2382,7 @@
                 setOrDel("httpupgrade_host", tHost);
                 delete params.ws_path;
                 delete params.ws_host;
-                delete params.xhttp_path;
-                delete params.xhttp_host;
+                clearXhttpExtra();
                 delete params.http_path;
               } else if (tt === "http") {
                 setOrDel("http_path", tPath);
@@ -2357,18 +2390,18 @@
                 else delete params.http_hosts;
                 delete params.ws_path;
                 delete params.ws_host;
-                delete params.xhttp_path;
-                delete params.xhttp_host;
+                clearXhttpExtra();
                 delete params.httpupgrade_path;
                 delete params.httpupgrade_host;
               } else if (tt === "ws" || (!tt && proto === "vmess_ws")) {
                 setOrDel("ws_path", tPath);
                 setOrDel("ws_host", tHost);
-                delete params.xhttp_path;
-                delete params.xhttp_host;
+                clearXhttpExtra();
                 delete params.httpupgrade_path;
                 delete params.httpupgrade_host;
                 delete params.http_path;
+              } else {
+                clearXhttpExtra();
               }
             }
 

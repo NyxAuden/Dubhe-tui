@@ -8,6 +8,7 @@ use crate::compiler::effective_transport_kind;
 use crate::models::{Inbound, InboundProtocol, Node, User};
 
 use super::deeplink::encode_trusttunnel_deeplink;
+use super::xray::build_xhttp_extra;
 use super::{
     enc, grpc_service_name, has_optional_tls, host_port_bracket, inbound_ech_b64, non_empty,
     proxy_display_name, ss_client_password,
@@ -33,8 +34,11 @@ fn uri_transport_query(inbound: &Inbound, default_host: &str) -> String {
             if let Some(host) = non_empty(p.xhttp_host.as_deref()) {
                 q.push_str(&format!("&host={}", enc(host)));
             }
-            if p.xhttp_h3 {
+            if p.xhttp_h3 && inbound.protocol != InboundProtocol::VlessReality {
                 q.push_str("&alpn=h3");
+            }
+            if let Some(extra) = build_xhttp_extra(p) {
+                q.push_str(&format!("&extra={}", enc(&extra.to_string())));
             }
             q
         }

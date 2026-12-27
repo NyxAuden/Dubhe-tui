@@ -1,14 +1,44 @@
-//! Xray JSON 订阅渲染。
+//! Xray JSON 订阅渲染（对齐 Xray-core v26 扁平出站格式）。
 
 use serde_json::{Map, Value, json};
 
 use crate::compiler::effective_transport_kind;
-use crate::models::{Inbound, InboundProtocol, Node, User};
+use crate::models::{Inbound, InboundParams, InboundProtocol, Node, User};
 
 use super::{
     apply_xray_ech, grpc_service_name, has_optional_tls, non_empty, proxy_display_name,
     ss_client_password,
 };
+
+pub(super) fn build_xhttp_extra(p: &InboundParams) -> Option<Value> {
+    let mut extra = Map::new();
+    if let Some(val) = non_empty(p.xhttp_x_padding_bytes.as_deref()) {
+        extra.insert("xPaddingBytes".into(), json!(val));
+    }
+    if p.xhttp_no_sse_header {
+        extra.insert("noSSEHeader".into(), json!(true));
+    }
+    if let Some(n) = p.xhttp_sc_max_each_post_bytes.filter(|v| *v > 0) {
+        extra.insert("scMaxEachPostBytes".into(), json!(n));
+    }
+    if let Some(n) = p.xhttp_sc_max_buffered_posts.filter(|v| *v > 0) {
+        extra.insert("scMaxBufferedPosts".into(), json!(n));
+    }
+    if let Some(val) = non_empty(p.xhttp_sc_stream_up_server_secs.as_deref()) {
+        extra.insert("scStreamUpServerSecs".into(), json!(val));
+    }
+    if extra.is_empty() {
+        None
+    } else {
+        Some(Value::Object(extra))
+    }
+}
+
+fn apply_xray_allow_insecure(tls: &mut Value, allow_insecure: bool) {
+    if allow_insecure {
+        tls["allowInsecure"] = json!(true);
+    }
+}
 
 fn build_xray_stream_settings(
     inbound: &Inbound,
@@ -21,7 +51,12 @@ fn build_xray_stream_settings(
 
     match effective_transport_kind(inbound).as_deref() {
         None => {
-            ss.insert("network".into(), json!("tcp"));
+            let network = if inbound.protocol == InboundProtocol::Hysteria2 {
+                "hysteria"
+            } else {
+                "tcp"
+            };
+            ss.insert("network".into(), json!(network));
         }
         Some("ws") => {
             let mut ws = json!({
@@ -45,6 +80,9 @@ fn build_xray_stream_settings(
             });
             if let Some(h) = non_empty(p.xhttp_host.as_deref()) {
                 xh["host"] = json!(h);
+            }
+            if let Some(extra) = build_xhttp_extra(p) {
+                xh["extra"] = extra;
             }
             ss.insert("network".into(), json!("xhttp"));
             ss.insert("xhttpSettings".into(), xh);
@@ -105,6 +143,7 @@ fn build_xray_stream_settings(
     if let Some((key, mut obj)) = security_obj {
         if effective_transport_kind(inbound).as_deref() == Some("xhttp")
             && p.xhttp_h3
+            && inbound.protocol != InboundProtocol::VlessReality
             && key == "tlsSettings"
         {
             obj["alpn"] = json!(["h3"]);
@@ -137,18 +176,20 @@ pub fn render_xray_json_with_info(
                 let sni = non_empty(p.reality_server_name.as_deref())
                     .or_else(|| non_empty(p.reality_target.as_deref()))
                     .unwrap_or("aws.amazon.com");
-                let mut u = json!({
+                let mut settings = json!({
+                    "address": host,
+                    "port": port,
                     "id": user.uuid,
                     "encryption": non_empty(p.vless_encryption.as_deref()).unwrap_or("none")
                 });
                 if transport_kind.is_none() {
-                    u["flow"] =
+                    settings["flow"] =
                         json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
                 }
                 let mut reality = json!({
                     "serverName": sni,
                     "fingerprint": "chrome",
-                    "publicKey": p.reality_public_key.as_deref().unwrap_or(""),
+                    "password": p.reality_public_key.as_deref().unwrap_or(""),
                     "shortId": p.reality_short_id.as_deref().unwrap_or("")
                 });
                 if let Some(pqv) = non_empty(p.reality_mldsa65_verify.as_deref()) {
@@ -157,13 +198,7 @@ pub fn render_xray_json_with_info(
                 json!({
                     "tag": tag,
                     "protocol": "vless",
-                    "settings": {
-                        "vnext": [{
-                            "address": host,
-                            "port": port,
-                            "users": [u]
-                        }]
-                    },
+                    "settings": settings,
                     "streamSettings": build_xray_stream_settings(
                         inbound,
                         sni,
@@ -174,29 +209,23 @@ pub fn render_xray_json_with_info(
             }
             InboundProtocol::VlessTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
-                let mut u = json!({
+                let mut settings = json!({
+                    "address": host,
+                    "port": port,
                     "id": user.uuid,
                     "encryption": non_empty(p.vless_encryption.as_deref()).unwrap_or("none")
                 });
                 if transport_kind.is_none() {
-                    u["flow"] =
+                    settings["flow"] =
                         json!(non_empty(p.vless_flow.as_deref()).unwrap_or("xtls-rprx-vision"));
                 }
-                let mut tls = json!({
-                    "serverName": sni,
-                    "allowInsecure": p.allow_insecure
-                });
+                let mut tls = json!({ "serverName": sni });
+                apply_xray_allow_insecure(&mut tls, p.allow_insecure);
                 apply_xray_ech(&mut tls, inbound);
                 json!({
                     "tag": tag,
                     "protocol": "vless",
-                    "settings": {
-                        "vnext": [{
-                            "address": host,
-                            "port": port,
-                            "users": [u]
-                        }]
-                    },
+                    "settings": settings,
                     "streamSettings": build_xray_stream_settings(
                         inbound,
                         sni,
@@ -207,16 +236,16 @@ pub fn render_xray_json_with_info(
             }
             InboundProtocol::TrojanTls => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
-                let mut tls = json!({
-                    "serverName": sni,
-                    "allowInsecure": p.allow_insecure
-                });
+                let mut tls = json!({ "serverName": sni });
+                apply_xray_allow_insecure(&mut tls, p.allow_insecure);
                 apply_xray_ech(&mut tls, inbound);
                 json!({
                     "tag": tag,
                     "protocol": "trojan",
                     "settings": {
-                        "servers": [{ "address": host, "port": port, "password": user.password }]
+                        "address": host,
+                        "port": port,
+                        "password": user.password
                     },
                     "streamSettings": build_xray_stream_settings(
                         inbound,
@@ -226,13 +255,63 @@ pub fn render_xray_json_with_info(
                     )
                 })
             }
+            InboundProtocol::Hysteria2 => {
+                let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
+                let mut tls = json!({ "serverName": sni });
+                apply_xray_allow_insecure(&mut tls, p.allow_insecure);
+                apply_xray_ech(&mut tls, inbound);
+                let mut stream = build_xray_stream_settings(
+                    inbound,
+                    sni,
+                    Some("tls"),
+                    Some(("tlsSettings", tls)),
+                );
+                let mut hysteria = json!({ "version": 2, "auth": user.password });
+                if let Some(up) = p.up_mbps.filter(|v| *v > 0) {
+                    hysteria["up_mbps"] = json!(up);
+                }
+                if let Some(down) = p.down_mbps.filter(|v| *v > 0) {
+                    hysteria["down_mbps"] = json!(down);
+                }
+                stream["hysteriaSettings"] = hysteria;
+                if let Some(obfs_pw) = non_empty(p.obfs_password.as_deref()) {
+                    let obfs_kind = non_empty(p.obfs_type.as_deref()).unwrap_or("salamander");
+                    let mut obfs_settings = json!({ "password": obfs_pw });
+                    if obfs_kind.eq_ignore_ascii_case("gecko") {
+                        obfs_settings["packetSize"] = json!(format!(
+                            "{}-{}",
+                            p.gecko_min_packet_size.unwrap_or(512),
+                            p.gecko_max_packet_size.unwrap_or(1200)
+                        ));
+                    }
+                    stream["finalmask"] = json!({
+                        "udp": [{
+                            "type": "salamander",
+                            "settings": obfs_settings
+                        }]
+                    });
+                }
+                json!({
+                    "tag": tag,
+                    "protocol": "hysteria",
+                    "settings": {
+                        "version": 2,
+                        "address": host,
+                        "port": port
+                    },
+                    "streamSettings": stream
+                })
+            }
             InboundProtocol::Shadowsocks => {
                 let (method, password) = ss_client_password(user, inbound);
                 let mut obj = json!({
                     "tag": tag,
                     "protocol": "shadowsocks",
                     "settings": {
-                        "servers": [{ "address": host, "port": port, "method": method, "password": password }]
+                        "address": host,
+                        "port": port,
+                        "method": method,
+                        "password": password
                     }
                 });
                 if transport_kind.is_some() {
@@ -243,7 +322,8 @@ pub fn render_xray_json_with_info(
             InboundProtocol::VmessWs => {
                 let sni = non_empty(p.sni.as_deref()).unwrap_or(host);
                 let (sec_kind, sec_obj) = if has_optional_tls(inbound) {
-                    let mut tls = json!({ "serverName": sni, "allowInsecure": p.allow_insecure });
+                    let mut tls = json!({ "serverName": sni });
+                    apply_xray_allow_insecure(&mut tls, p.allow_insecure);
                     apply_xray_ech(&mut tls, inbound);
                     (Some("tls"), Some(("tlsSettings", tls)))
                 } else {
@@ -253,11 +333,10 @@ pub fn render_xray_json_with_info(
                     "tag": tag,
                     "protocol": "vmess",
                     "settings": {
-                        "vnext": [{
-                            "address": host,
-                            "port": port,
-                            "users": [{ "id": user.uuid, "security": "auto" }]
-                        }]
+                        "address": host,
+                        "port": port,
+                        "id": user.uuid,
+                        "security": "auto"
                     },
                     "streamSettings": build_xray_stream_settings(inbound, sni, sec_kind, sec_obj)
                 })
@@ -266,22 +345,20 @@ pub fn render_xray_json_with_info(
                 "tag": tag,
                 "protocol": "socks",
                 "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{ "user": user.username, "pass": user.password }]
-                    }]
+                    "address": host,
+                    "port": port,
+                    "user": user.username,
+                    "pass": user.password
                 }
             }),
             InboundProtocol::Http => json!({
                 "tag": tag,
                 "protocol": "http",
                 "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{ "user": user.username, "pass": user.password }]
-                    }]
+                    "address": host,
+                    "port": port,
+                    "user": user.username,
+                    "pass": user.password
                 }
             }),
             _ => continue,
@@ -294,12 +371,10 @@ pub fn render_xray_json_with_info(
             "tag": label,
             "protocol": "shadowsocks",
             "settings": {
-                "servers": [{
-                    "address": "127.0.0.1",
-                    "port": 1,
-                    "method": "aes-128-gcm",
-                    "password": "info"
-                }]
+                "address": "127.0.0.1",
+                "port": 1,
+                "method": "aes-128-gcm",
+                "password": "info"
             }
         }));
     }
