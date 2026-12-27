@@ -2001,9 +2001,32 @@ fn xray_v26_flat_outbounds_hysteria2_finalmask_and_xhttp_extra() {
     assert!(rx_uri.contains("xPaddingBytes"));
     assert!(rx_uri.contains("noSSEHeader"));
 
-    // Clash Mihomo xhttp-opts
-    let clash = render_clash_yaml("Test", "rule", &user, &endpoints, &users);
-    assert!(clash.contains("      no-sse-header: true\n"));
-    assert!(clash.contains("      x-padding-bytes: \"100-1000\"\n"));
-    assert!(clash.contains("      sc-max-each-post-bytes: 500000\n"));
+    // Clash Mihomo xhttp-opts & DNS indentation guard (prevents Rust `"\` whitespace stripping)
+    for route_mode in ["rule", "global"] {
+        let clash = render_clash_yaml("Test", route_mode, &user, &endpoints, &users);
+        assert!(
+            clash.contains("\n  default-nameserver:\n    - 223.5.5.5\n"),
+            "dns.default-nameserver must stay indented under dns (mode={route_mode})"
+        );
+        assert!(
+            !clash.contains("\ndefault-nameserver:"),
+            "default-nameserver must never leak to column 0 (mode={route_mode})"
+        );
+        let dns_section = clash
+            .split("\ndns:\n")
+            .nth(1)
+            .and_then(|s| s.split("\nhosts:\n").next())
+            .expect("dns..hosts section must exist");
+        for line in dns_section.lines() {
+            assert!(
+                line.starts_with("  "),
+                "every line under dns: must be indented (mode={route_mode}): {line:?}"
+            );
+        }
+        if route_mode == "rule" {
+            assert!(clash.contains("      no-sse-header: true\n"));
+            assert!(clash.contains("      x-padding-bytes: \"100-1000\"\n"));
+            assert!(clash.contains("      sc-max-each-post-bytes: 500000\n"));
+        }
+    }
 }

@@ -7,43 +7,41 @@ use crate::models::{AmneziaHeaderSpec, Inbound, InboundProtocol, Node, User};
 use super::resolved::{ResolvedEndpoint, ResolvedTransport};
 use super::{find_detour_inbound, non_empty, ss_client_password};
 
-const CLASH_SETTINGS: &str = "\
-log-level: info
-ipv6: true
-unified-delay: true
-tcp-concurrent: true
-keep-alive-interval: 60
-find-process-mode: strict
+const CLASH_SETTINGS: &str = concat!(
+    "log-level: info\n",
+    "ipv6: true\n",
+    "unified-delay: true\n",
+    "tcp-concurrent: true\n",
+    "keep-alive-interval: 60\n",
+    "find-process-mode: strict\n\n",
+    "profile:\n",
+    "  store-selected: true\n",
+    "  store-fake-ip: true\n\n",
+    "dns:\n",
+    "  enable: true\n",
+    "  ipv6: true\n",
+    "  use-hosts: true\n",
+    "  use-system-hosts: true\n",
+    "  cache-algorithm: arc\n",
+    "  enhanced-mode: fake-ip\n",
+    "  fake-ip-range: 198.18.0.1/16\n",
+    "  fake-ip-filter:\n",
+);
 
-profile:
-  store-selected: true
-  store-fake-ip: true
-
-dns:
-  enable: true
-  ipv6: true
-  use-hosts: true
-  use-system-hosts: true
-  cache-algorithm: arc
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  fake-ip-filter:
-";
-
-const CLASH_DNS_COMMON: &str = "\
-  default-nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  proxy-server-nameserver:
-    - \"223.5.5.5#DIRECT\"
-    - \"119.29.29.29#DIRECT\"
-    - \"https://doh.pub/dns-query#DIRECT\"
-  direct-nameserver:
-    - \"223.5.5.5#DIRECT\"
-    - \"119.29.29.29#DIRECT\"
-  direct-nameserver-follow-policy: true
-  nameserver:
-";
+const CLASH_DNS_COMMON: &str = concat!(
+    "  default-nameserver:\n",
+    "    - 223.5.5.5\n",
+    "    - 119.29.29.29\n",
+    "  proxy-server-nameserver:\n",
+    "    - \"223.5.5.5#DIRECT\"\n",
+    "    - \"119.29.29.29#DIRECT\"\n",
+    "    - \"https://doh.pub/dns-query#DIRECT\"\n",
+    "  direct-nameserver:\n",
+    "    - \"223.5.5.5#DIRECT\"\n",
+    "    - \"119.29.29.29#DIRECT\"\n",
+    "  direct-nameserver-follow-policy: true\n",
+    "  nameserver:\n",
+);
 
 const CLASH_HOSTS_SNIFFER: &str = "
 hosts:
