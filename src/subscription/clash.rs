@@ -537,10 +537,22 @@ fn render_clash_proxy(
             b.ech(ep);
             true
         }
+        InboundProtocol::Naive if !legacy => {
+            b.header(ep, "naive");
+            b.q("username", &user.username);
+            b.q("password", &user.password);
+            b.q("protocol", if p.naive_h3 { "quic" } else { "https" });
+            b.q("sni", ep.tls_sni());
+            b.kv("udp", true);
+            b.kv("udp-over-tcp", true);
+            b.kv("udp-over-tcp-version", 2);
+            b.ech(ep);
+            true
+        }
         InboundProtocol::Sudoku => b.sudoku(ep, legacy),
         InboundProtocol::TrustTunnel
-        | InboundProtocol::Nw3
         | InboundProtocol::Naive
+        | InboundProtocol::Nw3
         | InboundProtocol::DokodemoDoor => false,
     };
     if !ok {

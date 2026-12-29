@@ -390,6 +390,63 @@ fn renders_new_protocols_transports_and_anywhere_ajson() {
     assert!(preview.clash_yaml.contains("\"rule-set:games-cn\":"));
     assert!(preview.clash_yaml.contains("ip-version: ipv4-prefer"));
 
+    // Clash/Mihomo v1.19.36+: 原生 NaiveProxy（QUIC + HTTPS + ECH + udp-over-tcp v2，无 skip-cert-verify）
+    let naive_block = preview
+        .clash_yaml
+        .split("  - name: \"hk-2-naive-in\"\n")
+        .nth(1)
+        .and_then(|s| s.split("\n  - name:").next())
+        .expect("naive-in block missing in clash yaml");
+    assert!(naive_block.contains("type: naive\n"));
+    assert!(naive_block.contains("protocol: \"quic\"\n"));
+    assert!(naive_block.contains(&format!("username: \"{}\"\n", user.username)));
+    assert!(naive_block.contains(&format!("password: \"{}\"\n", user.password)));
+    assert!(naive_block.contains("sni: \"naive.example.com\"\n"));
+    assert!(naive_block.contains("udp: true\n"));
+    assert!(naive_block.contains("udp-over-tcp: true\n"));
+    assert!(naive_block.contains("udp-over-tcp-version: 2\n"));
+    assert!(!naive_block.contains("skip-cert-verify"));
+
+    let ech = crate::crypto::generate_ech_keypair("cloudflare-ech.com").unwrap();
+    let naive_https_ib = Inbound {
+        id: 999,
+        node_id: node.id,
+        tag: "naive-https".into(),
+        protocol: InboundProtocol::Naive,
+        listen_ip: "0.0.0.0".into(),
+        listen_port: 8448,
+        public_port: None,
+        enabled: true,
+        params: InboundParams {
+            sni: Some("naive-h2.example.com".into()),
+            naive_h3: false,
+            ech_config: Some(ech.config_base64.clone()),
+            ech_private_key: Some(ech.private_key_base64),
+            ..Default::default()
+        },
+        created_at_ms: 0,
+    };
+    let naive_https_clash = render_clash_yaml(
+        "Test",
+        "rule",
+        &user,
+        &[(&nodes[0], &naive_https_ib)],
+        &users,
+    );
+    let naive_https_block = naive_https_clash
+        .split("  - name: \"hk-2-naive-https\"\n")
+        .nth(1)
+        .and_then(|s| s.split("\nproxy-groups:").next())
+        .expect("naive-https block missing in clash yaml");
+    assert!(naive_https_block.contains("type: naive\n"));
+    assert!(naive_https_block.contains("protocol: \"https\"\n"));
+    assert!(naive_https_block.contains("sni: \"naive-h2.example.com\"\n"));
+    assert!(naive_https_block.contains("udp-over-tcp: true\n"));
+    assert!(naive_https_block.contains("udp-over-tcp-version: 2\n"));
+    assert!(naive_https_block.contains("ech-opts:\n      enable: true\n"));
+    assert!(naive_https_block.contains(&ech.config_base64));
+    assert!(!naive_https_block.contains("skip-cert-verify"));
+
     // sing-box: default_domain_resolver + Naive + ShadowTLS + Snell v5(wire 4)/v6
     let sb: Value = serde_json::from_str(&preview.singbox_json).unwrap();
     assert_eq!(sb["route"]["default_domain_resolver"], "dns-local");
@@ -927,6 +984,22 @@ fn clash_legacy_compat_filters_modern_nodes_and_strips_optional_fields() {
             },
         })
         .unwrap();
+    // 9. 应跳过：NaiveProxy（仅 Mihomo v1.19.36+ 原生支持）
+    store
+        .create_inbound(CreateInboundRequest {
+            node_id: node.id,
+            tag: "naive-h2".into(),
+            protocol: InboundProtocol::Naive,
+            listen_ip: "::".into(),
+            listen_port: 8447,
+            public_port: None,
+            enabled: true,
+            params: InboundParams {
+                sni: Some("naive.example.com".into()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
 
     let user = store
         .create_user(CreateUserRequest {
@@ -963,6 +1036,8 @@ fn clash_legacy_compat_filters_modern_nodes_and_strips_optional_fields() {
         "vless-pq",
         "hy2-gecko",
         "wg-awg",
+        "naive-h2",
+        "type: naive",
         "mldsa65-verify:",
         "ech-opts:",
         "ip-version: ipv4-prefer",
@@ -1002,6 +1077,8 @@ fn clash_legacy_compat_filters_modern_nodes_and_strips_optional_fields() {
         "vless-pq",
         "hy2-gecko",
         "wg-awg",
+        "naive-h2",
+        "type: naive",
         "mldsa65-verify:",
         "ech-opts:",
         "ip-version: ipv4-prefer",

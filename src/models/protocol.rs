@@ -355,7 +355,7 @@ impl InboundProtocol {
                 supports_proxy_protocol: true,
                 supports_fallbacks: false,
                 supports_uri: true,
-                supports_clash: false,
+                supports_clash: true,
                 supports_singbox: true,
                 supports_xray: false,
                 supports_anywhere: false,
